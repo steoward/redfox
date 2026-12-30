@@ -1,0 +1,163 @@
+namespace dom
+
+/// Default observer callback (does nothing). Pass a real callback to
+/// `observe_mutations_with` to receive records during `notify_mutation_observers`.
+pub fn noop_observer_callback(mut d: Document, id: u64, records: Vec<MutationRecord>) {
+    let _ = d
+    let _ = id
+    let _ = records
+}
+
+priv fn observer_matches(d: Document, obs_index: u64, target: u64, kind: MutationKind, attr_name: str) -> bool {
+    for t in d.observers[obs_index].targets {
+        let kind_on = match kind {
+            MutationKind.ChildList => t.options.child_list,
+            MutationKind.Attributes => t.options.attributes,
+            MutationKind.CharacterData => t.options.character_data,
+        }
+        if !kind_on { continue }
+        if kind == MutationKind.Attributes && !t.options.attribute_filter.is_empty() {
+            if !t.options.attribute_filter.contains(attr_name) { continue }
+        }
+        if t.node == target { return true }
+        if t.options.subtree && d.contains(t.node, target) { return true }
+    }
+    false
+}
+
+/// Records a childList mutation on `target` for every matching observer.
+priv fn queue_child_list_mutation(mut d: Document, target: u64, added: Vec<u64>, removed: Vec<u64>, previous_sibling: Option<u64>, next_sibling: Option<u64>) {
+    if d.observers.is_empty() { return }
+    for i in 0..d.observers.len() {
+        if !d.observers[i].active { continue }
+        if !observer_matches(d, i, target, MutationKind.ChildList, "") { continue }
+        let rec = MutationRecord {
+            kind: MutationKind.ChildList,
+            target,
+            added_nodes: added.clone(),
+            removed_nodes: removed.clone(),
+            previous_sibling,
+            next_sibling,
+            attribute_name: "",
+            old_value: "",
+        }
+        d.observers[i].records.push(rec)
+    }
+}
+
+/// Records an attributes mutation on `target` for every matching observer.
+priv fn queue_attribute_mutation(mut d: Document, target: u64, name: str, old_value: str) {
+    if d.observers.is_empty() { return }
+    for i in 0..d.observers.len() {
+        if !d.observers[i].active { continue }
+        if !observer_matches(d, i, target, MutationKind.Attributes, name) { continue }
+        let rec = MutationRecord {
+            kind: MutationKind.Attributes,
+            target,
+            added_nodes: [],
+            removed_nodes: [],
+            previous_sibling: .None,
+            next_sibling: .None,
+            attribute_name: name.clone(),
+            old_value: old_value.clone(),
+        }
+        d.observers[i].records.push(rec)
+    }
+}
+
+/// Records a characterData mutation on `target` for every matching observer.
+priv fn queue_character_data_mutation(mut d: Document, target: u64, old_value: str) {
+    if d.observers.is_empty() { return }
+    for i in 0..d.observers.len() {
+        if !d.observers[i].active { continue }
+        if !observer_matches(d, i, target, MutationKind.CharacterData, "") { continue }
+        let rec = MutationRecord {
+            kind: MutationKind.CharacterData,
+            target,
+            added_nodes: [],
+            removed_nodes: [],
+            previous_sibling: .None,
+            next_sibling: .None,
+            attribute_name: "",
+            old_value: old_value.clone(),
+        }
+        d.observers[i].records.push(rec)
+    }
+}
+
+/// Starts observing `target`; returns the observer id (0 when target/options are invalid).
+pub fn Document.observe_mutations(mut d: Document, target: u64, options: MutationObserverOptions) -> u64 {
+    d.observe_mutations_with(target, options, noop_observer_callback)
+}
+
+/// Starts observing `target` with a callback invoked by `notify_mutation_observers`.
+pub fn Document.observe_mutations_with(mut d: Document, target: u64, options: MutationObserverOptions, callback: fn(mut Document, u64, Vec<MutationRecord>) -> ()) -> u64 {
+    if !node_ok(d, target) { return 0 }
+    if !(options.child_list || options.subtree || options.attributes || options.attribute_old_value || options.character_data || options.character_data_old_value) {
+        return 0
+    }
+    let id = d.next_observer_id
+    d.next_observer_id += 1
+    let targets = Vec.new<ObservedTarget>()
+    targets.push(ObservedTarget { node: target, options: options.clone() })
+    d.observers.push(ObserverEntry { id, targets, records: [], callback, active: true })
+    id
+}
+
+/// Stops an observer and discards its pending records.
+pub fn Document.disconnect_observer(mut d: Document, observer_id: u64) -> bool {
+    for i in 0..d.observers.len() {
+        if d.observers[i].id == observer_id {
+            let was_active = d.observers[i].active
+            d.observers[i].active = false
+            d.observers[i].targets.clear()
+            d.observers[i].records.clear()
+            return was_active
+        }
+    }
+    false
+}
+
+/// Returns and clears the observer's queued records (DOM takeRecords()).
+pub fn Document.take_mutation_records(mut d: Document, observer_id: u64) -> Vec<MutationRecord> {
+    let out = Vec.new<MutationRecord>()
+    for i in 0..d.observers.len() {
+        if d.observers[i].id == observer_id {
+            let recs = d.observers[i].records.clone()
+            d.observers[i].records.clear()
+            return recs
+        }
+    }
+    out
+}
+
+pub fn Document.mutation_record_count(d: Document, observer_id: u64) -> u64 {
+    for i in 0..d.observers.len() {
+        if d.observers[i].id == observer_id {
+            return d.observers[i].records.len()
+        }
+    }
+    0
+}
+
+/// Delivers queued records to each observer's callback, clearing the queues. Returns the ids
+/// of observers whose callbacks were invoked (also appended to `Document.notified_observers`).
+pub fn Document.notify_mutation_observers(mut d: Document) -> Vec<u64> {
+    let delivered = Vec.new<u64>()
+    let i: u64 = 0
+    while i < d.observers.len() {
+        let id = d.observers[i].id
+        let active = d.observers[i].active
+        let count = d.observers[i].records.len()
+        if active && count > 0 {
+            let recs = d.observers[i].records.clone()
+            d.observers[i].records.clear()
+            let cb = d.observers[i].callback
+            delivered.push(id)
+            d.notified_observers.push(id)
+            cb(mut d, id, recs)
+        }
+        i += 1
+    }
+    delivered
+}

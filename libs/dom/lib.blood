@@ -1,11 +1,15 @@
 namespace dom
 
+/// One element attribute. Attribute names are stored as given; HTML parsing lowercases them.
 @derive(Eq, Show)
 pub struct Attr {
     pub name: str,
     pub value: str,
 }
 
+/// Node kinds kept backward-compatible with the spine scaffold. DocumentFragment and
+/// ShadowRoot nodes use `NodeKind.Document` with `Node.fragment` / `Node.shadow_host` set,
+/// because external packages match this enum exhaustively.
 pub enum NodeKind {
     Document,
     Element { tag: str },
@@ -18,14 +22,30 @@ pub struct Node {
     pub attrs: Vec<Attr>,
     pub parent: Option<u64>,
     pub children: Vec<u64>,
+    /// True for DocumentFragment and ShadowRoot container nodes (kind Document).
+    pub fragment: bool,
+    /// Set on a shadow root node: the host element id.
+    pub shadow_host: Option<u64>,
+    /// Set on a `<template>` element: the id of its content DocumentFragment.
+    pub template_content: Option<u64>,
 }
 
-/// Arena-backed DOM tree. Node ids are indices into `nodes`; 0 is the Document node.
-pub struct Document {
-    pub nodes: Vec<Node>,
-    pub root: u64,
+@derive(Copy, Eq, Show)
+pub enum ReadyState {
+    Loading,
+    Interactive,
+    Complete,
 }
 
+pub fn ReadyState.name(s: ReadyState) -> str {
+    match s {
+        .Loading => "loading",
+        .Interactive => "interactive",
+        .Complete => "complete",
+    }
+}
+
+/// Event kinds. `Custom` events carry their type name in `Event.event_type`.
 @derive(Copy, Eq, Show)
 pub enum EventKind {
     Click,
@@ -34,6 +54,48 @@ pub enum EventKind {
     Load,
     DomContentLoaded,
     KeyDown,
+    Custom,
+}
+
+pub fn EventKind.name(k: EventKind) -> str {
+    match k {
+        .Click => "click",
+        .Input => "input",
+        .Submit => "submit",
+        .Load => "load",
+        .DomContentLoaded => "DOMContentLoaded",
+        .KeyDown => "keydown",
+        .Custom => "custom",
+    }
+}
+
+pub fn EventKind.from_name(name: str) -> Option<EventKind> {
+    match name {
+        "click" => .Some(EventKind.Click),
+        "input" => .Some(EventKind.Input),
+        "submit" => .Some(EventKind.Submit),
+        "load" => .Some(EventKind.Load),
+        "DOMContentLoaded" => .Some(EventKind.DomContentLoaded),
+        "keydown" => .Some(EventKind.KeyDown),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EventPhase {
+    None,
+    Capturing,
+    AtTarget,
+    Bubbling,
+}
+
+/// One listener invocation recorded during dispatch (listener 0 is the onclick handler).
+@derive(Copy, Eq, Show)
+pub struct EventStep {
+    pub listener: u64,
+    pub current_target: u64,
+    pub target: u64,
+    pub phase: EventPhase,
 }
 
 @derive(Eq, Show)
@@ -41,61 +103,669 @@ pub struct Event {
     pub kind: EventKind,
     pub target: u64,
     pub detail: str,
+    pub bubbles: bool = true,
+    pub cancelable: bool = true,
+    pub composed: bool = true,
+    pub default_prevented: bool = false,
+    pub propagation_stopped: bool = false,
+    pub immediate_stopped: bool = false,
+    pub current_target: u64 = 0,
+    pub event_phase: EventPhase = EventPhase.None,
+    pub trace: Vec<EventStep> = [],
+    pub event_type: str = "",
+}
+
+/// Registered event listener. `handler` is a non-capturing function pointer; listeners
+/// registered with `add_event_listener_data` carry an opaque `data` value passed to
+/// `data_handler` (used by host-object bindings to identify a JS callback).
+pub struct EventListener {
+    pub id: u64,
+    pub target: u64,
+    pub event_type: str,
+    pub capture: bool,
+    pub handler: fn(mut Event) -> (),
+    pub data_handler: fn(u64, mut Event) -> (),
+    pub data: u64,
+    pub has_data: bool,
+}
+
+/// `onclick` handler slot for one node (plain or data-carrying handler).
+@derive(Copy)
+pub struct OnClickHandler {
+    pub node: u64,
+    pub handler: fn(mut Event) -> (),
+    pub data_handler: fn(u64, mut Event) -> (),
+    pub data: u64,
+    pub has_data: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MutationKind {
+    ChildList,
+    Attributes,
+    CharacterData,
+}
+
+@derive(Eq, Show)
+pub struct MutationObserverOptions {
+    pub child_list: bool = false,
+    pub subtree: bool = false,
+    pub attributes: bool = false,
+    pub attribute_old_value: bool = false,
+    pub character_data: bool = false,
+    pub character_data_old_value: bool = false,
+    pub attribute_filter: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct MutationRecord {
+    pub kind: MutationKind,
+    pub target: u64,
+    pub added_nodes: Vec<u64>,
+    pub removed_nodes: Vec<u64>,
+    pub previous_sibling: Option<u64>,
+    pub next_sibling: Option<u64>,
+    pub attribute_name: str,
+    pub old_value: str,
+}
+
+@derive(Eq, Show)
+pub struct ObservedTarget {
+    pub node: u64,
+    pub options: MutationObserverOptions,
+}
+
+/// One MutationObserver registration in a Document. Callbacks receive the document, the
+/// observer id and the records being delivered; `notify_mutation_observers` invokes them.
+pub struct ObserverEntry {
+    pub id: u64,
+    pub targets: Vec<ObservedTarget>,
+    pub records: Vec<MutationRecord>,
+    pub callback: fn(mut Document, u64, Vec<MutationRecord>) -> (),
+    pub active: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShadowMode {
+    Open,
+    Closed,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShadowRootData {
+    pub host: u64,
+    pub root: u64,
+    pub mode: ShadowMode,
+}
+
+/// Snapshot list of node ids (querySelectorAll / childNodes). Host bindings expose
+/// `length`, `item(i)` and indexed access over `items`.
+@derive(Eq, Show)
+pub struct NodeList {
+    pub items: Vec<u64>,
+}
+
+/// Snapshot collection of element ids (children / getElementsBy*). Host bindings expose
+/// `length`, `item(i)`, `namedItem(name)` and indexed access over `items`.
+@derive(Eq, Show)
+pub struct HTMLCollection {
+    pub items: Vec<u64>,
+}
+
+/// DOMTokenList view over an element's class attribute (`classList`).
+@derive(Eq, Show)
+pub struct DOMTokenList {
+    pub node: u64,
+    pub tokens: Vec<str>,
+}
+
+/// Arena-backed DOM tree. Node ids are indices into `nodes`; 0 is the Document node.
+pub struct Document {
+    pub nodes: Vec<Node>,
+    pub root: u64,
+    pub ready: ReadyState,
+    pub listeners: Vec<EventListener>,
+    pub onclick: Vec<OnClickHandler>,
+    pub observers: Vec<ObserverEntry>,
+    pub shadows: Vec<ShadowRootData>,
+    /// Fragment parser hook set by html/web at startup (`fn(mut Document, dest_fragment, context_node, markup) -> bool`).
+    pub fragment_parser: fn(mut Document, u64, u64, str) -> bool,
+    pub fragment_parser_set: bool,
+    pub next_listener_id: u64,
+    pub next_observer_id: u64,
+    pub notified_observers: Vec<u64>,
 }
 
 pub fn Document.new() -> Document {
     let nodes = Vec.new<Node>()
-    nodes.push(Node { kind: NodeKind.Document, attrs: [], parent: .None, children: [] })
-    Document { nodes, root: 0 }
+    nodes.push(make_node(NodeKind.Document))
+    Document {
+        nodes,
+        root: 0,
+        ready: ReadyState.Complete,
+        listeners: [],
+        onclick: [],
+        observers: [],
+        shadows: [],
+        fragment_parser: default_fragment_parser,
+        fragment_parser_set: false,
+        next_listener_id: 1,
+        next_observer_id: 1,
+        notified_observers: [],
+    }
+}
+
+priv fn make_node(kind: NodeKind) -> Node {
+    Node { kind: kind.clone(), attrs: [], parent: .None, children: [], fragment: false, shadow_host: .None, template_content: .None }
+}
+
+priv fn node_ok(d: Document, node: u64) -> bool {
+    node < d.nodes.len()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0C
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) { i += 1 }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) { i += 1 }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn is_template_tag(tag: str) -> bool {
+    eq_ascii_ci(tag, "template")
+}
+
+priv fn is_shadow_root_node(d: Document, node: u64) -> bool {
+    if !node_ok(d, node) { return false }
+    d.nodes[node].fragment && d.nodes[node].shadow_host.is_some()
+}
+
+/// Returns the node whose children an insertion/removal/textContent operation targets:
+/// a `<template>` element redirects to its content DocumentFragment.
+priv fn content_target(d: Document, node: u64) -> u64 {
+    if !node_ok(d, node) { return node }
+    let tc = d.nodes[node].template_content
+    if tc is .Some(frag) { return frag }
+    node
 }
 
 pub fn Document.create_element(mut d: Document, tag: str) -> u64 {
     let id = d.nodes.len()
-    d.nodes.push(Node { kind: NodeKind.Element { tag: tag.clone() }, attrs: [], parent: .None, children: [] })
+    d.nodes.push(make_node(NodeKind.Element { tag: tag.clone() }))
+    if is_template_tag(tag) {
+        let frag = d.nodes.len()
+        let frag_node = make_node(NodeKind.Document)
+        frag_node.fragment = true
+        d.nodes.push(move frag_node)
+        d.nodes[id].template_content = .Some(frag)
+    }
     id
 }
 
 pub fn Document.create_text(mut d: Document, data: str) -> u64 {
     let id = d.nodes.len()
-    d.nodes.push(Node { kind: NodeKind.Text { data: data.clone() }, attrs: [], parent: .None, children: [] })
+    d.nodes.push(make_node(NodeKind.Text { data: data.clone() }))
     id
 }
 
 pub fn Document.create_comment(mut d: Document, data: str) -> u64 {
     let id = d.nodes.len()
-    d.nodes.push(Node { kind: NodeKind.Comment { data: data.clone() }, attrs: [], parent: .None, children: [] })
+    d.nodes.push(make_node(NodeKind.Comment { data: data.clone() }))
     id
 }
 
+/// Creates a DocumentFragment node (kind Document, `fragment = true`).
+pub fn Document.create_document_fragment(mut d: Document) -> u64 {
+    let id = d.nodes.len()
+    let frag = make_node(NodeKind.Document)
+    frag.fragment = true
+    d.nodes.push(move frag)
+    id
+}
+
+/// The content DocumentFragment of a `<template>` element, or None.
+pub fn Document.template_content(d: Document, node: u64) -> Option<u64> {
+    if !node_ok(d, node) { return .None }
+    d.nodes[node].template_content
+}
+
+pub fn Document.is_document_fragment(d: Document, node: u64) -> bool {
+    if !node_ok(d, node) { return false }
+    d.nodes[node].fragment && d.nodes[node].shadow_host.is_none()
+}
+
+pub fn Document.is_document(d: Document, node: u64) -> bool {
+    node == d.root
+}
+
+pub fn Document.is_shadow_root(d: Document, node: u64) -> bool {
+    is_shadow_root_node(d, node)
+}
+
+pub fn Document.is_text(d: Document, node: u64) -> bool {
+    if !node_ok(d, node) { return false }
+    match d.nodes[node].kind {
+        NodeKind.Text { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn Document.is_comment(d: Document, node: u64) -> bool {
+    if !node_ok(d, node) { return false }
+    match d.nodes[node].kind {
+        NodeKind.Comment { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn child_index(d: Document, parent: u64, child: u64) -> Option<u64> {
+    if !node_ok(d, parent) { return .None }
+    for i in 0..d.nodes[parent].children.len() {
+        if d.nodes[parent].children[i] == child { return .Some(i) }
+    }
+    .None
+}
+
+/// True if `node` is `ancestor` or one of its descendants (does not cross shadow boundaries).
+pub fn Document.contains(d: Document, ancestor: u64, node: u64) -> bool {
+    if !node_ok(d, ancestor) || !node_ok(d, node) { return false }
+    let cur = node
+    let guard: u64 = 0
+    while guard < 4096 {
+        guard += 1
+        if cur == ancestor { return true }
+        let parent_opt = d.nodes[cur].parent
+        if parent_opt is .Some(p) {
+            cur = p
+        } else {
+            break
+        }
+    }
+    false
+}
+
+/// Root of the tree containing `node`: the Document (0) or a ShadowRoot node.
+pub fn Document.root_node(d: Document, node: u64) -> u64 {
+    if !node_ok(d, node) { return node }
+    let cur = node
+    let guard: u64 = 0
+    while guard < 4096 {
+        guard += 1
+        let parent_opt = d.nodes[cur].parent
+        if parent_opt is .Some(p) {
+            cur = p
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+pub fn Document.get_root_node(d: Document, node: u64) -> u64 {
+    d.root_node(node)
+}
+
+pub fn Document.has_child_nodes(d: Document, node: u64) -> bool {
+    if !node_ok(d, node) { return false }
+    !d.nodes[node].children.is_empty()
+}
+
+pub fn Document.first_child(d: Document, node: u64) -> Option<u64> {
+    if !node_ok(d, node) || d.nodes[node].children.is_empty() { return .None }
+    .Some(d.nodes[node].children[0])
+}
+
+pub fn Document.last_child(d: Document, node: u64) -> Option<u64> {
+    if !node_ok(d, node) || d.nodes[node].children.is_empty() { return .None }
+    let n = d.nodes[node].children.len()
+    .Some(d.nodes[node].children[n - 1])
+}
+
+pub fn Document.next_sibling(d: Document, node: u64) -> Option<u64> {
+    if !node_ok(d, node) { return .None }
+    let parent_opt = d.nodes[node].parent
+    let .Some(parent) = parent_opt else { return .None }
+    let idx_opt = child_index(d, parent, node)
+    let .Some(idx) = idx_opt else { return .None }
+    if idx + 1 < d.nodes[parent].children.len() {
+        .Some(d.nodes[parent].children[idx + 1])
+    } else {
+        .None
+    }
+}
+
+pub fn Document.previous_sibling(d: Document, node: u64) -> Option<u64> {
+    if !node_ok(d, node) { return .None }
+    let parent_opt = d.nodes[node].parent
+    let .Some(parent) = parent_opt else { return .None }
+    let idx_opt = child_index(d, parent, node)
+    let .Some(idx) = idx_opt else { return .None }
+    if idx > 0 {
+        .Some(d.nodes[parent].children[idx - 1])
+    } else {
+        .None
+    }
+}
+
+pub fn Document.first_element_child(d: Document, node: u64) -> Option<u64> {
+    if !node_ok(d, node) { return .None }
+    for c in d.nodes[node].children {
+        if d.is_element(c) { return .Some(c) }
+    }
+    .None
+}
+
+pub fn Document.last_element_child(d: Document, node: u64) -> Option<u64> {
+    if !node_ok(d, node) { return .None }
+    let kids = d.nodes[node].children
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        if d.is_element(kids[i]) { return .Some(kids[i]) }
+    }
+    .None
+}
+
+pub fn Document.next_element_sibling(d: Document, node: u64) -> Option<u64> {
+    if !node_ok(d, node) { return .None }
+    let parent_opt = d.nodes[node].parent
+    let .Some(parent) = parent_opt else { return .None }
+    let idx_opt = child_index(d, parent, node)
+    let .Some(idx) = idx_opt else { return .None }
+    let i = idx + 1
+    while i < d.nodes[parent].children.len() {
+        let sib = d.nodes[parent].children[i]
+        if d.is_element(sib) { return .Some(sib) }
+        i += 1
+    }
+    .None
+}
+
+pub fn Document.previous_element_sibling(d: Document, node: u64) -> Option<u64> {
+    if !node_ok(d, node) { return .None }
+    let parent_opt = d.nodes[node].parent
+    let .Some(parent) = parent_opt else { return .None }
+    let idx_opt = child_index(d, parent, node)
+    let .Some(idx) = idx_opt else { return .None }
+    let i = idx
+    while i > 0 {
+        i -= 1
+        let sib = d.nodes[parent].children[i]
+        if d.is_element(sib) { return .Some(sib) }
+    }
+    .None
+}
+
+/// Detaches `node` from its current parent (if any) and queues the childList mutation.
+priv fn detach_for_move(mut d: Document, node: u64) -> bool {
+    let parent_opt = d.nodes[node].parent
+    let .Some(parent) = parent_opt else { return false }
+    let idx_opt = child_index(d, parent, node)
+    let .Some(idx) = idx_opt else {
+        d.nodes[node].parent = .None
+        return false
+    }
+    let prev: Option<u64> = if idx > 0 { .Some(d.nodes[parent].children[idx - 1]) } else { .None }
+    let next: Option<u64> = if idx + 1 < d.nodes[parent].children.len() { .Some(d.nodes[parent].children[idx + 1]) } else { .None }
+    let gone = d.nodes[parent].children.try_remove(idx)
+    let _ = gone
+    d.nodes[node].parent = .None
+    let added = Vec.new<u64>()
+    let removed = Vec.new<u64>()
+    removed.push(node)
+    queue_child_list_mutation(mut d, parent, added, removed, prev, next)
+    true
+}
+
+priv fn insert_at(mut v: Vec<u64>, pos: u64, value: u64) {
+    v.push(value)
+    let i = v.len() - 1
+    while i > pos {
+        v[i] = v[i - 1]
+        i -= 1
+    }
+    v[pos] = value
+}
+
+priv fn insert_single(mut d: Document, parent: u64, node: u64, index: u64) {
+    d.nodes[node].parent = .Some(parent)
+    let pos = if index > d.nodes[parent].children.len() { d.nodes[parent].children.len() } else { index }
+    if pos == d.nodes[parent].children.len() {
+        d.nodes[parent].children.push(node)
+    } else {
+        insert_at(mut d.nodes[parent].children, pos, node)
+    }
+    let prev: Option<u64> = if pos > 0 { .Some(d.nodes[parent].children[pos - 1]) } else { .None }
+    let next: Option<u64> = if pos + 1 < d.nodes[parent].children.len() { .Some(d.nodes[parent].children[pos + 1]) } else { .None }
+    let added = Vec.new<u64>()
+    added.push(node)
+    let removed = Vec.new<u64>()
+    queue_child_list_mutation(mut d, parent, added, removed, prev, next)
+}
+
+/// Inserts `new_child` into `parent` before `reference` (None appends). Returns false on
+/// invalid arguments (missing reference, cycle, Document/ShadowRoot as child).
+pub fn Document.insert_before(mut d: Document, parent: u64, new_child: u64, reference: Option<u64>) -> bool {
+    if !node_ok(d, parent) || !node_ok(d, new_child) { return false }
+    let target_parent = content_target(d, parent)
+    if new_child == d.root || new_child == target_parent || is_shadow_root_node(d, new_child) { return false }
+    if d.contains(new_child, target_parent) { return false }
+    let index = d.nodes[target_parent].children.len()
+    if reference is .Some(r) {
+        if !node_ok(d, r) { return false }
+        let ridx_opt = child_index(d, target_parent, r)
+        let .Some(ridx) = ridx_opt else { return false }
+        if r == new_child { return true }
+        index = ridx
+    }
+    if d.nodes[new_child].fragment {
+        let kids = d.children_of(new_child)
+        if kids.is_empty() { return true }
+        d.nodes[new_child].children.clear()
+        let removed = Vec.new<u64>()
+        for k in 0..kids.len() {
+            removed.push(kids[k])
+        }
+        let no_added = Vec.new<u64>()
+        queue_child_list_mutation(mut d, new_child, no_added, removed, .None, .None)
+        let added = Vec.new<u64>()
+        for k in 0..kids.len() {
+            let kid = kids[k]
+            d.nodes[kid].parent = .Some(target_parent)
+            let pos = index + k
+            if pos >= d.nodes[target_parent].children.len() {
+                d.nodes[target_parent].children.push(kid)
+            } else {
+                insert_at(mut d.nodes[target_parent].children, pos, kid)
+            }
+            added.push(kid)
+        }
+        let prev: Option<u64> = if index > 0 { .Some(d.nodes[target_parent].children[index - 1]) } else { .None }
+        let after = index + kids.len()
+        let next: Option<u64> = if after < d.nodes[target_parent].children.len() { .Some(d.nodes[target_parent].children[after]) } else { .None }
+        let no_removed = Vec.new<u64>()
+        queue_child_list_mutation(mut d, target_parent, added, no_removed, prev, next)
+        return true
+    }
+    let old_parent_opt = d.nodes[new_child].parent
+    if old_parent_opt is .Some(old_parent) {
+        if old_parent == target_parent {
+            let old_idx_opt = child_index(d, target_parent, new_child)
+            if old_idx_opt is .Some(old_idx) {
+                if old_idx == index { return true }
+                if old_idx < index { index -= 1 }
+            }
+        }
+        let _ = detach_for_move(mut d, new_child)
+    }
+    insert_single(mut d, target_parent, new_child, index)
+    true
+}
+
+/// Appends `child` to `parent` (same as insert_before with no reference). A DocumentFragment
+/// child moves its children instead of being inserted itself.
 pub fn Document.append_child(mut d: Document, parent: u64, child: u64) {
-    d.nodes[child].parent = .Some(parent)
-    d.nodes[parent].children.push(child)
+    let ok = d.insert_before(parent, child, .None)
+    let _ = ok
+}
+
+pub fn Document.remove_child(mut d: Document, parent: u64, child: u64) -> bool {
+    if !node_ok(d, parent) || !node_ok(d, child) { return false }
+    let target_parent = content_target(d, parent)
+    let idx_opt = child_index(d, target_parent, child)
+    let .Some(idx) = idx_opt else { return false }
+    let prev: Option<u64> = if idx > 0 { .Some(d.nodes[target_parent].children[idx - 1]) } else { .None }
+    let next: Option<u64> = if idx + 1 < d.nodes[target_parent].children.len() { .Some(d.nodes[target_parent].children[idx + 1]) } else { .None }
+    let gone = d.nodes[target_parent].children.try_remove(idx)
+    let _ = gone
+    d.nodes[child].parent = .None
+    let added = Vec.new<u64>()
+    let removed = Vec.new<u64>()
+    removed.push(child)
+    queue_child_list_mutation(mut d, target_parent, added, removed, prev, next)
+    true
+}
+
+pub fn Document.replace_child(mut d: Document, parent: u64, new_child: u64, old_child: u64) -> bool {
+    if !node_ok(d, parent) || !node_ok(d, new_child) || !node_ok(d, old_child) { return false }
+    let cparent = content_target(d, parent)
+    if child_index(d, cparent, old_child).is_none() { return false }
+    if new_child == old_child { return true }
+    if !d.insert_before(parent, new_child, .Some(old_child)) { return false }
+    d.remove_child(parent, old_child)
+}
+
+pub fn Document.parent(d: Document, node: u64) -> Option<u64> {
+    if !node_ok(d, node) { return .None }
+    d.nodes[node].parent
+}
+
+pub fn Document.parent_of(d: Document, node: u64) -> Option<u64> {
+    d.parent(node)
+}
+
+pub fn Document.parent_element(d: Document, node: u64) -> Option<u64> {
+    if !node_ok(d, node) { return .None }
+    let parent_opt = d.nodes[node].parent
+    let .Some(parent) = parent_opt else { return .None }
+    if d.is_element(parent) { .Some(parent) } else { .None }
 }
 
 pub fn Document.set_attribute(mut d: Document, node: u64, name: str, value: str) {
-    if node >= d.nodes.len() { return }
+    if !node_ok(d, node) { return }
     match d.nodes[node].kind {
         NodeKind.Element { .. } => {
             for i in 0..d.nodes[node].attrs.len() {
                 if d.nodes[node].attrs[i].name == name {
+                    let old = d.nodes[node].attrs[i].value.clone()
+                    if old == value { return }
                     d.nodes[node].attrs[i].value = value.clone()
+                    queue_attribute_mutation(mut d, node, name, old)
                     return
                 }
             }
             d.nodes[node].attrs.push(Attr { name: name.clone(), value: value.clone() })
+            queue_attribute_mutation(mut d, node, name, "")
         },
         _ => {},
     }
 }
 
+pub fn Document.remove_attribute(mut d: Document, node: u64, name: str) -> bool {
+    if !node_ok(d, node) { return false }
+    match d.nodes[node].kind {
+        NodeKind.Element { .. } => {
+            for i in 0..d.nodes[node].attrs.len() {
+                if d.nodes[node].attrs[i].name == name {
+                    let old = d.nodes[node].attrs[i].value.clone()
+                    let gone = d.nodes[node].attrs.try_remove(i)
+                    let _ = gone
+                    queue_attribute_mutation(mut d, node, name, old)
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn Document.has_attribute(d: Document, node: u64, name: str) -> bool {
+    if !node_ok(d, node) { return false }
+    for i in 0..d.nodes[node].attrs.len() {
+        if d.nodes[node].attrs[i].name == name { return true }
+    }
+    false
+}
+
+pub fn Document.attribute_names(d: Document, node: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !node_ok(d, node) { return out }
+    for i in 0..d.nodes[node].attrs.len() {
+        out.push(d.nodes[node].attrs[i].name.clone())
+    }
+    out
+}
+
 pub fn Document.attribute(d: Document, node: u64, name: str) -> Option<str> {
-    for a in d.nodes[node].attrs {
-        if a.name == name { return .Some(a.value.clone()) }
+    if !node_ok(d, node) { return .None }
+    for i in 0..d.nodes[node].attrs.len() {
+        if d.nodes[node].attrs[i].name == name { return .Some(d.nodes[node].attrs[i].value.clone()) }
     }
     .None
 }
 
 pub fn Document.tag_name(d: Document, node: u64) -> str {
+    if !node_ok(d, node) { return "" }
     match d.nodes[node].kind {
         NodeKind.Element { tag } => tag.clone(),
         _ => "",
@@ -108,12 +778,7 @@ pub fn Document.id(d: Document, node: u64) -> str {
 
 pub fn Document.classes(d: Document, node: u64) -> Vec<str> {
     let raw = d.attribute(node, "class") ?? ""
-    let out = Vec.new<str>()
-    for part in raw.split(" ") {
-        let p = part.trim()
-        if !p.is_empty() { out.push(p.clone()) }
-    }
-    out
+    split_ascii_ws(raw)
 }
 
 pub fn Document.has_class(d: Document, node: u64, name: str) -> bool {
@@ -124,6 +789,7 @@ pub fn Document.has_class(d: Document, node: u64, name: str) -> bool {
 }
 
 pub fn Document.children_of(d: Document, node: u64) -> Vec<u64> {
+    if !node_ok(d, node) { return Vec.new<u64>() }
     let out = Vec.with_capacity<u64>(d.nodes[node].children.len())
     for c in d.nodes[node].children {
         out.push(c)
@@ -131,11 +797,8 @@ pub fn Document.children_of(d: Document, node: u64) -> Vec<u64> {
     out
 }
 
-pub fn Document.parent_of(d: Document, node: u64) -> Option<u64> {
-    d.nodes[node].parent
-}
-
 pub fn Document.is_element(d: Document, node: u64) -> bool {
+    if !node_ok(d, node) { return false }
     match d.nodes[node].kind {
         NodeKind.Element { .. } => true,
         _ => false,
@@ -143,6 +806,7 @@ pub fn Document.is_element(d: Document, node: u64) -> bool {
 }
 
 pub fn Document.text_content(d: Document, node: u64) -> str {
+    if !node_ok(d, node) { return "" }
     let out = std.bytes.Bytes.new()
     collect_text(d, node, mut out)
     out.to_str() ?? ""
@@ -157,6 +821,111 @@ fn collect_text(d: Document, node: u64, mut out: std.bytes.Bytes) {
             }
         },
         NodeKind.Comment { .. } => {},
+    }
+}
+
+priv fn replace_all_with_text(mut d: Document, target: u64, text: str) {
+    let old_kids = d.children_of(target)
+    if old_kids.is_empty() && text.is_empty() { return }
+    d.nodes[target].children.clear()
+    for k in 0..old_kids.len() {
+        d.nodes[old_kids[k]].parent = .None
+    }
+    let added = Vec.new<u64>()
+    if !text.is_empty() {
+        let tid = d.create_text(text)
+        d.nodes[tid].parent = .Some(target)
+        d.nodes[target].children.push(tid)
+        added.push(tid)
+    }
+    let removed = Vec.new<u64>()
+    for k in 0..old_kids.len() {
+        removed.push(old_kids[k])
+    }
+    queue_child_list_mutation(mut d, target, added, removed, .None, .None)
+}
+
+/// Sets textContent: elements/fragments replace children with one Text node (or none);
+/// Text and Comment nodes replace their data.
+pub fn Document.set_text_content(mut d: Document, node: u64, text: str) {
+    if !node_ok(d, node) { return }
+    if d.nodes[node].fragment || d.is_element(node) {
+        let target = content_target(d, node)
+        replace_all_with_text(mut d, target, text)
+        return
+    }
+    match d.nodes[node].kind {
+        NodeKind.Text { .. } | NodeKind.Comment { .. } => {
+            let old = match d.nodes[node].kind {
+                NodeKind.Text { data } => data.clone(),
+                NodeKind.Comment { data } => data.clone(),
+                _ => "",
+            }
+            if old == text { return }
+            match d.nodes[node].kind {
+                NodeKind.Text { .. } => { d.nodes[node].kind = NodeKind.Text { data: text.clone() } },
+                NodeKind.Comment { .. } => { d.nodes[node].kind = NodeKind.Comment { data: text.clone() } },
+                _ => {},
+            }
+            queue_character_data_mutation(mut d, node, old)
+        },
+        _ => {},
+    }
+}
+
+/// Clones a node (attributes and, when `deep`, descendants). Does not copy listeners or
+/// shadow roots; a cloned `<template>` keeps its content fragment with cloned children.
+pub fn Document.clone_node(mut d: Document, node: u64, deep: bool) -> u64 {
+    if !node_ok(d, node) { return 0 }
+    if node == d.root { return 0 }
+    let kind_tag = match d.nodes[node].kind {
+        NodeKind.Element { tag } => tag.clone(),
+        _ => "",
+    }
+    if !kind_tag.is_empty() {
+        let copy = d.create_element(kind_tag)
+        let acount = d.nodes[node].attrs.len()
+        for i in 0..acount {
+            let aname = d.nodes[node].attrs[i].name.clone()
+            let aval = d.nodes[node].attrs[i].value.clone()
+            d.nodes[copy].attrs.push(Attr { name: aname, value: aval })
+        }
+        if deep {
+            let src_opt = d.nodes[node].template_content
+            if src_opt is .Some(src_frag) {
+                let dst_opt = d.nodes[copy].template_content
+                if dst_opt is .Some(dst_frag) {
+                    let kids = d.children_of(src_frag)
+                    for k in 0..kids.len() {
+                        let c = d.clone_node(kids[k], true)
+                        let _ = d.insert_before(dst_frag, c, .None)
+                    }
+                }
+            }
+            let kids = d.children_of(node)
+            for k in 0..kids.len() {
+                let c = d.clone_node(kids[k], true)
+                let _ = d.insert_before(copy, c, .None)
+            }
+        }
+        return copy
+    }
+    let is_frag = d.nodes[node].fragment
+    if is_frag {
+        let copy = d.create_document_fragment()
+        if deep {
+            let kids = d.children_of(node)
+            for k in 0..kids.len() {
+                let c = d.clone_node(kids[k], true)
+                let _ = d.insert_before(copy, c, .None)
+            }
+        }
+        return copy
+    }
+    match d.nodes[node].kind {
+        NodeKind.Text { data } => d.create_text(data.clone()),
+        NodeKind.Comment { data } => d.create_comment(data.clone()),
+        _ => 0,
     }
 }
 
@@ -187,4 +956,114 @@ pub fn Document.find_by_id(d: Document, id: str) -> Option<u64> {
 
 pub fn Document.node_count(d: Document) -> u64 {
     d.nodes.len()
+}
+
+/// Sets readyState ("loading" / "interactive" / "complete").
+pub fn Document.set_ready_state(mut d: Document, state: ReadyState) {
+    d.ready = state
+}
+
+pub fn Document.ready_state(d: Document) -> str {
+    d.ready.name()
+}
+
+/// Strip leading/trailing ASCII whitespace and collapse internal runs to one space.
+priv fn strip_collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let started = false
+    let pending = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_ws(b) {
+            if started { pending = true }
+        } else {
+            if pending {
+                out.push_byte(' ')
+                pending = false
+            }
+            out.push_byte(b)
+            started = true
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_first_tag(d: Document, tag: str) -> Option<u64> {
+    if !node_ok(d, d.root) { return .None }
+    let stack = Vec.new<u64>()
+    let kids = d.children_of(d.root)
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        stack.push(kids[i])
+    }
+    while !stack.is_empty() {
+        let node = stack.pop() ?? 0
+        if d.is_element(node) && eq_ascii_ci(d.tag_name(node), tag) {
+            return .Some(node)
+        }
+        let ck = d.children_of(node)
+        let j = ck.len()
+        while j > 0 {
+            j -= 1
+            stack.push(ck[j])
+        }
+    }
+    .None
+}
+
+/// Document.title getter: child text content of the first `<title>` element in tree order,
+/// with ASCII whitespace stripped and collapsed.
+pub fn Document.title(d: Document) -> str {
+    let title_opt = find_first_tag(d, "title")
+    let .Some(title_el) = title_opt else { return "" }
+    strip_collapse_ws(d.text_content(title_el))
+}
+
+/// Document.title setter: replaces the first `<title>` element's text, or creates one in
+/// `<head>` when missing.
+pub fn Document.set_title(mut d: Document, title: str) {
+    let existing = find_first_tag(d, "title")
+    if existing is .Some(title_el) {
+        replace_all_with_text(mut d, title_el, title)
+        return
+    }
+    let head_opt = find_first_tag(d, "head")
+    let .Some(head) = head_opt else { return }
+    let title_el = d.create_element("title")
+    d.append_child(head, title_el)
+    if !title.is_empty() {
+        let t = d.create_text(title)
+        d.append_child(title_el, t)
+    }
+}
+
+/// WebIDL nodeType numeric constants: 1 Element, 3 Text, 8 Comment, 9 Document, 11 Fragment.
+pub fn Document.node_type(d: Document, node: u64) -> u8 {
+    if !node_ok(d, node) { return 0 }
+    if node == d.root { return 9 }
+    if d.nodes[node].fragment { return 11 }
+    match d.nodes[node].kind {
+        NodeKind.Element { .. } => 1,
+        NodeKind.Text { .. } => 3,
+        NodeKind.Comment { .. } => 8,
+        NodeKind.Document => 9,
+    }
+}
+
+/// HTML nodeName: uppercase tag for elements, "#text", "#comment", "#document",
+/// "#document-fragment" or "#shadow-root".
+pub fn Document.node_name(d: Document, node: u64) -> str {
+    if !node_ok(d, node) { return "" }
+    if node == d.root { return "#document" }
+    if d.nodes[node].fragment {
+        if d.nodes[node].shadow_host.is_some() { return "#shadow-root" }
+        return "#document-fragment"
+    }
+    match d.nodes[node].kind {
+        NodeKind.Element { tag } => ascii_upper(tag),
+        NodeKind.Text { .. } => "#text",
+        NodeKind.Comment { .. } => "#comment",
+        NodeKind.Document => "#document",
+    }
 }

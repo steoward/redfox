@@ -43,3 +43,1492 @@ test "text content skips comments" {
     d.append_child(div, t)
     assert d.text_content(div) == "shown"
 }
+
+fn tf_find_byte(s: str, from: u64, target: u8) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == target { return i }
+        i += 1
+    }
+    u64.MAX
+}
+
+fn tf_find_ws(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if is_ascii_ws(s.byte(i)) { return i }
+        i += 1
+    }
+    u64.MAX
+}
+
+fn tf_void(tag: str) -> bool {
+    let lower = ascii_lower(tag)
+    match lower {
+        "br" | "img" | "input" | "hr" | "meta" | "link" => true,
+        _ => false,
+    }
+}
+
+fn tf_parse_attrs(mut d: Document, el: u64, attrs: str) {
+    let n = attrs.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(attrs.byte(i)) { i += 1 }
+        if i >= n { break }
+        let ns = i
+        while i < n && !is_ascii_ws(attrs.byte(i)) && attrs.byte(i) != '=' { i += 1 }
+        let aname = attrs[ns..i].clone()
+        while i < n && is_ascii_ws(attrs.byte(i)) { i += 1 }
+        let val = ""
+        if i < n && attrs.byte(i) == '=' {
+            i += 1
+            while i < n && is_ascii_ws(attrs.byte(i)) { i += 1 }
+            if i < n && (attrs.byte(i) == '"' || attrs.byte(i) == '\'') {
+                let q = attrs.byte(i)
+                i += 1
+                let vs = i
+                while i < n && attrs.byte(i) != q { i += 1 }
+                val = attrs[vs..i].clone()
+                if i < n { i += 1 }
+            } else {
+                let vs = i
+                while i < n && !is_ascii_ws(attrs.byte(i)) { i += 1 }
+                val = attrs[vs..i].clone()
+            }
+        }
+        if !aname.is_empty() {
+            d.set_attribute(el, aname, val)
+        }
+    }
+}
+
+fn tf_fragment_parser(mut d: Document, dest: u64, context: u64, markup: str) -> bool {
+    let _ = context
+    let stack = Vec.new<u64>()
+    stack.push(dest)
+    let n = markup.len()
+    let i: u64 = 0
+    while i < n {
+        if markup.byte(i) == '<' {
+            let close = tf_find_byte(markup, i + 1, '>')
+            if close == u64.MAX { return false }
+            let inner = markup[i + 1..close].trim()
+            if inner.starts_with("/") {
+                if stack.len() > 1 {
+                    let p = stack.pop() ?? 0
+                    let _ = p
+                }
+            } else {
+                let self_close = inner.ends_with("/")
+                let body = if self_close { inner[..inner.len() - 1].trim() } else { inner }
+                let sp = tf_find_ws(body, 0)
+                let tag_end = if sp == u64.MAX { body.len() } else { sp }
+                let tag = body[0..tag_end].clone()
+                let el = d.create_element(tag)
+                if sp != u64.MAX {
+                    tf_parse_attrs(mut d, el, body[sp..body.len()].trim())
+                }
+                let parent = stack[stack.len() - 1]
+                let _ = d.insert_before(parent, el, .None)
+                if !self_close && !tf_void(tag) {
+                    stack.push(el)
+                }
+            }
+            i = close + 1
+        } else {
+            let next = tf_find_byte(markup, i, '<')
+            let end = if next == u64.MAX { n } else { next }
+            let raw = markup[i..end].clone()
+            if !raw.is_empty() {
+                let t = d.create_text(raw)
+                let parent = stack[stack.len() - 1]
+                let _ = d.insert_before(parent, t, .None)
+            }
+            i = end
+        }
+    }
+    true
+}
+
+fn tf_ul_only_parser(mut d: Document, dest: u64, context: u64, markup: str) -> bool {
+    if d.tag_name(context) != "ul" { return false }
+    tf_fragment_parser(mut d, dest, context, markup)
+}
+
+fn tf_noop(mut ev: Event) {
+    let _ = ev
+}
+
+fn tf_stop(mut ev: Event) {
+    ev.stop_propagation()
+}
+
+fn tf_stop_now(mut ev: Event) {
+    ev.stop_immediate_propagation()
+}
+
+fn tf_prevent(mut ev: Event) {
+    ev.prevent_default()
+}
+
+fn tf_mark(mut ev: Event) {
+    ev.detail = "marked"
+}
+
+fn tf_observer_cb(mut d: Document, id: u64, records: Vec<MutationRecord>) {
+    let _ = id
+    let _ = records
+    let m = d.create_element("callback-marker")
+    d.append_child(0, m)
+}
+
+fn tf_sample_doc() -> Document {
+    let d = Document.new()
+    let html = d.create_element("html")
+    let head = d.create_element("head")
+    let title = d.create_element("title")
+    let body = d.create_element("body")
+    d.append_child(0, html)
+    d.append_child(html, head)
+    d.append_child(html, body)
+    d.append_child(head, title)
+    let t = d.create_text("Sample")
+    d.append_child(title, t)
+    d
+}
+
+test "tree insert before remove replace" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let ul = d.create_element("ul")
+    d.append_child(body, ul)
+    let a = d.create_element("li")
+    let b = d.create_element("li")
+    let c = d.create_element("li")
+    d.append_child(ul, a)
+    d.append_child(ul, c)
+    assert d.insert_before(ul, b, .Some(c))
+    let kids = d.children_of(ul)
+    assert kids.len() == 3
+    assert kids[0] == a
+    assert kids[1] == b
+    assert kids[2] == c
+    assert (d.first_child(ul) ?? 0) == a
+    assert (d.last_child(ul) ?? 0) == c
+    assert (d.next_sibling(a) ?? 0) == b
+    assert (d.previous_sibling(c) ?? 0) == b
+    assert d.previous_sibling(a).is_none()
+    assert d.next_sibling(c).is_none()
+    assert (d.parent(b) ?? 0) == ul
+    assert (d.parent_element(b) ?? 0) == ul
+    assert d.has_child_nodes(ul)
+    assert !d.has_child_nodes(b)
+    assert d.contains(ul, c)
+    assert d.contains(c, c)
+    assert !d.contains(c, ul)
+    let x = d.create_element("li")
+    let ghost = d.create_element("li")
+    assert !d.insert_before(ul, x, .Some(ghost))
+    assert d.parent(x).is_none()
+    assert d.insert_before(ul, x, .None)
+    assert (d.last_child(ul) ?? 0) == x
+    assert d.remove_child(ul, b)
+    assert d.parent(b).is_none()
+    assert !d.remove_child(ul, b)
+    let y = d.create_element("li")
+    assert d.replace_child(ul, y, x)
+    let after = d.children_of(ul)
+    assert after.len() == 3
+    assert after[0] == a
+    assert after[1] == c
+    assert after[2] == y
+    assert d.parent(x).is_none()
+}
+
+test "moving a node detaches it from its old parent" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    let div1 = d.create_element("div")
+    let div2 = d.create_element("div")
+    let p = d.create_element("p")
+    d.append_child(0, body)
+    d.append_child(body, div1)
+    d.append_child(body, div2)
+    d.append_child(div1, p)
+    d.append_child(div2, p)
+    assert d.children_of(div1).is_empty()
+    assert d.children_of(div2).len() == 1
+    assert (d.parent(p) ?? 0) == div2
+    d.append_child(p, div2)
+    assert (d.parent(div2) ?? 0) == body
+    assert d.children_of(p).is_empty()
+    let body2 = d.create_element("body")
+    d.append_child(p, body2)
+    assert (d.parent(body2) ?? 0) == p
+    d.append_child(body2, p)
+    assert (d.parent(p) ?? 0) == div2
+    d.append_child(0, body)
+    assert d.parent(0).is_none()
+}
+
+test "document fragment insertion moves children" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let frag = d.create_document_fragment()
+    assert d.is_document_fragment(frag)
+    assert !d.is_element(frag)
+    assert d.node_name(frag) == "#document-fragment"
+    let s1 = d.create_element("span")
+    let s2 = d.create_element("span")
+    d.append_child(frag, s1)
+    d.append_child(frag, s2)
+    assert d.children_of(frag).len() == 2
+    d.append_child(body, frag)
+    assert d.children_of(frag).is_empty()
+    let kids = d.children_of(body)
+    assert kids.len() == 2
+    assert kids[0] == s1
+    assert kids[1] == s2
+    assert (d.parent(s1) ?? 0) == body
+    let ref = d.create_element("b")
+    d.append_child(body, ref)
+    let frag2 = d.create_document_fragment()
+    let i1 = d.create_element("i")
+    let i2 = d.create_element("i")
+    d.append_child(frag2, i1)
+    d.append_child(frag2, i2)
+    assert d.insert_before(body, frag2, .Some(ref))
+    let all = d.children_of(body)
+    assert all.len() == 5
+    assert all[0] == s1
+    assert all[1] == s2
+    assert all[2] == i1
+    assert all[3] == i2
+    assert all[4] == ref
+    assert d.children_of(frag2).is_empty()
+}
+
+test "clone node deep and shallow" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let div = d.create_element("div")
+    d.set_attribute(div, "class", "card")
+    d.append_child(body, div)
+    let span = d.create_element("span")
+    d.append_child(div, span)
+    let t = d.create_text("hi")
+    d.append_child(span, t)
+    let shallow = d.clone_node(div, false)
+    assert shallow != div
+    assert d.tag_name(shallow) == "div"
+    assert (d.attribute(shallow, "class") ?? "") == "card"
+    assert d.children_of(shallow).is_empty()
+    assert d.parent(shallow).is_none()
+    let deep = d.clone_node(div, true)
+    let kids = d.children_of(deep)
+    assert kids.len() == 1
+    assert kids[0] != span
+    assert d.tag_name(kids[0]) == "span"
+    assert d.text_content(deep) == "hi"
+    let dt = d.clone_node(t, false)
+    assert d.text_content(dt) == "hi"
+    let cm = d.create_comment("c")
+    let cm2 = d.clone_node(cm, false)
+    assert d.node_name(cm2) == "#comment"
+    assert d.clone_node(0, true) == 0
+}
+
+test "text content set on elements and text nodes" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let div = d.create_element("div")
+    d.append_child(body, div)
+    let p = d.create_element("p")
+    let t = d.create_text("old")
+    d.append_child(div, p)
+    d.append_child(p, t)
+    d.set_text_content(div, "hello")
+    let kids = d.children_of(div)
+    assert kids.len() == 1
+    assert d.is_text(kids[0])
+    assert d.text_content(div) == "hello"
+    assert d.parent(p).is_none()
+    d.set_text_content(div, "")
+    assert d.children_of(div).is_empty()
+    assert d.text_content(div) == ""
+    let t2 = d.create_text("a")
+    d.set_text_content(t2, "b")
+    assert d.text_content(t2) == "b"
+    assert d.is_text(t2)
+    let cm = d.create_comment("x")
+    d.set_text_content(cm, "y")
+    assert d.text_content(cm) == ""
+    let cm_outer = d.outer_html(cm)
+    assert cm_outer == "<!--y-->"
+    d.set_text_content(0, "ignored")
+    assert d.children_of(0).len() == 1
+}
+
+test "attributes set get remove names" {
+    let d = Document.new()
+    let div = d.create_element("div")
+    d.set_attribute(div, "data-a", "1")
+    d.set_attribute(div, "data-b", "2")
+    assert d.has_attribute(div, "data-a")
+    assert !d.has_attribute(div, "data-c")
+    let names = d.attribute_names(div)
+    assert names.len() == 2
+    assert names[0] == "data-a"
+    assert names[1] == "data-b"
+    d.set_attribute(div, "data-a", "9")
+    let names2 = d.attribute_names(div)
+    assert names2[0] == "data-a"
+    assert (d.attribute(div, "data-a") ?? "") == "9"
+    assert d.remove_attribute(div, "data-a")
+    assert !d.remove_attribute(div, "data-a")
+    assert d.attribute(div, "data-a").is_none()
+    assert d.attribute_names(div).len() == 1
+    let t = d.create_text("x")
+    d.set_attribute(t, "id", "no")
+    assert d.attribute(t, "id").is_none()
+    assert !d.remove_attribute(t, "id")
+    assert d.attribute(999, "id").is_none()
+    d.set_attribute(999, "id", "x")
+    assert !d.remove_attribute(999, "id")
+    assert d.attribute_names(999).is_empty()
+}
+
+test "serialization outer and inner html" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let div = d.create_element("div")
+    d.set_attribute(div, "id", "main")
+    d.set_attribute(div, "class", "a b")
+    d.append_child(body, div)
+    let p = d.create_element("p")
+    d.append_child(div, p)
+    let t = d.create_text("Hello & <world>")
+    d.append_child(p, t)
+    let img = d.create_element("img")
+    d.set_attribute(img, "src", "x.png")
+    d.set_attribute(img, "alt", "a\"b")
+    d.append_child(div, img)
+    let br = d.create_element("br")
+    d.append_child(div, br)
+    let cm = d.create_comment("note")
+    d.append_child(div, cm)
+    let script = d.create_element("script")
+    let st = d.create_text("if (a < b && c > d) { x(); }")
+    d.append_child(script, st)
+    d.append_child(div, script)
+    assert d.outer_html(p) == "<p>Hello &amp; &lt;world&gt;</p>"
+    assert d.inner_html(p) == "Hello &amp; &lt;world&gt;"
+    assert d.outer_html(t) == "Hello &amp; &lt;world&gt;"
+    assert d.outer_html(img) == "<img src=\"x.png\" alt=\"a&quot;b\">"
+    assert d.inner_html(img) == ""
+    assert d.outer_html(br) == "<br>"
+    assert d.outer_html(cm) == "<!--note-->"
+    assert d.outer_html(script) == "<script>if (a < b && c > d) { x(); }</script>"
+    assert d.inner_html(script) == "if (a < b && c > d) { x(); }"
+    let inner = d.inner_html(div)
+    let want = "<p>Hello &amp; &lt;world&gt;</p><img src=\"x.png\" alt=\"a&quot;b\"><br><!--note--><script>if (a < b && c > d) { x(); }</script>"
+    assert inner == want
+    assert d.outer_html(div) == "<div id=\"main\" class=\"a b\">$want</div>"
+    let nb = std.bytes.Bytes.new()
+    nb.push_byte(0xC2)
+    nb.push_byte(0xA0)
+    let nb_str = nb.to_str() ?? ""
+    let p2 = d.create_element("p")
+    d.set_attribute(p2, "title", "x&y \"${nb_str}\"")
+    let nt = d.create_text("a${nb_str}b")
+    d.append_child(p2, nt)
+    assert d.outer_html(p2) == "<p title=\"x&amp;y &quot;&nbsp;&quot;\">a&nbsp;b</p>"
+}
+
+test "inner html parser hook" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let div = d.create_element("div")
+    d.append_child(body, div)
+    let old = d.create_element("p")
+    d.append_child(div, old)
+    assert !d.has_fragment_parser()
+    assert !d.set_inner_html(div, "<b>x</b>")
+    assert d.children_of(div).len() == 1
+    assert d.children_of(div)[0] == old
+    d.set_fragment_parser(tf_fragment_parser)
+    assert d.has_fragment_parser()
+    assert d.set_inner_html(div, "<p class=\"x\">Hi</p><span>there</span>")
+    let kids = d.children_of(div)
+    assert kids.len() == 2
+    assert d.tag_name(kids[0]) == "p"
+    assert (d.attribute(kids[0], "class") ?? "") == "x"
+    assert d.text_content(kids[0]) == "Hi"
+    assert d.tag_name(kids[1]) == "span"
+    assert d.text_content(kids[1]) == "there"
+    assert d.parent(old).is_none()
+    assert d.inner_html(div) == "<p class=\"x\">Hi</p><span>there</span>"
+    assert d.set_inner_html(div, "")
+    assert d.children_of(div).is_empty()
+    let d2 = Document.new()
+    let div2 = d2.create_element("div")
+    d2.append_child(0, div2)
+    let keep = d2.create_element("p")
+    d2.append_child(div2, keep)
+    assert !d2.set_inner_html(div2, "<b>x</b>")
+    assert d2.children_of(div2).len() == 1
+    assert d2.set_inner_html(div2, "")
+    assert d2.children_of(div2).is_empty()
+}
+
+test "outer html setter and fragment parsing" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let a = d.create_element("div")
+    let b = d.create_element("p")
+    let c = d.create_element("span")
+    d.append_child(body, a)
+    d.append_child(body, b)
+    d.append_child(body, c)
+    d.set_fragment_parser(tf_fragment_parser)
+    let frag_opt = d.parse_fragment(body, "<i>x</i><b>y</b>")
+    assert frag_opt.is_some()
+    let frag = frag_opt ?? 0
+    assert d.is_document_fragment(frag)
+    assert d.children_of(frag).len() == 2
+    assert d.node_name(frag) == "#document-fragment"
+    assert d.inner_html(frag) == "<i>x</i><b>y</b>"
+    assert d.set_outer_html(b, "<em>X</em><strong>Y</strong>")
+    let kids = d.children_of(body)
+    assert kids.len() == 4
+    assert kids[0] == a
+    assert d.tag_name(kids[1]) == "em"
+    assert d.tag_name(kids[2]) == "strong"
+    assert kids[3] == c
+    assert d.parent(b).is_none()
+    assert d.inner_html(body) == "<div></div><em>X</em><strong>Y</strong><span></span>"
+    assert d.set_outer_html(c, "")
+    assert d.children_of(body).len() == 3
+    assert d.parent(c).is_none()
+    assert !d.set_outer_html(0, "<p>x</p>")
+    let detached = d.create_element("p")
+    assert !d.set_outer_html(detached, "<p>x</p>")
+    let d2 = Document.new()
+    let div2 = d2.create_element("div")
+    d2.append_child(0, div2)
+    let p2 = d2.create_element("p")
+    d2.append_child(div2, p2)
+    assert !d2.set_outer_html(p2, "<b>x</b>")
+    assert d2.children_of(div2).len() == 1
+    let d3 = Document.new()
+    let ul = d3.create_element("ul")
+    d3.append_child(0, ul)
+    let div3 = d3.create_element("div")
+    d3.append_child(0, div3)
+    d3.set_fragment_parser(tf_ul_only_parser)
+    assert d3.set_inner_html(ul, "<li>ok</li>")
+    assert d3.children_of(ul).len() == 1
+    assert !d3.set_inner_html(div3, "<li>no</li>")
+    assert d3.children_of(div3).is_empty()
+}
+
+test "template content" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let tpl = d.create_element("template")
+    d.append_child(body, tpl)
+    let tc_opt = d.template_content(tpl)
+    assert tc_opt.is_some()
+    let tc = tc_opt ?? 0
+    assert d.is_document_fragment(tc)
+    assert !d.is_document_fragment(tpl)
+    assert d.node_name(tc) == "#document-fragment"
+    let p = d.create_element("p")
+    d.set_attribute(p, "id", "tpl-p")
+    let t = d.create_text("inside")
+    d.append_child(p, t)
+    d.append_child(tpl, p)
+    assert d.children_of(tpl).is_empty()
+    assert d.children_of(tc).len() == 1
+    assert (d.parent(p) ?? 0) == tc
+    assert d.text_content(tpl) == ""
+    assert d.inner_html(tpl) == "<p id=\"tpl-p\">inside</p>"
+    assert d.outer_html(tpl) == "<template><p id=\"tpl-p\">inside</p></template>"
+    assert d.query_selector("p").is_none()
+    assert (d.query_selector("template") ?? 0) == tpl
+    assert d.get_element_by_id("tpl-p").is_none()
+    assert (d.find_by_id("tpl-p") ?? 0) == p
+    d.set_fragment_parser(tf_fragment_parser)
+    assert d.set_inner_html(tpl, "<b>bold</b>")
+    let kids = d.children_of(tc)
+    assert kids.len() == 1
+    assert d.tag_name(kids[0]) == "b"
+    assert d.inner_html(tpl) == "<b>bold</b>"
+    let clone = d.clone_node(tpl, true)
+    let clone_tc = d.template_content(clone) ?? 0
+    assert clone_tc != 0
+    assert clone_tc != tc
+    assert d.children_of(clone_tc).len() == 1
+    assert d.tag_name(d.children_of(clone_tc)[0]) == "b"
+    let shallow = d.clone_node(tpl, false)
+    let shallow_tc = d.template_content(shallow) ?? 0
+    assert shallow_tc != 0
+    assert d.children_of(shallow_tc).is_empty()
+    d.set_text_content(tpl, "text")
+    assert d.inner_html(tpl) == "text"
+    assert d.text_content(tpl) == ""
+}
+
+test "selectors type class id compound" {
+    let d = Document.new()
+    let html = d.create_element("html")
+    let body = d.create_element("body")
+    d.append_child(0, html)
+    d.append_child(html, body)
+    let div = d.create_element("div")
+    d.set_attribute(div, "id", "main")
+    d.set_attribute(div, "class", "card lead")
+    d.append_child(body, div)
+    let h1 = d.create_element("h1")
+    d.set_attribute(h1, "class", "title")
+    d.append_child(div, h1)
+    let p1 = d.create_element("p")
+    d.set_attribute(p1, "class", "lead")
+    d.append_child(div, p1)
+    let p2 = d.create_element("p")
+    d.set_attribute(p2, "id", "second")
+    d.append_child(div, p2)
+    let ul = d.create_element("ul")
+    d.set_attribute(ul, "id", "list")
+    d.append_child(body, ul)
+    let li1 = d.create_element("li")
+    d.set_attribute(li1, "class", "item first")
+    let li2 = d.create_element("li")
+    d.set_attribute(li2, "class", "item")
+    let li3 = d.create_element("li")
+    d.set_attribute(li3, "class", "item last")
+    d.append_child(ul, li1)
+    d.append_child(ul, li2)
+    d.append_child(ul, li3)
+    let span = d.create_element("span")
+    d.set_attribute(span, "data-role", "nav")
+    d.set_attribute(span, "title", "hello world")
+    d.append_child(body, span)
+    let a = d.create_element("a")
+    d.set_attribute(a, "href", "https://example.com/a.png")
+    d.set_attribute(a, "lang", "en-US")
+    d.append_child(body, a)
+    assert (d.query_selector("p") ?? 0) == p1
+    assert (d.query_selector("#second") ?? 0) == p2
+    assert (d.query_selector(".card") ?? 0) == div
+    assert (d.query_selector("div.card.lead") ?? 0) == div
+    assert (d.query_selector("div#main") ?? 0) == div
+    assert (d.query_selector("h1") ?? 0) == h1
+    assert d.query_selector("article").is_none()
+    assert d.query_selector("p..bad").is_none()
+    assert d.query_selector("#").is_none()
+    assert d.query_selector("").is_none()
+    assert d.query_selector("div >").is_none()
+    assert d.query_selector("p > > span").is_none()
+    assert d.query_selector("> p").is_none()
+    assert d.query_selector_all("p").items.len() == 2
+    assert d.query_selector_all("p").items[0] == p1
+    assert d.query_selector_all("p").items[1] == p2
+    assert d.query_selector_all("li").items.len() == 3
+    assert d.query_selector_all("li.item").items.len() == 3
+    let leads = d.query_selector_all("*.lead")
+    assert leads.items.len() == 2
+    assert leads.items[0] == div
+    assert leads.items[1] == p1
+    assert d.query_selector_all("DIV").items.len() == 1
+    assert d.query_selector_all("DIV").items[0] == div
+    assert d.matches(h1, "h1.title")
+    assert !d.matches(h1, "p")
+    assert !d.matches(0, "html")
+    assert d.matches(html, "html:root")
+}
+
+test "selectors attribute" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let span = d.create_element("span")
+    d.set_attribute(span, "data-role", "nav")
+    d.set_attribute(span, "title", "hello world")
+    d.append_child(body, span)
+    let div = d.create_element("div")
+    d.set_attribute(div, "class", "card big")
+    d.append_child(body, div)
+    let a = d.create_element("a")
+    d.set_attribute(a, "href", "https://example.com/a.png")
+    d.set_attribute(a, "lang", "en-US")
+    d.append_child(body, a)
+    let input = d.create_element("input")
+    d.set_attribute(input, "disabled", "")
+    d.append_child(body, input)
+    assert (d.query_selector("[disabled]") ?? 0) == input
+    assert (d.query_selector("[data-role]") ?? 0) == span
+    assert (d.query_selector("[data-role=\"nav\"]") ?? 0) == span
+    assert (d.query_selector("[data-role=nav]") ?? 0) == span
+    assert d.query_selector("[data-role=\"NAV\"]").is_none()
+    assert (d.query_selector("[data-role=\"NAV\" i]") ?? 0) == span
+    assert (d.query_selector("[DATA-ROLE=\"nav\"]") ?? 0) == span
+    assert (d.query_selector("[title=\"hello world\"]") ?? 0) == span
+    assert (d.query_selector("[title~=\"world\"]") ?? 0) == span
+    assert d.query_selector("[title~=\"wor\"]").is_none()
+    assert (d.query_selector("[class~=\"card\"]") ?? 0) == div
+    assert (d.query_selector("[lang|=\"en\"]") ?? 0) == a
+    assert d.query_selector("[lang|=\"e\"]").is_none()
+    assert (d.query_selector("[href^=\"https://\"]") ?? 0) == a
+    assert (d.query_selector("[href$=\".png\"]") ?? 0) == a
+    assert (d.query_selector("[href*=\"example\"]") ?? 0) == a
+    assert d.query_selector("[missing]").is_none()
+    assert d.query_selector("[title=\"\"]").is_none()
+    assert (d.query_selector("span[data-role=nav][title~=hello]") ?? 0) == span
+}
+
+test "selectors combinators and scoping" {
+    let d = Document.new()
+    let html = d.create_element("html")
+    let body = d.create_element("body")
+    d.append_child(0, html)
+    d.append_child(html, body)
+    let div = d.create_element("div")
+    d.set_attribute(div, "class", "card")
+    d.append_child(body, div)
+    let h1 = d.create_element("h1")
+    d.append_child(div, h1)
+    let p1 = d.create_element("p")
+    d.set_attribute(p1, "class", "lead")
+    d.append_child(div, p1)
+    let p2 = d.create_element("p")
+    d.append_child(div, p2)
+    let ul = d.create_element("ul")
+    d.append_child(body, ul)
+    let li1 = d.create_element("li")
+    let li2 = d.create_element("li")
+    let li3 = d.create_element("li")
+    d.append_child(ul, li1)
+    d.append_child(ul, li2)
+    d.append_child(ul, li3)
+    let deep = d.create_element("span")
+    d.append_child(li2, deep)
+    let direct = d.query_selector_all("div > p")
+    assert direct.items.len() == 2
+    assert direct.items[0] == p1
+    assert direct.items[1] == p2
+    assert d.query_selector_all("div p").items.len() == 2
+    assert d.query_selector_all("body > p").items.len() == 0
+    assert d.query_selector_all("body p").items.len() == 2
+    assert d.query_selector_all("div>p").items.len() == 2
+    assert d.query_selector_all("body > ul > li").items.len() == 3
+    assert d.query_selector_all("div > ul > li").items.len() == 0
+    assert d.query_selector_all("ul li").items.len() == 3
+    let plus = d.query_selector_all("li + li")
+    assert plus.items.len() == 2
+    assert plus.items[0] == li2
+    assert plus.items[1] == li3
+    let tilde = d.query_selector_all("li ~ li")
+    assert tilde.items.len() == 2
+    let hp = d.query_selector_all("h1 + p")
+    assert hp.items.len() == 1
+    assert hp.items[0] == p1
+    let hs = d.query_selector_all("h1 ~ p")
+    assert hs.items.len() == 2
+    assert hs.items[0] == p1
+    assert hs.items[1] == p2
+    assert (d.query_selector("ul > li > span") ?? 0) == deep
+    assert d.matches(deep, "ul li span")
+    assert d.matches(deep, "li > span")
+    assert d.matches(li2, "li + li")
+    assert d.matches(li3, "li ~ li")
+    assert !d.matches(li1, "li + li")
+    let scoped = d.query_selector_from(div, "p")
+    assert (scoped ?? 0) == p1
+    assert d.query_selector_from(div, "div").is_none()
+    assert d.query_selector_all_from(ul, "li").items.len() == 3
+    assert d.closest(deep, ".card").is_none()
+    assert (d.closest(deep, "body") ?? 0) == body
+    assert (d.closest(h1, ".card") ?? 0) == div
+    assert (d.closest(h1, "body") ?? 0) == body
+    assert d.closest(h1, "#none").is_none()
+    assert (d.closest(deep, "span") ?? 0) == deep
+}
+
+test "selectors lists dedup and pseudo classes" {
+    let d = Document.new()
+    let html = d.create_element("html")
+    let body = d.create_element("body")
+    d.append_child(0, html)
+    d.append_child(html, body)
+    let div = d.create_element("div")
+    d.set_attribute(div, "class", "card lead")
+    d.append_child(body, div)
+    let h1 = d.create_element("h1")
+    d.append_child(div, h1)
+    let p1 = d.create_element("p")
+    d.set_attribute(p1, "class", "lead")
+    d.append_child(div, p1)
+    let p2 = d.create_element("p")
+    d.set_attribute(p2, "id", "second")
+    d.append_child(div, p2)
+    let ul = d.create_element("ul")
+    d.append_child(body, ul)
+    let li1 = d.create_element("li")
+    let li2 = d.create_element("li")
+    d.append_child(ul, li1)
+    d.append_child(ul, li2)
+    let list = d.query_selector_all("h1, #second, .card")
+    assert list.items.len() == 3
+    assert list.items[0] == div
+    assert list.items[1] == h1
+    assert list.items[2] == p2
+    let dedup = d.query_selector_all("p, .lead")
+    assert dedup.items.len() == 3
+    assert dedup.items[0] == div
+    assert dedup.items[1] == p1
+    assert dedup.items[2] == p2
+    assert d.query_selector_all("p, ???").items.is_empty()
+    assert (d.query_selector("li:first-child") ?? 0) == li1
+    assert (d.query_selector("li:last-child") ?? 0) == li2
+    assert d.query_selector("li:only-child").is_none()
+    assert d.query_selector("ul:only-child").is_none()
+    assert (d.query_selector("ul:last-child") ?? 0) == ul
+    assert (d.query_selector("h1:first-child") ?? 0) == h1
+    assert (d.query_selector("p:last-child") ?? 0) == p2
+    assert (d.query_selector(":root") ?? 0) == html
+    assert (d.query_selector("html:root") ?? 0) == html
+    assert d.query_selector("p:first-child").is_none()
+    assert d.query_selector("li:hover").is_none()
+}
+
+test "get element by id and collections" {
+    let d = Document.new()
+    let html = d.create_element("html")
+    let body = d.create_element("body")
+    d.append_child(0, html)
+    d.append_child(html, body)
+    let p = d.create_element("p")
+    d.set_attribute(p, "id", "dup")
+    d.append_child(body, p)
+    let div = d.create_element("div")
+    d.set_attribute(div, "id", "dup")
+    d.append_child(body, div)
+    let second = d.insert_before(body, div, .Some(p))
+    assert second
+    let inner = d.create_element("span")
+    d.set_attribute(inner, "id", "inner")
+    d.append_child(div, inner)
+    let t = d.create_text("txt")
+    d.append_child(div, t)
+    let cm = d.create_comment("c")
+    d.append_child(div, cm)
+    let input = d.create_element("input")
+    d.set_attribute(input, "name", "q")
+    d.append_child(body, input)
+    assert (d.get_element_by_id("dup") ?? 0) == div
+    assert (d.get_element_by_id("inner") ?? 0) == inner
+    assert (d.find_by_id("dup") ?? 0) == p
+    assert d.get_element_by_id("missing").is_none()
+    assert d.get_element_by_id("").is_none()
+    let all = d.get_elements_by_tag_name("*")
+    assert all.length() == 6
+    let divs = d.get_elements_by_tag_name("DIV")
+    assert divs.length() == 1
+    assert (divs.item(0) ?? 0) == div
+    assert divs.item(5).is_none()
+    assert (divs.named_item(d, "dup") ?? 0) == div
+    assert (d.get_elements_by_tag_name("input").named_item(d, "q") ?? 0) == input
+    let named = d.get_elements_by_class_name("card big")
+    assert named.length() == 0
+    let elems = d.children(body)
+    assert elems.length() == 3
+    assert (elems.item(0) ?? 0) == div
+    assert (elems.item(1) ?? 0) == p
+    assert (elems.item(2) ?? 0) == input
+    let nodes = d.child_nodes(div)
+    assert nodes.length() == 3
+    assert nodes.contains(inner)
+    assert nodes.contains(t)
+    assert nodes.contains(cm)
+    assert !nodes.contains(p)
+    assert nodes.item(9).is_none()
+    let ids = nodes.to_vec()
+    assert ids.len() == 3
+    assert ids[0] == inner
+    let list = NodeList.of(ids)
+    assert list.length() == 3
+    assert list.is_empty() == false
+    let empty = NodeList.of(Vec.new<u64>())
+    assert empty.is_empty()
+}
+
+test "class list tokens and mutations" {
+    let d = Document.new()
+    let div = d.create_element("div")
+    d.set_attribute(div, "class", "  alpha\tbeta\n gamma  ")
+    let cs = d.classes(div)
+    assert cs.len() == 3
+    assert cs[0] == "alpha"
+    assert cs[1] == "beta"
+    assert cs[2] == "gamma"
+    let cl = d.class_list(div)
+    assert cl.length() == 3
+    assert cl.value() == "alpha beta gamma"
+    assert (cl.item(1) ?? "") == "beta"
+    assert cl.item(5).is_none()
+    assert cl.contains("beta")
+    assert !cl.contains("bet")
+    assert cl.to_vec().len() == 3
+    assert d.class_list_add(div, "delta")
+    assert (d.attribute(div, "class") ?? "") == "alpha beta gamma delta"
+    assert !d.class_list_add(div, "delta")
+    assert d.class_list_remove(div, "beta")
+    assert !d.class_list_remove(div, "beta")
+    assert d.class_list(div).value() == "alpha gamma delta"
+    assert !d.class_list_toggle(div, "gamma")
+    assert d.class_list_toggle(div, "gamma")
+    assert d.class_list(div).contains("gamma")
+    assert d.class_list_toggle_force(div, "x", true)
+    assert d.class_list(div).contains("x")
+    assert !d.class_list_toggle_force(div, "x", false)
+    assert !d.class_list(div).contains("x")
+    assert d.class_list_replace(div, "alpha", "omega")
+    assert d.class_list(div).contains("omega")
+    assert !d.class_list(div).contains("alpha")
+    assert d.class_list_replace(div, "omega", "gamma")
+    let after = d.class_list(div)
+    assert !after.contains("omega")
+    assert after.contains("gamma")
+    let gamma_count: u64 = 0
+    for i in 0..after.tokens.len() {
+        if after.tokens[i] == "gamma" { gamma_count += 1 }
+    }
+    assert gamma_count == 1
+    assert !d.class_list_replace(div, "missing", "z")
+    assert d.class_list_replace(div, "gamma", "gamma")
+    assert !d.class_list_replace(div, "nope", "nope")
+    assert !d.class_list_add(div, "")
+    assert !d.class_list_add(div, "a b")
+    assert !d.class_list_remove(div, "")
+    assert !d.class_list_toggle(div, "a b")
+    assert !d.class_list_replace(div, "gamma", "a b")
+    let toks = Vec.new<str>()
+    toks.push("one")
+    toks.push("two")
+    toks.push("one")
+    assert d.class_list_set(div, toks)
+    assert d.class_list(div).value() == "one two"
+    assert d.class_list_remove(div, "one")
+    assert d.class_list_remove(div, "two")
+    assert d.class_list(div).length() == 0
+    assert (d.attribute(div, "class") ?? "missing") == ""
+    assert !d.class_list_add(0, "x")
+    let t = d.create_text("x")
+    assert d.class_list(t).length() == 0
+    assert !d.class_list_add(t, "x")
+}
+
+test "events capture target bubble order" {
+    let d = Document.new()
+    let outer = d.create_element("div")
+    let inner = d.create_element("div")
+    let btn = d.create_element("button")
+    d.append_child(0, outer)
+    d.append_child(outer, inner)
+    d.append_child(inner, btn)
+    let id_doc_cap = d.add_event_listener(0, EventKind.Click, true, tf_noop)
+    let id_outer_cap = d.add_event_listener(outer, EventKind.Click, true, tf_noop)
+    let id_inner_cap = d.add_event_listener(inner, EventKind.Click, true, tf_noop)
+    let id_btn_cap = d.add_event_listener(btn, EventKind.Click, true, tf_noop)
+    let id_btn_bub = d.add_event_listener(btn, EventKind.Click, false, tf_noop)
+    let id_inner_bub = d.add_event_listener(inner, EventKind.Click, false, tf_noop)
+    let id_outer_bub = d.add_event_listener(outer, EventKind.Click, false, tf_noop)
+    let id_doc_bub = d.add_event_listener(0, EventKind.Click, false, tf_noop)
+    let ev = Event { kind: EventKind.Click, target: btn, detail: "" }
+    d.dispatch_event(mut ev)
+    assert ev.trace.len() == 8
+    assert ev.trace[0].listener == id_doc_cap
+    assert ev.trace[1].listener == id_outer_cap
+    assert ev.trace[2].listener == id_inner_cap
+    assert ev.trace[3].listener == id_btn_cap
+    assert ev.trace[4].listener == id_btn_bub
+    assert ev.trace[5].listener == id_inner_bub
+    assert ev.trace[6].listener == id_outer_bub
+    assert ev.trace[7].listener == id_doc_bub
+    assert ev.trace[0].phase == EventPhase.Capturing
+    assert ev.trace[3].phase == EventPhase.AtTarget
+    assert ev.trace[4].phase == EventPhase.AtTarget
+    assert ev.trace[5].phase == EventPhase.Bubbling
+    assert ev.trace[0].current_target == 0
+    assert ev.trace[1].current_target == outer
+    assert ev.trace[2].current_target == inner
+    assert ev.trace[3].current_target == btn
+    assert ev.trace[4].current_target == btn
+    assert ev.trace[5].current_target == inner
+    assert ev.trace[6].current_target == outer
+    assert ev.trace[7].current_target == 0
+    assert ev.trace[0].target == btn
+    assert ev.trace[7].target == btn
+    assert ev.target == btn
+    assert ev.current_target == 0
+    assert ev.event_phase == EventPhase.None
+}
+
+test "event stop propagation" {
+    let d = Document.new()
+    let outer = d.create_element("div")
+    let inner = d.create_element("div")
+    let btn = d.create_element("button")
+    d.append_child(0, outer)
+    d.append_child(outer, inner)
+    d.append_child(inner, btn)
+    let id1 = d.add_event_listener(0, EventKind.Click, true, tf_noop)
+    let id2 = d.add_event_listener(outer, EventKind.Click, true, tf_stop)
+    let _id3 = d.add_event_listener(inner, EventKind.Click, true, tf_noop)
+    let _id4 = d.add_event_listener(btn, EventKind.Click, false, tf_noop)
+    let _id5 = d.add_event_listener(outer, EventKind.Click, false, tf_noop)
+    let ev = Event { kind: EventKind.Click, target: btn, detail: "" }
+    d.dispatch_event(mut ev)
+    assert ev.trace.len() == 2
+    assert ev.trace[0].listener == id1
+    assert ev.trace[1].listener == id2
+    assert ev.propagation_stopped
+    let d2 = Document.new()
+    let outer2 = d2.create_element("div")
+    let inner2 = d2.create_element("div")
+    let btn2 = d2.create_element("button")
+    d2.append_child(0, outer2)
+    d2.append_child(outer2, inner2)
+    d2.append_child(inner2, btn2)
+    let b1 = d2.add_event_listener(btn2, EventKind.Click, false, tf_stop)
+    let _b2 = d2.add_event_listener(inner2, EventKind.Click, false, tf_noop)
+    let _b3 = d2.add_event_listener(outer2, EventKind.Click, false, tf_noop)
+    let ev2 = Event { kind: EventKind.Click, target: btn2, detail: "" }
+    d2.dispatch_event(mut ev2)
+    assert ev2.trace.len() == 1
+    assert ev2.trace[0].listener == b1
+    let d3 = Document.new()
+    let outer3 = d3.create_element("div")
+    let btn3 = d3.create_element("button")
+    d3.append_child(0, outer3)
+    d3.append_child(outer3, btn3)
+    let c1 = d3.add_event_listener(btn3, EventKind.Click, true, tf_stop)
+    let c2 = d3.add_event_listener(btn3, EventKind.Click, false, tf_noop)
+    let _c3 = d3.add_event_listener(outer3, EventKind.Click, false, tf_noop)
+    let ev3 = Event { kind: EventKind.Click, target: btn3, detail: "" }
+    d3.dispatch_event(mut ev3)
+    assert ev3.trace.len() == 2
+    assert ev3.trace[0].listener == c1
+    assert ev3.trace[1].listener == c2
+    let d4 = Document.new()
+    let outer4 = d4.create_element("div")
+    let btn4 = d4.create_element("button")
+    d4.append_child(0, outer4)
+    d4.append_child(outer4, btn4)
+    let s1 = d4.add_event_listener(btn4, EventKind.Click, true, tf_stop_now)
+    let _s2 = d4.add_event_listener(btn4, EventKind.Click, true, tf_noop)
+    let _s3 = d4.add_event_listener(btn4, EventKind.Click, false, tf_noop)
+    let _s4 = d4.add_event_listener(outer4, EventKind.Click, false, tf_noop)
+    let ev4 = Event { kind: EventKind.Click, target: btn4, detail: "" }
+    d4.dispatch_event(mut ev4)
+    assert ev4.trace.len() == 1
+    assert ev4.trace[0].listener == s1
+    assert ev4.immediate_stopped
+    let d5 = Document.new()
+    let btn5 = d5.create_element("button")
+    d5.append_child(0, btn5)
+    let r1 = d5.add_event_listener(btn5, EventKind.Click, false, tf_noop)
+    let r2 = d5.add_event_listener(btn5, EventKind.Click, false, tf_noop)
+    assert d5.remove_event_listener(r1)
+    assert !d5.remove_event_listener(r1)
+    let ev5 = Event { kind: EventKind.Click, target: btn5, detail: "" }
+    d5.dispatch_event(mut ev5)
+    assert ev5.trace.len() == 1
+    assert ev5.trace[0].listener == r2
+    assert d5.remove_listeners_for(btn5) == 1
+    assert d5.remove_listeners_for(btn5) == 0
+}
+
+test "event prevent default and fire_event" {
+    let d = Document.new()
+    let btn = d.create_element("button")
+    d.append_child(0, btn)
+    let id1 = d.add_event_listener(btn, EventKind.Click, false, tf_prevent)
+    let ev = Event { kind: EventKind.Click, target: btn, detail: "" }
+    d.dispatch_event(mut ev)
+    assert ev.default_prevented
+    assert ev.trace.len() == 1
+    assert ev.trace[0].listener == id1
+    let ev2 = Event { kind: EventKind.Click, target: btn, detail: "", cancelable: false }
+    d.dispatch_event(mut ev2)
+    assert !ev2.default_prevented
+    let d2 = Document.new()
+    let btn2 = d2.create_element("button")
+    d2.append_child(0, btn2)
+    let _m = d2.add_event_listener(btn2, EventKind.Click, false, tf_mark)
+    let ev3 = d2.fire_event(btn2, EventKind.Click, "start")
+    assert ev3.detail == "marked"
+    assert ev3.target == btn2
+    assert ev3.trace.len() == 1
+    let d3 = Document.new()
+    let outer3 = d3.create_element("div")
+    let btn3 = d3.create_element("button")
+    d3.append_child(0, outer3)
+    d3.append_child(outer3, btn3)
+    let _t = d3.add_event_listener(btn3, EventKind.Load, false, tf_noop)
+    let _o = d3.add_event_listener(outer3, EventKind.Load, false, tf_noop)
+    let ev4 = Event { kind: EventKind.Load, target: btn3, detail: "", bubbles: false }
+    d3.dispatch_event(mut ev4)
+    assert ev4.trace.len() == 1
+    assert ev4.trace[0].current_target == btn3
+    let d4 = Document.new()
+    let btn4 = d4.create_element("button")
+    d4.append_child(0, btn4)
+    let _k = d4.add_event_listener(btn4, EventKind.KeyDown, false, tf_noop)
+    let ev5 = d4.fire_event(btn4, EventKind.Input, "")
+    assert ev5.trace.len() == 0
+}
+
+test "event onclick handler" {
+    let d = Document.new()
+    let outer = d.create_element("div")
+    let btn = d.create_element("button")
+    d.append_child(0, outer)
+    d.append_child(outer, btn)
+    d.set_onclick(btn, tf_mark)
+    assert d.has_onclick(btn)
+    let ev = d.fire_event(btn, EventKind.Click, "")
+    assert ev.detail == "marked"
+    assert ev.trace.len() == 1
+    assert ev.trace[0].listener == 0
+    assert ev.trace[0].phase == EventPhase.AtTarget
+    let lid = d.add_event_listener(outer, EventKind.Click, false, tf_noop)
+    d.set_onclick(outer, tf_noop)
+    let ev2 = d.fire_event(btn, EventKind.Click, "")
+    assert ev2.trace.len() == 3
+    assert ev2.trace[0].listener == 0
+    assert ev2.trace[1].listener == lid
+    assert ev2.trace[2].listener == 0
+    assert ev2.trace[2].current_target == outer
+    assert ev2.trace[2].phase == EventPhase.Bubbling
+    let d2 = Document.new()
+    let outer2 = d2.create_element("div")
+    let btn2 = d2.create_element("button")
+    d2.append_child(0, outer2)
+    d2.append_child(outer2, btn2)
+    d2.set_onclick(btn2, tf_stop)
+    d2.set_onclick(outer2, tf_noop)
+    let ev3 = d2.fire_event(btn2, EventKind.Click, "")
+    assert ev3.trace.len() == 1
+    assert ev3.trace[0].current_target == btn2
+    assert d.clear_onclick(btn)
+    assert !d.has_onclick(btn)
+    assert !d.clear_onclick(btn)
+    d.set_onclick(btn, tf_mark)
+    let ev4 = d.fire_event(btn, EventKind.Input, "")
+    assert ev4.detail == ""
+    assert ev4.trace.len() == 0
+}
+
+test "event custom type and named listeners" {
+    let d = Document.new()
+    let btn = d.create_element("button")
+    d.append_child(0, btn)
+    let id = d.add_event_listener_named(btn, "save", false, tf_mark)
+    let ev = Event.custom("save", btn, "payload")
+    d.dispatch_event(mut ev)
+    assert ev.trace.len() == 1
+    assert ev.trace[0].listener == id
+    assert ev.detail == "marked"
+    let ev2 = Event.custom("other", btn, "p")
+    d.dispatch_event(mut ev2)
+    assert ev2.trace.len() == 0
+    let k = EventKind.from_name("click") ?? EventKind.Load
+    assert k == EventKind.Click
+    assert EventKind.from_name("nope").is_none()
+    assert EventKind.DomContentLoaded.name() == "DOMContentLoaded"
+    assert EventKind.KeyDown.name() == "keydown"
+    assert EventKind.Custom.name() == "custom"
+    assert EventKind.Click.name() == "click"
+    assert EventKind.Input.name() == "input"
+    assert EventKind.Submit.name() == "submit"
+    assert EventKind.Load.name() == "load"
+}
+
+test "shadow dom attach and queries" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let host = d.create_element("div")
+    d.set_attribute(host, "id", "host")
+    d.append_child(body, host)
+    let light = d.create_element("span")
+    d.append_child(host, light)
+    let lt = d.create_text("light")
+    d.append_child(light, lt)
+    let txt = d.create_text("x")
+    assert d.attach_shadow(0, ShadowMode.Open) == 0
+    assert d.attach_shadow(txt, ShadowMode.Open) == 0
+    let root = d.attach_shadow(host, ShadowMode.Open)
+    assert root != 0
+    assert (d.shadow_root(host) ?? 0) == root
+    assert (d.shadow_root_internal(host) ?? 0) == root
+    assert d.attach_shadow(host, ShadowMode.Open) == root
+    assert d.is_shadow_root(root)
+    assert !d.is_document_fragment(root)
+    assert !d.is_element(root)
+    assert d.node_name(root) == "#shadow-root"
+    assert d.node_type(root) == 11
+    assert (d.shadow_host(root) ?? 0) == host
+    assert d.root_node(root) == root
+    let btn = d.create_element("button")
+    d.set_attribute(btn, "id", "shadow-btn")
+    let bt = d.create_text("shadow")
+    d.append_child(btn, bt)
+    d.append_child(root, btn)
+    assert d.children_of(root).len() == 1
+    assert (d.parent(btn) ?? 0) == root
+    assert d.root_node(btn) == root
+    assert !d.is_connected(btn)
+    assert d.is_connected(host)
+    assert (d.query_selector_from(root, "button") ?? 0) == btn
+    assert (d.query_selector_from(root, "#shadow-btn") ?? 0) == btn
+    assert d.query_selector("button").is_none()
+    assert d.query_selector("#shadow-btn").is_none()
+    assert d.get_element_by_id("shadow-btn").is_none()
+    assert d.text_content(host) == "light"
+    assert d.text_content(root) == "shadow"
+    assert d.inner_html(host) == "<span>light</span>"
+    assert d.inner_html(root) == "<button id=\"shadow-btn\">shadow</button>"
+    assert d.outer_html(btn) == "<button id=\"shadow-btn\">shadow</button>"
+    let host2 = d.create_element("div")
+    d.append_child(body, host2)
+    let root2 = d.attach_shadow(host2, ShadowMode.Closed)
+    assert root2 != 0
+    assert d.shadow_root(host2).is_none()
+    assert (d.shadow_root_internal(host2) ?? 0) == root2
+    assert (d.shadow_host(root2) ?? 0) == host2
+    assert d.node_name(root2) == "#shadow-root"
+}
+
+test "shadow dom events retarget and composed" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let host = d.create_element("div")
+    d.append_child(body, host)
+    let root = d.attach_shadow(host, ShadowMode.Open)
+    let btn = d.create_element("button")
+    d.append_child(root, btn)
+    let l1 = d.add_event_listener(0, EventKind.Click, true, tf_noop)
+    let l2 = d.add_event_listener(body, EventKind.Click, true, tf_noop)
+    let l3 = d.add_event_listener(host, EventKind.Click, true, tf_noop)
+    let l4 = d.add_event_listener(root, EventKind.Click, true, tf_noop)
+    let l5 = d.add_event_listener(btn, EventKind.Click, true, tf_noop)
+    let l6 = d.add_event_listener(btn, EventKind.Click, false, tf_noop)
+    let l7 = d.add_event_listener(root, EventKind.Click, false, tf_noop)
+    let l8 = d.add_event_listener(host, EventKind.Click, false, tf_noop)
+    let l9 = d.add_event_listener(body, EventKind.Click, false, tf_noop)
+    let l10 = d.add_event_listener(0, EventKind.Click, false, tf_noop)
+    let ev = Event { kind: EventKind.Click, target: btn, detail: "" }
+    d.dispatch_event(mut ev)
+    assert ev.trace.len() == 10
+    assert ev.trace[0].listener == l1
+    assert ev.trace[1].listener == l2
+    assert ev.trace[2].listener == l3
+    assert ev.trace[3].listener == l4
+    assert ev.trace[4].listener == l5
+    assert ev.trace[5].listener == l6
+    assert ev.trace[6].listener == l7
+    assert ev.trace[7].listener == l8
+    assert ev.trace[8].listener == l9
+    assert ev.trace[9].listener == l10
+    assert ev.trace[0].target == host
+    assert ev.trace[1].target == host
+    assert ev.trace[2].target == host
+    assert ev.trace[3].target == btn
+    assert ev.trace[4].target == btn
+    assert ev.trace[5].target == btn
+    assert ev.trace[6].target == btn
+    assert ev.trace[7].target == host
+    assert ev.trace[8].target == host
+    assert ev.trace[9].target == host
+    assert ev.trace[0].phase == EventPhase.Capturing
+    assert ev.trace[3].phase == EventPhase.Capturing
+    assert ev.trace[4].phase == EventPhase.AtTarget
+    assert ev.trace[6].phase == EventPhase.Bubbling
+    assert ev.trace[9].phase == EventPhase.Bubbling
+    assert ev.target == btn
+    let ev2 = Event { kind: EventKind.Click, target: btn, detail: "", composed: false }
+    d.dispatch_event(mut ev2)
+    assert ev2.trace.len() == 4
+    assert ev2.trace[0].listener == l4
+    assert ev2.trace[1].listener == l5
+    assert ev2.trace[2].listener == l6
+    assert ev2.trace[3].listener == l7
+    assert ev2.trace[0].target == btn
+    assert ev2.trace[3].target == btn
+}
+
+test "mutation observer child list" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    assert d.observe_mutations(body, MutationObserverOptions { child_list: false }) == 0
+    let oid = d.observe_mutations(body, MutationObserverOptions { child_list: true })
+    assert oid != 0
+    let p = d.create_element("p")
+    d.append_child(body, p)
+    assert d.mutation_record_count(oid) == 1
+    let recs = d.take_mutation_records(oid)
+    assert recs.len() == 1
+    assert recs[0].kind == MutationKind.ChildList
+    assert recs[0].target == body
+    assert recs[0].added_nodes.len() == 1
+    assert recs[0].added_nodes[0] == p
+    assert recs[0].removed_nodes.is_empty()
+    assert recs[0].previous_sibling.is_none()
+    assert recs[0].next_sibling.is_none()
+    assert d.mutation_record_count(oid) == 0
+    let a = d.create_element("a")
+    d.append_child(body, a)
+    let b = d.create_element("b")
+    assert d.insert_before(body, b, .Some(a))
+    assert d.remove_child(body, a)
+    let recs2 = d.take_mutation_records(oid)
+    assert recs2.len() == 3
+    assert recs2[0].added_nodes[0] == a
+    assert (recs2[0].previous_sibling ?? 0) == p
+    assert recs2[0].next_sibling.is_none()
+    assert recs2[1].added_nodes[0] == b
+    assert (recs2[1].previous_sibling ?? 0) == p
+    assert (recs2[1].next_sibling ?? 0) == a
+    assert recs2[2].removed_nodes.len() == 1
+    assert recs2[2].removed_nodes[0] == a
+    assert (recs2[2].previous_sibling ?? 0) == b
+    assert recs2[2].next_sibling.is_none()
+    d.set_text_content(body, "hi")
+    let recs3 = d.take_mutation_records(oid)
+    assert recs3.len() == 1
+    assert recs3[0].removed_nodes.len() == 2
+    assert recs3[0].removed_nodes[0] == p
+    assert recs3[0].removed_nodes[1] == b
+    assert recs3[0].added_nodes.len() == 1
+    assert d.is_text(recs3[0].added_nodes[0])
+    assert d.disconnect_observer(oid)
+    assert !d.disconnect_observer(oid)
+    let c = d.create_element("c")
+    d.append_child(body, c)
+    assert d.take_mutation_records(oid).is_empty()
+    let oid2 = d.observe_mutations(body, MutationObserverOptions { attributes: true })
+    let x = d.create_element("x")
+    d.append_child(body, x)
+    assert d.mutation_record_count(oid2) == 0
+}
+
+test "mutation observer subtree attributes character data" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let div = d.create_element("div")
+    d.append_child(body, div)
+    let p = d.create_element("p")
+    d.append_child(div, p)
+    let text = d.create_text("old")
+    d.append_child(p, text)
+    let opts = MutationObserverOptions { child_list: true, subtree: true, attributes: true, attribute_old_value: true, character_data: true, character_data_old_value: true }
+    let oid = d.observe_mutations(body, opts)
+    d.set_attribute(div, "class", "x")
+    d.set_attribute(div, "class", "y")
+    d.set_attribute(div, "class", "y")
+    d.remove_attribute(div, "class")
+    d.set_text_content(text, "new")
+    d.set_text_content(p, "replaced")
+    let p2 = d.create_element("p")
+    d.append_child(div, p2)
+    let recs = d.take_mutation_records(oid)
+    assert recs.len() == 6
+    assert recs[0].kind == MutationKind.Attributes
+    assert recs[0].target == div
+    assert recs[0].attribute_name == "class"
+    assert recs[0].old_value == ""
+    assert recs[1].kind == MutationKind.Attributes
+    assert recs[1].old_value == "x"
+    assert recs[2].kind == MutationKind.Attributes
+    assert recs[2].old_value == "y"
+    assert recs[3].kind == MutationKind.CharacterData
+    assert recs[3].target == text
+    assert recs[3].old_value == "old"
+    assert recs[4].kind == MutationKind.ChildList
+    assert recs[4].target == p
+    assert recs[4].removed_nodes.len() == 1
+    assert recs[4].removed_nodes[0] == text
+    assert recs[4].added_nodes.len() == 1
+    assert recs[5].kind == MutationKind.ChildList
+    assert recs[5].target == div
+    assert recs[5].added_nodes[0] == p2
+    let shallow = d.observe_mutations(body, MutationObserverOptions { attributes: true, child_list: true })
+    d.set_attribute(p2, "title", "t")
+    d.set_attribute(body, "data-x", "1")
+    let srecs = d.take_mutation_records(shallow)
+    assert srecs.len() == 1
+    assert srecs[0].target == body
+    assert srecs[0].attribute_name == "data-x"
+    let filter = Vec.new<str>()
+    filter.push("data-keep")
+    let filt = d.observe_mutations(div, MutationObserverOptions { attributes: true, attribute_filter: filter })
+    d.set_attribute(div, "class", "z")
+    d.set_attribute(div, "data-keep", "1")
+    let frecs = d.take_mutation_records(filt)
+    assert frecs.len() == 1
+    assert frecs[0].attribute_name == "data-keep"
+    let o1 = d.observe_mutations(body, MutationObserverOptions { child_list: true })
+    let o2 = d.observe_mutations(body, MutationObserverOptions { child_list: true })
+    let extra = d.create_element("em")
+    d.append_child(body, extra)
+    assert d.mutation_record_count(o1) == 1
+    assert d.mutation_record_count(o2) == 1
+    let r1 = d.take_mutation_records(o1)
+    let r2 = d.take_mutation_records(o2)
+    assert r1[0].added_nodes[0] == extra
+    assert r2[0].added_nodes[0] == extra
+}
+
+test "mutation observer notify callback" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    d.append_child(0, body)
+    let oid = d.observe_mutations_with(body, MutationObserverOptions { child_list: true }, tf_observer_cb)
+    assert oid != 0
+    let p = d.create_element("p")
+    d.append_child(body, p)
+    let delivered = d.notify_mutation_observers()
+    assert delivered.len() == 1
+    assert delivered[0] == oid
+    assert d.notified_observers.len() == 1
+    assert d.mutation_record_count(oid) == 0
+    let root_kids = d.children_of(0)
+    assert root_kids.len() == 2
+    assert d.tag_name(root_kids[1]) == "callback-marker"
+    let again = d.notify_mutation_observers()
+    assert again.is_empty()
+    assert d.notified_observers.len() == 1
+    let p2 = d.create_element("p")
+    d.append_child(body, p2)
+    let delivered2 = d.notify_mutation_observers()
+    assert delivered2.len() == 1
+    assert d.notified_observers.len() == 2
+    assert d.children_of(0).len() == 3
+}
+
+test "document title getter setter" {
+    let d = Document.new()
+    let html = d.create_element("html")
+    let head = d.create_element("head")
+    let title = d.create_element("title")
+    let body = d.create_element("body")
+    d.append_child(0, html)
+    d.append_child(html, head)
+    d.append_child(html, body)
+    d.append_child(head, title)
+    let t = d.create_text("  Redfox \n  Browser  ")
+    d.append_child(title, t)
+    assert d.title() == "Redfox Browser"
+    d.set_title("New Title")
+    assert d.title() == "New Title"
+    assert d.text_content(title) == "New Title"
+    d.set_title("")
+    assert d.title() == ""
+    assert d.children_of(title).is_empty()
+    d.set_title("  spaced  ")
+    assert d.title() == "spaced"
+    assert d.text_content(title) == "  spaced  "
+    let d2 = Document.new()
+    let html2 = d2.create_element("html")
+    let head2 = d2.create_element("head")
+    let body2 = d2.create_element("body")
+    d2.append_child(0, html2)
+    d2.append_child(html2, head2)
+    d2.append_child(html2, body2)
+    assert d2.title() == ""
+    d2.set_title("Added")
+    assert d2.title() == "Added"
+    let titles = d2.find_by_tag("title")
+    assert titles.len() == 1
+    assert (d2.parent(titles[0]) ?? 0) == head2
+    assert d2.text_content(titles[0]) == "Added"
+    let d3 = Document.new()
+    d3.set_title("Nope")
+    assert d3.title() == ""
+    assert d3.node_count() == 1
+}
+
+test "ready state and node helpers" {
+    let d = Document.new()
+    assert d.ready_state() == "complete"
+    d.set_ready_state(ReadyState.Loading)
+    assert d.ready_state() == "loading"
+    d.set_ready_state(ReadyState.Interactive)
+    assert d.ready_state() == "interactive"
+    d.set_ready_state(ReadyState.Complete)
+    assert d.ready_state() == "complete"
+    assert ReadyState.Loading.name() == "loading"
+    assert ReadyState.Interactive.name() == "interactive"
+    assert ReadyState.Complete.name() == "complete"
+    let div = d.create_element("div")
+    let t = d.create_text("x")
+    let c = d.create_comment("y")
+    let frag = d.create_document_fragment()
+    assert d.node_name(0) == "#document"
+    assert d.node_type(0) == 9
+    assert d.node_name(div) == "DIV"
+    assert d.node_type(div) == 1
+    assert d.node_name(t) == "#text"
+    assert d.node_type(t) == 3
+    assert d.node_name(c) == "#comment"
+    assert d.node_type(c) == 8
+    assert d.node_name(frag) == "#document-fragment"
+    assert d.node_type(frag) == 11
+    assert d.node_name(999) == ""
+    assert d.node_type(999) == 0
+    assert d.is_document(0)
+    assert !d.is_document(div)
+    assert d.is_text(t)
+    assert d.is_comment(c)
+    assert !d.is_text(c)
+    assert d.parent_of(div).is_none()
+}
+
+fn tf_data_handler(data: u64, mut ev: Event) {
+    ev.detail = "data:$data"
+}
+
+test "event data-carrying handlers for host bindings" {
+    let d = Document.new()
+    let btn = d.create_element("button")
+    d.append_child(0, btn)
+    let id = d.add_event_listener_data(btn, EventKind.Click, false, tf_data_handler, 42)
+    assert id != 0
+    let ev = d.fire_event(btn, EventKind.Click, "")
+    assert ev.detail == "data:42"
+    assert ev.trace.len() == 1
+    assert ev.trace[0].listener == id
+    d.set_onclick_data(btn, tf_data_handler, 7)
+    assert d.has_onclick(btn)
+    let ev2 = d.fire_event(btn, EventKind.Click, "")
+    assert ev2.detail == "data:7"
+    assert ev2.trace.len() == 2
+    assert ev2.trace[0].listener == id
+    assert ev2.trace[1].listener == 0
+    assert d.add_event_listener_data(999, EventKind.Click, false, tf_data_handler, 1) == 0
+}

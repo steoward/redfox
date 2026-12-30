@@ -1,0 +1,592 @@
+namespace dom
+
+@derive(Eq, Show)
+priv struct AttrTest {
+    name: str,
+    op: str,
+    value: str,
+    case_insensitive: bool,
+}
+
+@derive(Eq, Show)
+priv struct Compound {
+    tag: str,
+    has_tag: bool,
+    ids: Vec<str>,
+    classes: Vec<str>,
+    attrs: Vec<AttrTest>,
+    first_child: bool,
+    last_child: bool,
+    root_only: bool,
+}
+
+@derive(Eq, Show)
+priv struct ComplexSelector {
+    compounds: Vec<Compound>,
+    combinators: Vec<u8>,
+}
+
+priv fn new_compound() -> Compound {
+    Compound { tag: "", has_tag: false, ids: [], classes: [], attrs: [], first_child: false, last_child: false, root_only: false }
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b >= 0x80
+}
+
+priv fn skip_ws_at(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && is_ascii_ws(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn read_ident(s: str, start: u64) -> (str, u64) {
+    let i = start
+    while i < s.len() && is_ident_byte(s.byte(i)) { i += 1 }
+    if i == start { ("", start) } else { (s[start..i].clone(), i) }
+}
+
+priv fn parse_attr_test(s: str, start: u64) -> Option<(AttrTest, u64)> {
+    let i = skip_ws_at(s, start)
+    let name_pair = read_ident(s, i)
+    let aname = name_pair.0
+    i = name_pair.1
+    if aname.is_empty() { return .None }
+    i = skip_ws_at(s, i)
+    if i >= s.len() { return .None }
+    if s.byte(i) == ']' {
+        return .Some((AttrTest { name: aname, op: "", value: "", case_insensitive: false }, i + 1))
+    }
+    let op: str = ""
+    let b = s.byte(i)
+    if b == '=' {
+        op = "="
+        i += 1
+    } else if i + 1 < s.len() && s.byte(i + 1) == '=' {
+        if b == '~' { op = "~=" }
+        else if b == '|' { op = "|=" }
+        else if b == '^' { op = "^=" }
+        else if b == '$' { op = "$=" }
+        else if b == '*' { op = "*=" }
+        else { return .None }
+        i += 2
+    } else {
+        return .None
+    }
+    i = skip_ws_at(s, i)
+    if i >= s.len() { return .None }
+    let val: str = ""
+    let vb = s.byte(i)
+    if vb == '"' || vb == '\'' {
+        i += 1
+        let vstart = i
+        while i < s.len() && s.byte(i) != vb { i += 1 }
+        if i >= s.len() { return .None }
+        val = s[vstart..i].clone()
+        i += 1
+    } else {
+        let vstart = i
+        while i < s.len() && !is_ascii_ws(s.byte(i)) && s.byte(i) != ']' { i += 1 }
+        if i == vstart { return .None }
+        val = s[vstart..i].clone()
+    }
+    i = skip_ws_at(s, i)
+    let ci = false
+    if i < s.len() {
+        let fb = s.byte(i)
+        if fb == 'i' || fb == 'I' {
+            ci = true
+            i += 1
+        } else if fb == 's' || fb == 'S' {
+            i += 1
+        }
+    }
+    i = skip_ws_at(s, i)
+    if i >= s.len() || s.byte(i) != ']' { return .None }
+    .Some((AttrTest { name: aname, op: op.clone(), value: val, case_insensitive: ci }, i + 1))
+}
+
+priv fn parse_compound(s: str, start: u64) -> Option<(Compound, u64)> {
+    let c = new_compound()
+    let i = start
+    let n = s.len()
+    let parsed: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if is_ascii_ws(b) || b == '>' || b == '+' || b == '~' || b == ',' { break }
+        if b == '*' {
+            if c.has_tag { return .None }
+            c.tag = "*"
+            c.has_tag = true
+            i += 1
+            parsed += 1
+        } else if b == '#' {
+            i += 1
+            let pair = read_ident(s, i)
+            let ident = pair.0
+            let ni = pair.1
+            if ident.is_empty() { return .None }
+            c.ids.push(ident)
+            i = ni
+            parsed += 1
+        } else if b == '.' {
+            i += 1
+            let pair = read_ident(s, i)
+            let ident = pair.0
+            let ni = pair.1
+            if ident.is_empty() { return .None }
+            c.classes.push(ident)
+            i = ni
+            parsed += 1
+        } else if b == '[' {
+            let pair = parse_attr_test(s, i + 1)
+            let .Some(ap) = pair else { return .None }
+            c.attrs.push(ap.0)
+            i = ap.1
+            parsed += 1
+        } else if b == ':' {
+            i += 1
+            let pair = read_ident(s, i)
+            let pname = pair.0
+            let ni = pair.1
+            if pname.is_empty() { return .None }
+            i = ni
+            if pname == "first-child" {
+                c.first_child = true
+            } else if pname == "last-child" {
+                c.last_child = true
+            } else if pname == "only-child" {
+                c.first_child = true
+                c.last_child = true
+            } else if pname == "root" {
+                c.root_only = true
+            } else {
+                return .None
+            }
+            parsed += 1
+        } else if is_ident_byte(b) {
+            if c.has_tag { return .None }
+            let pair = read_ident(s, i)
+            let ident = pair.0
+            let ni = pair.1
+            if ident.is_empty() { return .None }
+            c.tag = ident
+            c.has_tag = true
+            i = ni
+            parsed += 1
+        } else {
+            return .None
+        }
+    }
+    if parsed == 0 { return .None }
+    .Some((c, i))
+}
+
+priv fn parse_complex(s: str) -> Option<ComplexSelector> {
+    let n = s.len()
+    let i = skip_ws_at(s, 0)
+    if i >= n { return .None }
+    let first = parse_compound(s, i)
+    let .Some(fp) = first else { return .None }
+    let compounds = Vec.new<Compound>()
+    let combinators = Vec.new<u8>()
+    compounds.push(fp.0)
+    i = fp.1
+    let guard: u64 = 0
+    while guard < 1024 {
+        guard += 1
+        let ws_start = i
+        i = skip_ws_at(s, i)
+        let had_ws = i > ws_start
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == '>' || b == '+' || b == '~' {
+            i += 1
+            i = skip_ws_at(s, i)
+            if i >= n { return .None }
+            let cp = parse_compound(s, i)
+            let .Some(cpair) = cp else { return .None }
+            combinators.push(b)
+            compounds.push(cpair.0)
+            i = cpair.1
+        } else if had_ws {
+            let cp = parse_compound(s, i)
+            let .Some(cpair) = cp else { return .None }
+            combinators.push(' ')
+            compounds.push(cpair.0)
+            i = cpair.1
+        } else {
+            return .None
+        }
+    }
+    if i < n { return .None }
+    .Some(ComplexSelector { compounds, combinators })
+}
+
+priv fn split_selector_parts(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let depth: u64 = 0
+    let quote: u8 = 0
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            if depth > 0 { depth -= 1 }
+        } else if b == ',' && depth == 0 {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..n].clone())
+    out
+}
+
+priv fn parse_selector_list(s: str) -> Option<Vec<ComplexSelector>> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return .None }
+    let parts = split_selector_parts(s)
+    let out = Vec.new<ComplexSelector>()
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() { return .None }
+        let parsed = parse_complex(part)
+        let .Some(cs) = parsed else { return .None }
+        out.push(cs)
+    }
+    .Some(out)
+}
+
+priv fn find_attr_ci(d: Document, node: u64, name: str) -> Option<str> {
+    if !d.is_element(node) { return .None }
+    for i in 0..d.nodes[node].attrs.len() {
+        if eq_ascii_ci(d.nodes[node].attrs[i].name, name) {
+            return .Some(d.nodes[node].attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn match_attr_test(d: Document, node: u64, at: AttrTest) -> bool {
+    let val_opt = find_attr_ci(d, node, at.name)
+    let .Some(raw) = val_opt else { return false }
+    if at.op.is_empty() { return true }
+    let actual = if at.case_insensitive { ascii_lower(raw) } else { raw.clone() }
+    let wanted = if at.case_insensitive { ascii_lower(at.value) } else { at.value.clone() }
+    if at.op == "=" { return actual == wanted }
+    if at.op == "~=" {
+        if wanted.is_empty() { return false }
+        for i in 0..wanted.len() {
+            if is_ascii_ws(wanted.byte(i)) { return false }
+        }
+        let words = split_ascii_ws(actual)
+        for i in 0..words.len() {
+            if words[i] == wanted { return true }
+        }
+        return false
+    }
+    if at.op == "|=" {
+        if actual == wanted { return true }
+        return actual.starts_with("${wanted}-")
+    }
+    if at.op == "^=" {
+        if wanted.is_empty() { return false }
+        return actual.starts_with(wanted)
+    }
+    if at.op == "$=" {
+        if wanted.is_empty() { return false }
+        return actual.ends_with(wanted)
+    }
+    if at.op == "*=" {
+        if wanted.is_empty() { return false }
+        return actual.contains(wanted)
+    }
+    false
+}
+
+priv fn match_compound(d: Document, c: Compound, node: u64) -> bool {
+    if !d.is_element(node) { return false }
+    if c.has_tag && c.tag != "*" {
+        if !eq_ascii_ci(d.tag_name(node), c.tag) { return false }
+    }
+    for i in 0..c.ids.len() {
+        if d.id(node) != c.ids[i] { return false }
+    }
+    for i in 0..c.classes.len() {
+        if !d.has_class(node, c.classes[i]) { return false }
+    }
+    for i in 0..c.attrs.len() {
+        if !match_attr_test(d, node, c.attrs[i]) { return false }
+    }
+    if c.first_child {
+        let prev_opt = d.previous_element_sibling(node)
+        if prev_opt is .Some(_) { return false }
+    }
+    if c.last_child {
+        let next_opt = d.next_element_sibling(node)
+        if next_opt is .Some(_) { return false }
+    }
+    if c.root_only {
+        let parent_opt = d.nodes[node].parent
+        let .Some(parent) = parent_opt else { return false }
+        if parent != d.root { return false }
+    }
+    true
+}
+
+priv fn match_complex(d: Document, sel: ComplexSelector, node: u64) -> bool {
+    let n = sel.compounds.len()
+    if n == 0 { return false }
+    if !match_compound(d, sel.compounds[n - 1], node) { return false }
+    let cur = node
+    let idx = n - 1
+    while idx > 0 {
+        let comb = sel.combinators[idx - 1]
+        let target_c = sel.compounds[idx - 1]
+        if comb == ' ' {
+            let found = false
+            let anc = cur
+            let guard: u64 = 0
+            while guard < 4096 {
+                guard += 1
+                let parent_opt = d.nodes[anc].parent
+                let .Some(p) = parent_opt else { break }
+                anc = p
+                if d.is_element(anc) && match_compound(d, target_c, anc) {
+                    cur = anc
+                    found = true
+                    break
+                }
+            }
+            if !found { return false }
+        } else if comb == '>' {
+            let parent_opt = d.nodes[cur].parent
+            let .Some(p) = parent_opt else { return false }
+            if !d.is_element(p) { return false }
+            if !match_compound(d, target_c, p) { return false }
+            cur = p
+        } else if comb == '+' {
+            let prev_opt = d.previous_element_sibling(cur)
+            let .Some(s) = prev_opt else { return false }
+            if !match_compound(d, target_c, s) { return false }
+            cur = s
+        } else if comb == '~' {
+            let found = false
+            let sib_opt = d.previous_element_sibling(cur)
+            let guard: u64 = 0
+            while guard < 4096 {
+                guard += 1
+                let .Some(s) = sib_opt else { break }
+                if match_compound(d, target_c, s) {
+                    cur = s
+                    found = true
+                    break
+                }
+                sib_opt = d.previous_element_sibling(s)
+            }
+            if !found { return false }
+        } else {
+            return false
+        }
+        idx -= 1
+    }
+    true
+}
+
+priv fn collect_matching(d: Document, root: u64, selectors: Vec<ComplexSelector>, first_only: bool) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if !node_ok(d, root) || selectors.is_empty() { return out }
+    let stack = Vec.new<u64>()
+    let kids = d.children_of(root)
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        stack.push(kids[i])
+    }
+    while !stack.is_empty() {
+        let node = stack.pop() ?? 0
+        if d.is_element(node) {
+            let matched = false
+            for k in 0..selectors.len() {
+                if match_complex(d, selectors[k], node) {
+                    matched = true
+                    break
+                }
+            }
+            if matched {
+                out.push(node)
+                if first_only { return out }
+            }
+        }
+        let ck = d.children_of(node)
+        let j = ck.len()
+        while j > 0 {
+            j -= 1
+            stack.push(ck[j])
+        }
+    }
+    out
+}
+
+/// Returns the first element in document tree order matching `selector` (Selectors API).
+pub fn Document.query_selector(d: Document, selector: str) -> Option<u64> {
+    let parsed = parse_selector_list(selector)
+    let .Some(sels) = parsed else { return .None }
+    let found = collect_matching(d, d.root, sels, true)
+    if found.is_empty() { return .None }
+    .Some(found[0])
+}
+
+/// Returns the first descendant element of `root` matching `selector`.
+pub fn Document.query_selector_from(d: Document, root: u64, selector: str) -> Option<u64> {
+    let parsed = parse_selector_list(selector)
+    let .Some(sels) = parsed else { return .None }
+    let found = collect_matching(d, root, sels, true)
+    if found.is_empty() { return .None }
+    .Some(found[0])
+}
+
+/// Returns every element in document tree order matching `selector` (no duplicates).
+pub fn Document.query_selector_all(d: Document, selector: str) -> NodeList {
+    let parsed = parse_selector_list(selector)
+    let .Some(sels) = parsed else { return NodeList { items: [] } }
+    NodeList { items: collect_matching(d, d.root, sels, false) }
+}
+
+/// Returns every descendant element of `root` matching `selector` in tree order.
+pub fn Document.query_selector_all_from(d: Document, root: u64, selector: str) -> NodeList {
+    let parsed = parse_selector_list(selector)
+    let .Some(sels) = parsed else { return NodeList { items: [] } }
+    NodeList { items: collect_matching(d, root, sels, false) }
+}
+
+/// `element.matches(selector)`.
+pub fn Document.matches(d: Document, node: u64, selector: str) -> bool {
+    if !d.is_element(node) { return false }
+    let parsed = parse_selector_list(selector)
+    let .Some(sels) = parsed else { return false }
+    for k in 0..sels.len() {
+        if match_complex(d, sels[k], node) { return true }
+    }
+    false
+}
+
+/// `element.closest(selector)`: nearest inclusive ancestor (or self) matching `selector`.
+pub fn Document.closest(d: Document, node: u64, selector: str) -> Option<u64> {
+    if !node_ok(d, node) { return .None }
+    let parsed = parse_selector_list(selector)
+    let .Some(sels) = parsed else { return .None }
+    let cur = node
+    let guard: u64 = 0
+    while guard < 4096 {
+        guard += 1
+        if d.is_element(cur) {
+            for k in 0..sels.len() {
+                if match_complex(d, sels[k], cur) { return .Some(cur) }
+            }
+        }
+        let parent_opt = d.nodes[cur].parent
+        let .Some(p) = parent_opt else { break }
+        cur = p
+    }
+    .None
+}
+
+/// `document.getElementById(id)`: first element in document tree order with that id
+/// (shadow trees and template contents are not part of the document tree).
+pub fn Document.get_element_by_id(d: Document, id: str) -> Option<u64> {
+    if id.is_empty() || !node_ok(d, d.root) { return .None }
+    let stack = Vec.new<u64>()
+    let kids = d.children_of(d.root)
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        stack.push(kids[i])
+    }
+    while !stack.is_empty() {
+        let node = stack.pop() ?? 0
+        if d.is_element(node) {
+            if (d.attribute(node, "id") ?? "") == id { return .Some(node) }
+        }
+        let ck = d.children_of(node)
+        let j = ck.len()
+        while j > 0 {
+            j -= 1
+            stack.push(ck[j])
+        }
+    }
+    .None
+}
+
+/// `document.getElementsByTagName(tag)` (tag "*" matches every element).
+pub fn Document.get_elements_by_tag_name(d: Document, tag: str) -> HTMLCollection {
+    let items = Vec.new<u64>()
+    if !node_ok(d, d.root) || tag.is_empty() { return HTMLCollection { items } }
+    let all = tag == "*"
+    let stack = Vec.new<u64>()
+    let kids = d.children_of(d.root)
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        stack.push(kids[i])
+    }
+    while !stack.is_empty() {
+        let node = stack.pop() ?? 0
+        if d.is_element(node) {
+            if all || eq_ascii_ci(d.tag_name(node), tag) { items.push(node) }
+        }
+        let ck = d.children_of(node)
+        let j = ck.len()
+        while j > 0 {
+            j -= 1
+            stack.push(ck[j])
+        }
+    }
+    HTMLCollection { items }
+}
+
+/// `document.getElementsByClassName(names)`: elements whose class list contains every token.
+pub fn Document.get_elements_by_class_name(d: Document, class_names: str) -> HTMLCollection {
+    let items = Vec.new<u64>()
+    if !node_ok(d, d.root) { return HTMLCollection { items } }
+    let required = split_ascii_ws(class_names)
+    if required.is_empty() { return HTMLCollection { items } }
+    let stack = Vec.new<u64>()
+    let kids = d.children_of(d.root)
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        stack.push(kids[i])
+    }
+    while !stack.is_empty() {
+        let node = stack.pop() ?? 0
+        if d.is_element(node) {
+            let ok = true
+            for k in 0..required.len() {
+                if !d.has_class(node, required[k]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { items.push(node) }
+        }
+        let ck = d.children_of(node)
+        let j = ck.len()
+        while j > 0 {
+            j -= 1
+            stack.push(ck[j])
+        }
+    }
+    HTMLCollection { items }
+}

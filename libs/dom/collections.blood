@@ -1,0 +1,211 @@
+namespace dom
+
+pub fn NodeList.of(items: Vec<u64>) -> NodeList {
+    NodeList { items: items.clone() }
+}
+
+pub fn NodeList.length(n: NodeList) -> u64 {
+    n.items.len()
+}
+
+pub fn NodeList.is_empty(n: NodeList) -> bool {
+    n.items.is_empty()
+}
+
+pub fn NodeList.item(n: NodeList, index: u64) -> Option<u64> {
+    if index < n.items.len() { .Some(n.items[index]) } else { .None }
+}
+
+pub fn NodeList.contains(n: NodeList, id: u64) -> bool {
+    n.items.contains(id)
+}
+
+pub fn NodeList.to_vec(n: NodeList) -> Vec<u64> {
+    n.items.clone()
+}
+
+pub fn HTMLCollection.of(items: Vec<u64>) -> HTMLCollection {
+    HTMLCollection { items: items.clone() }
+}
+
+pub fn HTMLCollection.length(c: HTMLCollection) -> u64 {
+    c.items.len()
+}
+
+pub fn HTMLCollection.is_empty(c: HTMLCollection) -> bool {
+    c.items.is_empty()
+}
+
+pub fn HTMLCollection.item(c: HTMLCollection, index: u64) -> Option<u64> {
+    if index < c.items.len() { .Some(c.items[index]) } else { .None }
+}
+
+pub fn HTMLCollection.to_vec(c: HTMLCollection) -> Vec<u64> {
+    c.items.clone()
+}
+
+/// `collection.namedItem(name)`: first element whose id or name attribute equals `name`.
+pub fn HTMLCollection.named_item(c: HTMLCollection, d: Document, name: str) -> Option<u64> {
+    for i in 0..c.items.len() {
+        let id = c.items[i]
+        if (d.attribute(id, "id") ?? "") == name { return .Some(id) }
+    }
+    for i in 0..c.items.len() {
+        let id = c.items[i]
+        if (d.attribute(id, "name") ?? "") == name { return .Some(id) }
+    }
+    .None
+}
+
+/// `node.children`: element children only (snapshot).
+pub fn Document.children(d: Document, node: u64) -> HTMLCollection {
+    let items = Vec.new<u64>()
+    if node_ok(d, node) {
+        for c in d.nodes[node].children {
+            if d.is_element(c) { items.push(c) }
+        }
+    }
+    HTMLCollection { items }
+}
+
+/// `node.childNodes`: all child nodes including text and comments (snapshot).
+pub fn Document.child_nodes(d: Document, node: u64) -> NodeList {
+    NodeList { items: d.children_of(node) }
+}
+
+pub fn DOMTokenList.length(l: DOMTokenList) -> u64 {
+    l.tokens.len()
+}
+
+pub fn DOMTokenList.is_empty(l: DOMTokenList) -> bool {
+    l.tokens.is_empty()
+}
+
+pub fn DOMTokenList.item(l: DOMTokenList, index: u64) -> Option<str> {
+    if index < l.tokens.len() { .Some(l.tokens[index].clone()) } else { .None }
+}
+
+pub fn DOMTokenList.contains(l: DOMTokenList, token: str) -> bool {
+    for i in 0..l.tokens.len() {
+        if l.tokens[i] == token { return true }
+    }
+    false
+}
+
+pub fn DOMTokenList.value(l: DOMTokenList) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..l.tokens.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_str(l.tokens[i])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn DOMTokenList.to_vec(l: DOMTokenList) -> Vec<str> {
+    l.tokens.clone()
+}
+
+/// `element.classList`: live tokens read from the class attribute (snapshot view).
+pub fn Document.class_list(d: Document, node: u64) -> DOMTokenList {
+    let tokens = if d.is_element(node) { d.classes(node) } else { Vec.new<str>() }
+    DOMTokenList { node, tokens }
+}
+
+priv fn valid_token(token: str) -> bool {
+    if token.is_empty() { return false }
+    for i in 0..token.len() {
+        if is_ascii_ws(token.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn write_class_tokens(mut d: Document, node: u64, tokens: Vec<str>) {
+    let out = std.bytes.Bytes.new()
+    for i in 0..tokens.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_str(tokens[i])
+    }
+    let joined = out.to_str() ?? ""
+    d.set_attribute(node, "class", joined)
+}
+
+/// classList.add(token): returns true when the token was added.
+pub fn Document.class_list_add(mut d: Document, node: u64, token: str) -> bool {
+    if !d.is_element(node) || !valid_token(token) { return false }
+    let tokens = d.classes(node)
+    if tokens.contains(token) { return false }
+    tokens.push(token.clone())
+    write_class_tokens(mut d, node, tokens)
+    true
+}
+
+/// classList.remove(token): returns true when the token was removed.
+pub fn Document.class_list_remove(mut d: Document, node: u64, token: str) -> bool {
+    if !d.is_element(node) || !valid_token(token) { return false }
+    let tokens = d.classes(node)
+    for i in 0..tokens.len() {
+        if tokens[i] == token {
+            let gone = tokens.try_remove(i)
+            let _ = gone
+            write_class_tokens(mut d, node, tokens)
+            return true
+        }
+    }
+    false
+}
+
+/// classList.toggle(token): returns true when the token is present afterwards.
+pub fn Document.class_list_toggle(mut d: Document, node: u64, token: str) -> bool {
+    if !d.is_element(node) || !valid_token(token) { return false }
+    let tokens = d.classes(node)
+    if tokens.contains(token) {
+        let _ = d.class_list_remove(node, token)
+        return false
+    }
+    let _ = d.class_list_add(node, token)
+    true
+}
+
+/// classList.toggle(token, force): adds when force is true, removes when false.
+pub fn Document.class_list_toggle_force(mut d: Document, node: u64, token: str, force: bool) -> bool {
+    if !d.is_element(node) || !valid_token(token) { return false }
+    if force {
+        let _ = d.class_list_add(node, token)
+        true
+    } else {
+        let _ = d.class_list_remove(node, token)
+        false
+    }
+}
+
+/// classList.replace(old, new): returns true when the token list was changed (or old == new
+/// and old is present).
+pub fn Document.class_list_replace(mut d: Document, node: u64, old_token: str, new_token: str) -> bool {
+    if !d.is_element(node) || !valid_token(old_token) || !valid_token(new_token) { return false }
+    let tokens = d.classes(node)
+    if old_token == new_token { return tokens.contains(old_token) }
+    let old_idx_opt = tokens.find_index { t => t == old_token }
+    let .Some(old_idx) = old_idx_opt else { return false }
+    let new_idx_opt = tokens.find_index { t => t == new_token }
+    if new_idx_opt is .Some(_) {
+        let gone = tokens.try_remove(old_idx)
+        let _ = gone
+    } else {
+        tokens[old_idx] = new_token.clone()
+    }
+    write_class_tokens(mut d, node, tokens)
+    true
+}
+
+/// Replaces the element's class list with deduplicated, validated tokens.
+pub fn Document.class_list_set(mut d: Document, node: u64, tokens: Vec<str>) -> bool {
+    if !d.is_element(node) { return false }
+    let clean = Vec.new<str>()
+    for i in 0..tokens.len() {
+        let t = tokens[i].clone()
+        if !valid_token(t) { return false }
+        if !clean.contains(t) { clean.push(t) }
+    }
+    write_class_tokens(mut d, node, clean)
+    true
+}

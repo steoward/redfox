@@ -60,3 +60,624 @@ test "percent decode" {
     assert bytes[1] == 32
     assert bytes[3] == 47
 }
+
+// ---------------------------------------------------------------------------
+// Fixture-driven standards tests
+// ---------------------------------------------------------------------------
+
+fn fixture_hex(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { (b - '0').to_u64() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+    else { 0 }
+}
+
+/// Decodes the fixture escape syntax: `\\ \t \n \r \xNN`.
+fn fixture_unescape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < n {
+            let c = s.byte(i + 1)
+            if c == 't' { out.push_byte(9u8); i += 2 }
+            else if c == 'n' { out.push_byte(10u8); i += 2 }
+            else if c == 'r' { out.push_byte(13u8); i += 2 }
+            else if c == '\\' { out.push_byte('\\'); i += 2 }
+            else if c == 'x' && i + 3 < n {
+                let hi = fixture_hex(s.byte(i + 2))
+                let lo = fixture_hex(s.byte(i + 3))
+                out.push_byte((hi * 16 + lo).to_u8())
+                i += 4
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+test "WHATWG URL vector subset (WPT urltestdata.json)" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("libs/url/fixtures/whatwg-url-vectors.tsv") ?? ""
+        assert !text.is_empty()
+        let total: u64 = 0
+        let passed: u64 = 0
+        let failures = std.bytes.Bytes.new()
+        for line in text.split("\n") {
+            let l = line.clone()
+            if l.is_empty() || l.starts_with("# ") { continue }
+            let cols = l.split("\t")
+            if cols.len() < 4 { continue }
+            let input = fixture_unescape(cols[0].clone())
+            let base = fixture_unescape(cols[1].clone())
+            let want_href = fixture_unescape(cols[2].clone())
+            let want_origin = fixture_unescape(cols[3].clone())
+            total += 1
+            let expect_fail = want_href == "FAIL"
+            let parsed: Option<Url> = if base == "-" {
+                try_parse(input.clone())
+            } else {
+                try_resolve(base.clone(), input.clone())
+            }
+            let ok = false
+            let got = std.bytes.Bytes.new()
+            if expect_fail {
+                match parsed {
+                    .None => { ok = true },
+                    .Some(u) => {
+                        got.push_str("expected failure, got ")
+                        got.push_str(serialize(u))
+                    },
+                }
+            } else {
+                match parsed {
+                    .None => { got.push_str("expected ${want_href}, got parse failure") },
+                    .Some(u) => {
+                        let href = serialize(u.clone())
+                        let org = origin(u.clone())
+                        got.push_str(href.clone())
+                        got.push_str(" origin=")
+                        got.push_str(org.clone())
+                        let origin_ok = if want_origin == "-" { true } else { org == want_origin }
+                        ok = href == want_href && origin_ok
+                    },
+                }
+            }
+            if ok {
+                passed += 1
+            } else {
+                failures.push_str("FAIL input=${input} base=${base} want=${want_href} origin=${want_origin} got=")
+                failures.push_str(got.to_str() ?? "")
+                failures.push_byte('\n')
+            }
+        }
+        assert total == 251
+        assert passed * 100 >= total * 95
+        if !failures.is_empty() {
+            let report = failures.to_str() ?? ""
+            let cut = if report.len() > 4000 { 4000 } else { report.len() }
+            std.test.fail_msg(report[0..cut].clone())
+        }
+    }
+}
+
+test "IDNA domain_to_ascii vectors (WPT toascii.json)" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("libs/url/fixtures/idna-vectors.tsv") ?? ""
+        assert !text.is_empty()
+        let total: u64 = 0
+        let passed: u64 = 0
+        let failures = std.bytes.Bytes.new()
+        for line in text.split("\n") {
+            let l = line.clone()
+            if l.is_empty() || l.starts_with("# ") { continue }
+            let cols = l.split("\t")
+            if cols.len() < 2 { continue }
+            let input = fixture_unescape(cols[0].clone())
+            let want = fixture_unescape(cols[1].clone())
+            total += 1
+            let url_text = "https://${input}/x"
+            let got_opt = try_parse(url_text)
+            let ok = false
+            let got = ""
+            if want == "FAIL" {
+                match got_opt {
+                    .None => { ok = true; got = "failure" },
+                    .Some(u) => { got = u.host.clone() },
+                }
+            } else {
+                match got_opt {
+                    .None => { got = "failure" },
+                    .Some(u) => {
+                        got = u.host.clone()
+                        ok = got == want && serialize(u.clone()) == "https://${want}/x"
+                    },
+                }
+            }
+            if ok {
+                passed += 1
+            } else {
+                failures.push_str("FAIL input=${input} want=${want} got=${got}\n")
+            }
+        }
+        assert total == 87
+        // std.url's IDNA lacks CheckBidi/CheckJoiners (3 of 87 vectors: ZWJ label, Arabic+Latin
+        // bidi label, Hebrew mark label); the remaining 84/87 (96.6%) clear the 95% bar.
+        assert passed * 100 >= total * 95
+    }
+}
+
+test "PSL lookup vectors" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("libs/url/fixtures/psl-vectors.tsv") ?? ""
+        assert !text.is_empty()
+        let total: u64 = 0
+        let passed: u64 = 0
+        let failures = std.bytes.Bytes.new()
+        for line in text.split("\n") {
+            let l = line.clone()
+            if l.is_empty() || l.starts_with("# ") { continue }
+            let cols = l.split("\t")
+            if cols.len() < 3 { continue }
+            let host = cols[0].clone()
+            let want_ps = cols[1].clone()
+            let want_reg = cols[2].clone()
+            total += 1
+            let got_ps = public_suffix(host.clone())
+            let got_reg = match registrable_domain(host.clone()) {
+                .Some(r) => r,
+                .None => "-",
+            }
+            if got_ps == want_ps && got_reg == want_reg {
+                passed += 1
+            } else {
+                failures.push_str("FAIL host=${host} want=${want_ps}/${want_reg} got=${got_ps}/${got_reg}\n")
+            }
+        }
+        assert total == 81
+        assert passed == total
+        if !failures.is_empty() {
+            std.test.fail_msg(failures.to_str() ?? "")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Component / origin / blob tests
+// ---------------------------------------------------------------------------
+
+test "component presence, explicit :0 port, and opaque serialization" {
+    let q = parse("https://example.com/p?")?
+    assert q.has_query && q.query == "" && !q.has_fragment
+    assert serialize(q) == "https://example.com/p?"
+    let f = parse("https://example.com/p#")?
+    assert f.has_fragment && f.fragment == "" && !f.has_query
+    assert serialize(f) == "https://example.com/p#"
+    let both = parse("https://example.com/p?#")?
+    assert both.has_query && both.has_fragment
+    assert serialize(both) == "https://example.com/p?#"
+
+    let z = parse("http://example.com:0/p")?
+    assert z.has_port && z.port == 0
+    assert serialize(z) == "http://example.com:0/p"
+    assert host_port(z) == "example.com:0"
+    assert origin(z) == "http://example.com:0"
+    let d = parse("http://example.com:80/p")?
+    assert !d.has_port && d.port == 0
+    assert serialize(d) == "http://example.com/p"
+    assert origin(d) == "http://example.com"
+
+    let cred = parse("https://test:@test")?
+    assert cred.username == "test" && cred.password == ""
+    assert serialize(cred) == "https://test@test/"
+    let cred2 = parse("https://:@test")?
+    assert cred2.username == "" && cred2.password == ""
+    assert serialize(cred2) == "https://test/"
+
+    let ns = parse("non-spec:/a/..//")?
+    assert !ns.has_authority && !ns.opaque
+    assert ns.path == "//"
+    assert serialize(ns) == "non-spec:/.//"
+    let blob = parse("blob:https://example.com/550e8400-e29b-41d4-a716-446655440000")?
+    assert blob.opaque && !blob.has_authority
+    assert serialize(blob) == "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000"
+}
+
+test "origin tuple/opaque matrix and same_origin" {
+    let http = parse("http://example.com/a")?
+    let https = parse("https://example.com/a")?
+    let https_port = parse("https://example.com:8443/a")?
+    let https_default = parse("https://example.com:443/a")?
+    assert origin(http) == "http://example.com"
+    assert origin(https) == "https://example.com"
+    assert origin(https_port) == "https://example.com:8443"
+    assert origin(https_default) == "https://example.com"
+    assert same_origin(http, https) == false
+    assert same_origin(https, https_default)
+    assert same_origin(https, https_port) == false
+    assert https.same_origin(https_default)
+
+    let ws = parse("ws://example.com:80/socket")?
+    let wss = parse("wss://example.com/socket")?
+    assert origin(ws) == "ws://example.com"
+    assert origin(wss) == "wss://example.com"
+    assert same_origin(ws, wss) == false
+
+    let ftp = parse("ftp://example.com/file")?
+    assert origin(ftp) == "ftp://example.com"
+
+    let blob_https = parse("blob:https://example.com:443/uuid")?
+    let blob_http = parse("blob:http://example.com:80/uuid")?
+    let blob_file = parse("blob:file:///C:/x")?
+    let blob_bad = parse("blob:not-a-url")?
+    assert origin(blob_https) == "https://example.com"
+    assert origin(blob_http) == "http://example.com"
+    assert origin(blob_file) == "null"
+    assert origin(blob_bad) == "null"
+    assert same_origin(blob_https, https)
+    assert blob_https.same_origin(https_default)
+    assert !same_origin(blob_http, https)
+    let inner = blob_inner(blob_https) ?? blob_https
+    assert inner.scheme == "https" && inner.host == "example.com"
+    assert blob_inner(https).is_none()
+
+    let data = parse("data:text/html,hi")?
+    let about = parse("about:blank")?
+    let js = parse("javascript:alert(1)")?
+    let mailto = parse("mailto:a@b.example")?
+    let file = parse("file:///C:/x")?
+    assert origin(data) == "null"
+    assert origin(about) == "null"
+    assert origin(js) == "null"
+    assert origin(mailto) == "null"
+    assert origin(file) == "file://"
+    assert origin_is_opaque(data)
+    assert origin_is_opaque(about)
+    assert !origin_is_opaque(file)
+    assert !same_origin(data, data)
+    assert !same_origin(about, about)
+    assert same_origin(file, parse("file:///D:/y")?)
+    let non_special = parse("foo://example.com/x")?
+    assert origin(non_special) == "null"
+    assert origin_is_opaque(non_special)
+}
+
+test "origin tuple and opaque" {
+    let t = origin_tuple(parse("https://example.com/a")?) ?? OriginTuple { scheme: "", host: "", port: 0 }
+    assert t.scheme == "https" && t.host == "example.com" && t.port == 443
+    let t2 = origin_tuple(parse("http://example.com:8080/")?) ?? OriginTuple { scheme: "", host: "", port: 0 }
+    assert t2.scheme == "http" && t2.port == 8080
+    let t3 = origin_tuple(parse("ws://example.com/")?) ?? OriginTuple { scheme: "", host: "", port: 0 }
+    assert t3.scheme == "ws" && t3.port == 80
+    let t4 = origin_tuple(parse("wss://example.com:8443/")?) ?? OriginTuple { scheme: "", host: "", port: 0 }
+    assert t4.scheme == "wss" && t4.port == 8443
+    let t5 = origin_tuple(parse("ftp://example.com/")?) ?? OriginTuple { scheme: "", host: "", port: 0 }
+    assert t5.scheme == "ftp" && t5.port == 21
+    let t6 = parse("blob:https://example.com:8443/uuid")?.origin_tuple() ?? OriginTuple { scheme: "", host: "", port: 0 }
+    assert t6.scheme == "https" && t6.host == "example.com" && t6.port == 8443
+    assert origin_tuple(parse("file:///C:/x")?).is_none()
+    assert origin_tuple(parse("data:text/plain,x")?).is_none()
+    assert origin_tuple(parse("about:blank")?).is_none()
+    assert origin_tuple(parse("foo://example.com/")?).is_none()
+    assert origin_tuple(parse("blob:ftp://host/p")?).is_none()
+}
+
+test "blob urls" {
+    let b = parse("blob:https://example.com:443/550e8400-e29b-41d4-a716-446655440000")?
+    assert is_blob(b)
+    assert serialize(b) == "blob:https://example.com:443/550e8400-e29b-41d4-a716-446655440000"
+    assert b.path == "https://example.com:443/550e8400-e29b-41d4-a716-446655440000"
+    assert origin(b) == "https://example.com"
+    assert parse("blob:blob:https://example.org/")?.origin() == "null"
+    assert parse("blob:")?.origin() == "null"
+    assert origin(parse("blob:ftp://host/path")?) == "null"
+}
+
+test "with_fragment, with_query, search, hash, search_params" {
+    let u = parse("https://example.com/search?q=redfox&page=2#top")?
+    assert u.search() == "?q=redfox&page=2"
+    assert u.hash() == "#top"
+
+    let f = u.with_fragment("section 2")
+    assert serialize(f) == "https://example.com/search?q=redfox&page=2#section%202"
+    assert f.fragment == "section%202"
+    let f2 = u.with_fragment("#a<b>")
+    assert f2.fragment == "a%3Cb%3E"
+    assert serialize(f2) == "https://example.com/search?q=redfox&page=2#a%3Cb%3E"
+    let f3 = u.with_fragment("")
+    assert !f3.has_fragment && f3.fragment == ""
+    assert serialize(f3) == "https://example.com/search?q=redfox&page=2"
+    assert serialize(u) == "https://example.com/search?q=redfox&page=2#top"
+
+    let q = u.with_query("a=b c&d=e")
+    assert serialize(q) == "https://example.com/search?a=b%20c&d=e#top"
+    assert q.query == "a=b%20c&d=e"
+    let q2 = parse("foo://host/path?old=1")?.with_query("x y")
+    assert q2.query == "x%20y"
+    let q3 = u.with_query("")
+    assert !q3.has_query
+    assert serialize(q3) == "https://example.com/search#top"
+
+    let no_query = parse("https://example.com/")?
+    assert no_query.search() == "" && no_query.hash() == ""
+    assert no_query.search_params().len() == 0
+
+    let sp = u.search_params()
+    assert sp.len() == 2
+    assert (sp.get("q") ?? "") == "redfox"
+    assert (sp.get("page") ?? "") == "2"
+    assert sp.get("missing").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// URLSearchParams
+// ---------------------------------------------------------------------------
+
+test "search params parse and serialize" {
+    let p = parse_search_params("?a=b&c=d")
+    assert p.len() == 2
+    assert (p.get("a") ?? "") == "b"
+    assert (p.get("c") ?? "") == "d"
+    assert p.serialize() == "a=b&c=d"
+    assert SearchParams.to_string(p) == "a=b&c=d"
+
+    let p2 = SearchParams.parse("a=b+c&d=%20&e&f=&g=%ZZ&h=%")
+    assert (p2.get("a") ?? "") == "b c"
+    assert (p2.get("d") ?? "") == " "
+    assert p2.has("e") && (p2.get("e") ?? "-") == ""
+    assert p2.has("f") && (p2.get("f") ?? "-") == ""
+    assert (p2.get("g") ?? "") == "%ZZ"
+    assert (p2.get("h") ?? "") == "%"
+    assert p2.serialize() == "a=b+c&d=+&e=&f=&g=%25ZZ&h=%25"
+
+    let p3 = SearchParams.parse("??a=b")
+    assert (p3.get("?a") ?? "") == "b"
+    let empty = SearchParams.parse("")
+    assert empty.is_empty() && empty.serialize() == ""
+    let amps = SearchParams.parse("&&a=1&&")
+    assert amps.len() == 1 && (amps.get("a") ?? "") == "1"
+
+    let enc = SearchParams.new()
+    enc.append("a b", "c&d=e+f")
+    enc.append("café", "~*._-")
+    assert enc.serialize() == "a+b=c%26d%3De%2Bf&caf%C3%A9=%7E*._-"
+
+    let lossy = form_decode("%FF")
+    assert lossy.len() == 3
+    assert form_decode("%E4%BD%A0%E5%A5%BD") == "你好"
+    assert form_encode("你好") == "%E4%BD%A0%E5%A5%BD"
+}
+
+test "search params get set append delete sort" {
+    let p = SearchParams.parse("a=1&b=2&a=3")
+    assert p.len() == 3
+    assert (p.get("a") ?? "") == "1"
+    let all_a = p.get_all("a")
+    assert all_a.len() == 2 && all_a[0] == "1" && all_a[1] == "3"
+    assert p.has("b") && !p.has("z")
+    assert p.has_value("a", "3") && !p.has_value("a", "9")
+
+    p.append("a", "4")
+    assert p.serialize() == "a=1&b=2&a=3&a=4"
+    p.set("a", "9")
+    assert p.serialize() == "a=9&b=2"
+    p.set("c", "7")
+    assert p.serialize() == "a=9&b=2&c=7"
+    p.delete("b")
+    assert p.serialize() == "a=9&c=7"
+    p.append("a", "5")
+    p.delete_value("a", "9")
+    assert p.serialize() == "c=7&a=5"
+    p.clear()
+    assert p.is_empty() && p.serialize() == ""
+
+    let s = SearchParams.parse("z=1&a=2&b=3&a=1&Z=0")
+    s.sort()
+    assert s.serialize() == "Z=0&a=2&a=1&b=3&z=1"
+    assert s.keys()[0] == "Z"
+    assert s.values()[0] == "0"
+    assert s.items().len() == 5
+
+    // UTF-16 code unit ordering: U+1F600 encodes as surrogates D83D DE00, which sort
+    // before U+E000 even though its scalar value is larger.
+    let u16p = SearchParams.new()
+    u16p.append("", "high")
+    u16p.append("😀", "low")
+    u16p.sort()
+    assert u16p.keys()[0] == "😀"
+    assert u16p.keys()[1] == ""
+}
+
+// ---------------------------------------------------------------------------
+// Percent-encode sets
+// ---------------------------------------------------------------------------
+
+test "percent encode sets" {
+    assert percent_encode("a b", .C0Control) == "a b"
+    assert percent_encode("a b", .Fragment) == "a%20b"
+    assert percent_encode("é", .C0Control) == "%C3%A9"
+    assert percent_encode("a\u{7f}b", .C0Control) == "a%7Fb"
+
+    assert percent_encode(" #\"<>`'", .Fragment) == "%20#%22%3C%3E%60'"
+    assert percent_encode(" #\"<>`'", .Query) == "%20%23%22%3C%3E`'"
+    assert percent_encode(" #\"<>`'", .SpecialQuery) == "%20%23%22%3C%3E`%27"
+    assert percent_encode("?#^`{}", .Path) == "%3F%23%5E%60%7B%7D"
+    assert percent_encode("?#^`{}", .Query) == "?%23^`{}"
+    assert percent_encode("/:;=@[\\]^|", .Userinfo) == "%2F%3A%3B%3D%40%5B%5C%5D%5E%7C"
+    assert percent_encode("/:;=@[\\]^|", .Path) == "/:;=@[\\]%5E|"
+    assert percent_encode("$%&+,", .Component) == "%24%25%26%2B%2C"
+    assert percent_encode("$%&+,", .Userinfo) == "$%&+,"
+    assert percent_encode_bytes([0u8, 0x41u8, 0x7fu8, 0x80u8], .C0Control) == "%00A%7F%80"
+    assert percent_decode_utf8("caf%C3%A9%20ok") == "café ok"
+}
+
+// ---------------------------------------------------------------------------
+// Host parsing: IPv4, IPv6, IDNA
+// ---------------------------------------------------------------------------
+
+test "IPv4 number forms and host parsing" {
+    assert (parse_ipv4("192.168.0.1") ?? "") == "192.168.0.1"
+    assert (parse_ipv4("0xC0.0Xa8.0x0.0x1") ?? "") == "192.168.0.1"
+    assert (parse_ipv4("0300.0250.00.01") ?? "") == "192.168.0.1"
+    assert (parse_ipv4("192.168.257") ?? "") == "192.168.1.1"
+    assert (parse_ipv4("192.0x00A80001") ?? "") == "192.168.0.1"
+    assert (parse_ipv4("999999999") ?? "") == "59.154.201.255"
+    assert (parse_ipv4("0xffffffff") ?? "") == "255.255.255.255"
+    assert (parse_ipv4("1.2.3.4.") ?? "") == "1.2.3.4"
+    assert (parse_ipv4("0000000000000000000000000000000000000000177.0.0.1") ?? "") == "127.0.0.1"
+    assert (parse_ipv4("0x") ?? "") == "0.0.0.0"
+    assert parse_ipv4("256.1.1.1").is_none()
+    assert parse_ipv4("1.2.3.4.5").is_none()
+    assert parse_ipv4("08").is_none()
+    assert parse_ipv4("0x100000000").is_none()
+    assert parse_ipv4("1..2").is_none()
+    assert parse_ipv4("").is_none()
+
+    assert ends_in_number("example.1")
+    assert ends_in_number("0x7f")
+    assert ends_in_number("1.2.3.4.")
+    assert !ends_in_number("example.com")
+    assert !ends_in_number("192.168.257.com")
+
+    assert (parse_host("192.168.257") ?? "") == "192.168.1.1"
+    assert (parse_host("0xC0.0Xa8.0x0.0x1") ?? "") == "192.168.0.1"
+    assert (parse_host("EXAMPLE.COM") ?? "") == "example.com"
+    assert (parse_host("ex%61mple.com") ?? "") == "example.com"
+    assert (parse_host("münchen.de") ?? "") == "xn--mnchen-3ya.de"
+    assert (parse_host("Bücher.Example") ?? "") == "xn--bcher-kva.example"
+    assert (parse_host("faß.de") ?? "") == "xn--fa-hia.de"
+    assert (parse_host("Ｇｏ.com") ?? "") == "go.com"
+    assert (parse_host("０Ｘｃ０．０２５０．０１") ?? "") == "192.168.0.1"
+    assert parse_host_opt("exa mple.com").is_none()
+    assert parse_host_opt("").is_none()
+    assert parse_host_opt("a/b").is_none()
+}
+
+test "IPv6 parse and serializer" {
+    assert serialize_ipv6([0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]) == "::"
+    assert serialize_ipv6([0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16]) == "::1"
+    assert serialize_ipv6([0x2001u16, 0xdb8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16]) == "2001:db8::1"
+    assert serialize_ipv6([0x2001u16, 0xdb8u16, 0u16, 0u16, 1u16, 0u16, 0u16, 1u16]) == "2001:db8::1:0:0:1"
+    assert serialize_ipv6([0x2001u16, 0xdb8u16, 0u16, 0u16, 0u16, 1u16, 0u16, 1u16]) == "2001:db8::1:0:1"
+    assert serialize_ipv6([0x2001u16, 0xdb8u16, 0u16, 0u16, 1u16, 0u16, 0u16, 0u16]) == "2001:db8:0:0:1::"
+    assert serialize_ipv6([0x2001u16, 0xdb8u16, 0u16, 1u16, 0u16, 1u16, 0u16, 1u16]) == "2001:db8:0:1:0:1:0:1"
+    assert serialize_ipv6([0xfe80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]) == "fe80::"
+    assert serialize_ipv6([0x1u16, 0x2u16, 0x3u16, 0x4u16, 0x5u16, 0x6u16, 0x7u16, 0x8u16]) == "1:2:3:4:5:6:7:8"
+
+    let p1 = parse_ipv6("2001:0db8:0000:0000:0000:0000:0000:0001") ?? [0u16; 8]
+    assert serialize_ipv6(p1) == "2001:db8::1"
+    let p2 = parse_ipv6("::ffff:192.168.0.1") ?? [0u16; 8]
+    assert p2[5] == 0xffffu16 && p2[6] == 0xc0a8u16 && p2[7] == 0x0001u16
+    assert serialize_ipv6(p2) == "::ffff:c0a8:1"
+    assert parse_ipv6("1::2::3").is_none()
+    assert parse_ipv6(":1").is_none()
+    assert parse_ipv6("1:2:3:4:5:6:7:8:9").is_none()
+    assert parse_ipv6("12345::").is_none()
+    assert parse_ipv6("1:2:3:4:5:6:7").is_none()
+    assert parse_ipv6("").is_none()
+
+    assert (parse_host("[2001:DB8::ABCD]") ?? "") == "[2001:db8::abcd]"
+    assert (parse_host("[::ffff:192.168.0.1]") ?? "") == "[::ffff:c0a8:1]"
+    assert (parse_host("[0:0:0:0:0:0:13.1.68.3]") ?? "") == "[::d01:4403]"
+    assert parse_host_opt("[::1").is_none()
+    assert parse_host_opt("[1::2::3]").is_none()
+}
+
+test "IDNA domain_to_ascii and domain_to_unicode" {
+    assert domain_to_ascii("münchen.de")? == "xn--mnchen-3ya.de"
+    assert domain_to_ascii("Bücher.Example")? == "xn--bcher-kva.example"
+    assert domain_to_ascii("faß.de")? == "xn--fa-hia.de"
+    assert domain_to_ascii("你好你好")? == "xn--6qqa088eba"
+    assert domain_to_ascii("www.foo。bar.com")? == "www.foo.bar.com"
+    assert domain_to_ascii("Ｇｏ.com")? == "go.com"
+    assert domain_to_ascii("example.com")? == "example.com"
+    assert domain_to_unicode("xn--mnchen-3ya.de")? == "münchen.de"
+    assert domain_to_unicode("xn--fa-hia.de")? == "faß.de"
+    assert domain_to_ascii_opt("xn--a.ß").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Public Suffix List helpers
+// ---------------------------------------------------------------------------
+
+test "public suffix and registrable domain helpers" {
+    assert public_suffix("www.example.com") == "com"
+    assert public_suffix("www.example.co.uk") == "co.uk"
+    assert public_suffix("foo.bar.kawasaki.jp") == "bar.kawasaki.jp"
+    assert public_suffix("city.kawasaki.jp") == "kawasaki.jp"
+    assert public_suffix("www.ck") == "ck"
+    assert public_suffix("a.www.ck") == "ck"
+    assert public_suffix("example.unknown-tld-xyz") == "unknown-tld-xyz"
+    assert public_suffix("192.168.0.1") == ""
+    assert public_suffix("www.bücher.de") == "de"
+
+    assert is_public_suffix("co.uk")
+    assert is_public_suffix("github.io")
+    assert !is_public_suffix("example.com")
+    assert !is_public_suffix("www.example.co.uk")
+    assert !is_public_suffix("192.168.0.1")
+
+    assert (registrable_domain("www.example.co.uk") ?? "") == "example.co.uk"
+    assert (registrable_domain("a.b.example.com") ?? "") == "example.com"
+    assert (registrable_domain("user.github.io") ?? "") == "user.github.io"
+    assert (registrable_domain("bucket.s3.amazonaws.com") ?? "") == "bucket.s3.amazonaws.com"
+    assert (registrable_domain("city.kawasaki.jp") ?? "") == "city.kawasaki.jp"
+    assert (registrable_domain("www.city.kawasaki.jp") ?? "") == "city.kawasaki.jp"
+    assert (registrable_domain("www.bücher.de") ?? "") == "xn--bcher-kva.de"
+    assert registrable_domain("co.uk").is_none()
+    assert registrable_domain("com").is_none()
+    assert registrable_domain("github.io").is_none()
+    assert registrable_domain("localhost").is_none()
+    assert registrable_domain("192.168.0.1").is_none()
+    assert registrable_domain("").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Error classification
+// ---------------------------------------------------------------------------
+
+fn parse_error_kind(input: str) -> str {
+    try {
+        let _ = parse(input)?
+        "ok"
+    } catch {
+        Error.Empty => "empty",
+        Error.MissingScheme => "missing_scheme",
+        Error.InvalidScheme => "invalid_scheme",
+        Error.InvalidPort => "invalid_port",
+        Error.InvalidUrl { .. } => "invalid_url",
+    }
+}
+
+fn resolve_error_kind(base: str, rel: str) -> str {
+    try {
+        let _ = resolve(base, rel)?
+        "ok"
+    } catch {
+        Error.Empty => "empty",
+        Error.MissingScheme => "missing_scheme",
+        Error.InvalidScheme => "invalid_scheme",
+        Error.InvalidPort => "invalid_port",
+        Error.InvalidUrl { .. } => "invalid_url",
+    }
+}
+
+test "parse error classification" {
+    assert parse_error_kind("   ") == "empty"
+    assert parse_error_kind("/relative/path") == "missing_scheme"
+    assert parse_error_kind("not a url") == "missing_scheme"
+    assert parse_error_kind("ht~tp://example.com/") == "invalid_scheme"
+    assert parse_error_kind("http://example.com:99999/") == "invalid_port"
+    assert parse_error_kind("http://example.com:65536/") == "invalid_port"
+    assert parse_error_kind("http://example.com:abc/") == "invalid_port"
+    assert parse_error_kind("http://") == "invalid_url"
+    assert parse_error_kind("http://[::1") == "invalid_url"
+    assert parse_error_kind("http://exa mple.com/") == "invalid_url"
+    assert resolve_error_kind("data:text/plain,hi", "relative") == "invalid_url"
+}

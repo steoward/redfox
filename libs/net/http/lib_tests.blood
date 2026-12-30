@@ -44,6 +44,1327 @@ test "parse request round trip" {
 }
 
 test "malformed response fails" {
-    let bad = try { let _ = parse_response(b"garbage")?; false } catch { Error.Malformed { .. } => true, Error.Unsupported { .. } => false }
+    let bad = try { let _ = parse_response(b"garbage")?; false } catch { Error.Malformed { .. } => true, _ => false }
     assert bad
+}
+
+
+fn some_cookie(o: Option<Cookie>) -> Cookie {
+    match o {
+        .Some(c) => c.clone(),
+        .None => Cookie { name: "", value: "", domain: "", host_only: false, path: "", expires: .None, secure: false, http_only: false, same_site: .Lax },
+    }
+}
+
+fn some_policy(o: Option<HstsPolicy>) -> HstsPolicy {
+    match o {
+        .Some(p) => HstsPolicy { max_age: p.max_age, include_subdomains: p.include_subdomains },
+        .None => HstsPolicy { max_age: 0, include_subdomains: false },
+    }
+}
+
+fn some_etag(o: Option<ETag>) -> ETag {
+    match o {
+        .Some(e) => ETag { weak: e.weak, tag: e.tag.clone() },
+        .None => ETag { weak: false, tag: "" },
+    }
+}
+
+fn some_conn(o: Option<PooledConn>) -> PooledConn {
+    match o {
+        .Some(c) => PooledConn { key: c.key.clone(), fd: c.fd, last_used_ns: c.last_used_ns },
+        .None => PooledConn { key: "", fd: -1, last_used_ns: 0 },
+    }
+}
+
+// --- message syntax ---
+
+test "status text covers extended codes" {
+    assert status_text(100) == "Continue"
+    assert status_text(101) == "Switching Protocols"
+    assert status_text(204) == "No Content"
+    assert status_text(303) == "See Other"
+    assert status_text(418) == "I'm a teapot"
+    assert status_text(429) == "Too Many Requests"
+    assert status_text(451) == "Unavailable For Legal Reasons"
+    assert status_text(503) == "Service Unavailable"
+    assert status_text(999) == "Unknown"
+}
+
+test "serialize absolute form for proxy" {
+    let r = Request.new("GET", "http://example.com:8080/a/b?b=1#frag")
+    let abs = std.text.from_utf8_lossy(r.serialize_absolute())
+    assert abs.starts_with("GET http://example.com:8080/a/b?b=1 HTTP/1.1\r\n")
+    assert abs.contains("Host: example.com:8080\r\n")
+    let origin = std.text.from_utf8_lossy(r.serialize())
+    assert origin.starts_with("GET /a/b?b=1 HTTP/1.1\r\n")
+    let plain = Request.new("GET", "http://example.com/")
+    let ptext = std.text.from_utf8_lossy(plain.serialize())
+    assert ptext.contains("Host: example.com\r\n")
+}
+
+test "serialize head omits body but keeps content length" {
+    let r = Request.new("POST", "http://example.com/upload")
+    r.body = b"hello".to_vec()
+    let head = std.text.from_utf8_lossy(r.serialize_head())
+    assert head.contains("Content-Length: 5\r\n")
+    assert head.ends_with("\r\n\r\n")
+    assert !head.contains("hello")
+    let full = std.text.from_utf8_lossy(r.serialize())
+    assert full.ends_with("\r\n\r\nhello")
+}
+
+test "serialize sanitizes header injection" {
+    let r = Request.new("GET", "http://example.com/")
+    r.with_header("X-Test", "a\r\nEvil: 1")
+    r.with_header("Bad Name", "x")
+    let text = std.text.from_utf8_lossy(r.serialize())
+    assert !text.contains("\r\nEvil:")
+    assert text.contains("X-Test: a  Evil: 1\r\n")
+    assert !text.contains("Bad Name:")
+}
+
+test "response serialize round trip" {
+    let headers = [Header { name: "X-Test", value: "y" }].to_vec()
+    let resp = Response { status: 201, reason: "Created", headers, body: b"ok".to_vec() }
+    let bytes = resp.serialize()
+    let back = parse_response(bytes)?
+    assert back.status == 201
+    assert back.reason == "Created"
+    assert (back.header("x-test") ?? "") == "y"
+    assert back.text() == "ok"
+    assert (back.header("content-length") ?? "") == "2"
+}
+
+test "response head parse enforces header cap" {
+    let raw = b"HTTP/1.1 200 OK\r\nX-Long: abcdefghij\r\n\r\n"
+    let big = try { let _ = parse_response_head(raw, 10)?; false } catch { Error.TooLarge { .. } => true, _ => false }
+    assert big
+    let head = parse_response_head(raw, 1024)?
+    assert head.version == "HTTP/1.1"
+    assert head.status == 200
+    assert head.head_len == 39
+}
+
+test "response framing rules" {
+    let hs_none = [Header { name: "Content-Length", value: "10" }].to_vec()
+    assert response_framing(204, "GET", hs_none)? is Framing.None
+    assert response_framing(304, "GET", hs_none)? is Framing.None
+    assert response_framing(200, "HEAD", hs_none)? is Framing.None
+    let hs_chunked = [Header { name: "Transfer-Encoding", value: "gzip, chunked" }].to_vec()
+    assert response_framing(200, "GET", hs_chunked)? is Framing.Chunked
+    let hs_gzip = [Header { name: "Transfer-Encoding", value: "gzip" }].to_vec()
+    assert response_framing(200, "GET", hs_gzip)? is Framing.UntilClose
+    let hs_bad_te = [Header { name: "Transfer-Encoding", value: "chunked, gzip" }].to_vec()
+    assert response_framing(200, "GET", hs_bad_te)? is Framing.UntilClose
+    let hs_len = [Header { name: "Content-Length", value: "5" }].to_vec()
+    let f = response_framing(200, "GET", hs_len)?
+    let len_ok = match f {
+        .Length { len } => len == 5,
+        _ => false,
+    }
+    assert len_ok
+    let hs_dup = [Header { name: "Content-Length", value: "5" }, Header { name: "Content-Length", value: "5" }].to_vec()
+    let f2 = response_framing(200, "GET", hs_dup)?
+    let dup_ok = match f2 {
+        .Length { len } => len == 5,
+        _ => false,
+    }
+    assert dup_ok
+    let hs_conflict = [Header { name: "Content-Length", value: "5" }, Header { name: "Content-Length", value: "6" }].to_vec()
+    let conflict = try { let _ = response_framing(200, "GET", hs_conflict)?; false } catch { Error.Malformed { .. } => true, _ => false }
+    assert conflict
+    let hs_bad_cl = [Header { name: "Content-Length", value: "5x" }].to_vec()
+    let bad_cl = try { let _ = response_framing(200, "GET", hs_bad_cl)?; false } catch { Error.Malformed { .. } => true, _ => false }
+    assert bad_cl
+}
+
+test "parse response content length truncation and trailing" {
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA"
+    let resp = parse_response_for("GET", raw, 1024)?
+    assert resp.text() == "hello"
+    let trunc = try { let _ = parse_response_for("GET", b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc", 1024)?; false } catch { Error.Malformed { .. } => true, _ => false }
+    assert trunc
+    let too_big = try { let _ = parse_response_for("GET", raw, 3)?; false } catch { Error.TooLarge { .. } => true, _ => false }
+    assert too_big
+    let head_only = parse_response_for("HEAD", b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n", 1024)?
+    assert head_only.body.len() == 0
+}
+
+test "parse response with obs fold header" {
+    let raw = b"HTTP/1.1 200 OK\r\nX-Long: a\r\n b\r\n\r\nhi"
+    let resp = parse_response(raw)?
+    assert (resp.header("x-long") ?? "") == "a b"
+    assert resp.text() == "hi"
+}
+
+// --- chunked transfer coding ---
+
+test "chunked standard vector" {
+    let raw = b"4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\n\r\n"
+    let decoded = decode_chunked(raw, 1024)?
+    assert std.text.from_utf8_lossy(decoded.body.view_of()) == "Wikipedia in\r\n\r\nchunks."
+    assert decoded.consumed == raw.len()
+    assert decoded.trailers.len() == 0
+}
+
+test "chunked extensions and trailers" {
+    let raw = b"5;ext=1\r\nhello\r\n0\r\nX-Trailer: yes\r\n\r\n"
+    let decoded = decode_chunked(raw, 1024)?
+    assert std.text.from_utf8_lossy(decoded.body.view_of()) == "hello"
+    assert decoded.trailers.len() == 1
+    assert decoded.trailers[0].name == "X-Trailer"
+    assert decoded.trailers[0].value == "yes"
+    assert decoded.consumed == raw.len()
+}
+
+test "chunked incremental byte by byte" {
+    let raw = b"4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\n\r\n"
+    let d = ChunkedDecoder.new(1024)
+    let fed: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let one = raw[i..i + 1]
+        let n = d.push(one)?
+        fed += n
+        i += 1
+    }
+    assert d.done
+    assert fed == raw.len()
+    assert std.text.from_utf8_lossy(d.body.view_of()) == "Wikipedia in\r\n\r\nchunks."
+    let zero = d.push(b"ignored")?
+    assert zero == 0
+}
+
+test "chunked rejects malformed and too large" {
+    let bad_size = try { let _ = decode_chunked(b"zz\r\n", 100)?; false } catch { Error.Malformed { .. } => true, _ => false }
+    assert bad_size
+    let bad_crlf = try { let _ = decode_chunked(b"3\r\nabcXX", 100)?; false } catch { Error.Malformed { .. } => true, _ => false }
+    assert bad_crlf
+    let truncated = try { let _ = decode_chunked(b"5\r\nab", 100)?; false } catch { Error.Malformed { .. } => true, _ => false }
+    assert truncated
+    let too_big = try { let _ = decode_chunked(b"5\r\nhello\r\n0\r\n\r\n", 2)?; false } catch { Error.TooLarge { .. } => true, _ => false }
+    assert too_big
+    let overflow = try { let _ = decode_chunked(b"FFFFFFFFFFFFFFFFF\r\n", 100)?; false } catch { Error.Malformed { .. } => true, _ => false }
+    assert overflow
+}
+
+test "chunked encode round trip" {
+    let encoded = encode_chunked(b"hello chunked world")
+    let decoded = decode_chunked(encoded, 1024)?
+    assert std.text.from_utf8_lossy(decoded.body.view_of()) == "hello chunked world"
+    let empty = encode_chunked(b"")
+    assert std.text.from_utf8_lossy(empty) == "0\r\n\r\n"
+}
+
+test "parse response chunked and trailers" {
+    let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Sum: 11\r\n\r\n"
+    let resp = parse_response(raw)?
+    assert resp.text() == "hello world"
+    assert (resp.header("x-sum") ?? "") == "11"
+}
+
+test "parse response lenient dechunked curl body" {
+    let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n<!doctype html><title>Example</title>"
+    let resp = parse_response(raw)?
+    assert resp.text() == "<!doctype html><title>Example</title>"
+    let strict = try { let _ = parse_response_for("GET", raw, 1024)?; false } catch { Error.Malformed { .. } => true, _ => false }
+    assert strict
+}
+
+test "parse request chunked body" {
+    let raw = b"POST /up HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+    let req = parse_request(raw)?
+    assert req.method == "POST"
+    assert req.url == "http://example.com/up"
+    assert req.body.len() == 5
+}
+
+// --- content coding ---
+
+test "decode content encoding gzip and deflate" {
+    let gz = [31u8, 139, 8, 0, 0, 0, 0, 0, 2, 255, 243, 72, 205, 201, 201, 215, 81, 8, 74, 77, 73, 203, 175, 80, 4, 0, 191, 224, 198, 12, 14, 0, 0, 0].to_vec()
+    let hs_gz = [Header { name: "Content-Encoding", value: "gzip" }].to_vec()
+    let out = decode_content_encoding(hs_gz, gz, 1024)?
+    assert std.text.from_utf8_lossy(out.view_of()) == "Hello, Redfox!"
+    let zl = [120u8, 156, 243, 72, 205, 201, 201, 215, 81, 8, 74, 77, 73, 203, 175, 80, 4, 0, 36, 59, 4, 202].to_vec()
+    let hs_zl = [Header { name: "Content-Encoding", value: "deflate" }].to_vec()
+    let out2 = decode_content_encoding(hs_zl, zl, 1024)?
+    assert std.text.from_utf8_lossy(out2.view_of()) == "Hello, Redfox!"
+    let rawdef = [243u8, 72, 205, 201, 201, 215, 81, 8, 74, 77, 73, 203, 175, 80, 4, 0].to_vec()
+    let out3 = decode_content_encoding(hs_zl, rawdef, 1024)?
+    assert std.text.from_utf8_lossy(out3.view_of()) == "Hello, Redfox!"
+    let hs_id = [Header { name: "Content-Encoding", value: "identity" }].to_vec()
+    let out4 = decode_content_encoding(hs_id, b"plain".to_vec(), 1024)?
+    assert std.text.from_utf8_lossy(out4.view_of()) == "plain"
+}
+
+test "decode stacked content encoding" {
+    let msg = b"stacked encodings".to_vec()
+    let gz = encode_gzip(msg.view_of())
+    let both = encode_deflate(gz.view_of())
+    let hs = [Header { name: "Content-Encoding", value: "gzip, deflate" }].to_vec()
+    let out = decode_content_encoding(hs, both, 1024)?
+    assert std.text.from_utf8_lossy(out.view_of()) == "stacked encodings"
+}
+
+test "decode content encoding errors and caps" {
+    let hs_br = [Header { name: "Content-Encoding", value: "br" }].to_vec()
+    let unsupported = try { let _ = decode_content_encoding(hs_br, b"x".to_vec(), 1024)?; false } catch { Error.Unsupported { .. } => true, _ => false }
+    assert unsupported
+    let hs_gz = [Header { name: "Content-Encoding", value: "gzip" }].to_vec()
+    let corrupt = try { let _ = decode_content_encoding(hs_gz, b"not gzip".to_vec(), 1024)?; false } catch { Error.Malformed { .. } => true, _ => false }
+    assert corrupt
+    let zeros = Vec.filled<u8>(4096, 0u8)
+    let bomb = encode_gzip(zeros.view_of())
+    let too_big = try { let _ = decode_content_encoding(hs_gz, bomb, 64)?; false } catch { Error.TooLarge { .. } => true, _ => false }
+    assert too_big
+}
+
+test "parse response decodes gzip body" {
+    let msg = b"gzip response body"
+    let gz = encode_gzip(msg)
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ")
+    b.push_u64(gz.len())
+    b.push_str("\r\n\r\n")
+    b.push_bytes(gz.view_of())
+    let resp = parse_response(b.view_of())?
+    assert resp.text() == "gzip response body"
+}
+
+// --- cookies ---
+
+test "http date parses three formats" {
+    assert (parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT") ?? 0) == 784111777
+    assert (parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT") ?? 0) == 784111777
+    assert (parse_http_date("Sun Nov  6 08:49:37 1994") ?? 0) == 784111777
+    assert parse_http_date("not a date").is_none()
+    assert parse_http_date("Sun, 32 Nov 1994 08:49:37 GMT").is_none()
+    assert parse_http_date("Sun, 06 Nov 1994 25:49:37 GMT").is_none()
+    assert (parse_http_date("Thu, 29 Feb 2024 00:00:00 GMT") ?? 0) == 1709164800
+    assert parse_http_date("Mon, 29 Feb 2023 00:00:00 GMT").is_none()
+}
+
+test "format http date round trips" {
+    assert format_http_date(784111777) == "Sun, 06 Nov 1994 08:49:37 GMT"
+    assert format_http_date(0) == "Thu, 01 Jan 1970 00:00:00 GMT"
+    assert format_http_date(1709164800) == "Thu, 29 Feb 2024 00:00:00 GMT"
+    assert (parse_http_date(format_http_date(1700000000)) ?? 0) == 1700000000
+}
+
+test "parse set cookie defaults and flags" {
+    let _opt = parse_set_cookie("sid=abc123; Path=/app; Secure; HttpOnly; SameSite=Strict", "example.com", "/app/page", 1000)
+    assert _opt.is_some()
+    let c = some_cookie(_opt)
+    assert c.name == "sid"
+    assert c.value == "abc123"
+    assert c.domain == "example.com"
+    assert c.host_only
+    assert c.path == "/app"
+    assert c.secure
+    assert c.http_only
+    assert c.same_site is SameSite.Strict
+    assert c.expires.is_none()
+    let _opt = parse_set_cookie("plain=1", "Example.COM", "/", 1000)
+    assert _opt.is_some()
+    let d = some_cookie(_opt)
+    assert d.domain == "example.com"
+    assert d.path == "/"
+    assert d.same_site is SameSite.Lax
+    assert !d.secure && !d.http_only
+}
+
+test "set cookie default path from request" {
+    assert default_cookie_path("/a/b/c") == "/a/b"
+    assert default_cookie_path("/a/") == "/a"
+    assert default_cookie_path("/a") == "/"
+    assert default_cookie_path("/") == "/"
+    assert default_cookie_path("") == "/"
+    assert default_cookie_path("relative") == "/"
+    let _opt = parse_set_cookie("a=1", "example.com", "/dir/sub/page.html", 1000)
+    assert _opt.is_some()
+    let c = some_cookie(_opt)
+    assert c.path == "/dir/sub"
+}
+
+test "set cookie domain attribute matching" {
+    let _opt = parse_set_cookie("a=1; Domain=.Example.com", "www.example.com", "/", 1000)
+    assert _opt.is_some()
+    let c = some_cookie(_opt)
+    assert c.domain == "example.com"
+    assert !c.host_only
+    let _opt = parse_set_cookie("a=1; Domain=example.com", "example.com", "/", 1000)
+    assert _opt.is_some()
+    let c2 = some_cookie(_opt)
+    assert c2.domain == "example.com"
+    assert !c2.host_only
+    assert parse_set_cookie("a=1; Domain=example.com", "notexample.com", "/", 1000).is_none()
+    assert parse_set_cookie("a=1; Domain=other.org", "example.com", "/", 1000).is_none()
+    let _opt = parse_set_cookie("a=1; Domain=127.0.0.1", "127.0.0.1", "/", 1000)
+    assert _opt.is_some()
+    let ip_ok = some_cookie(_opt)
+    assert ip_ok.domain == "127.0.0.1"
+    assert parse_set_cookie("a=1; Domain=10.0.0.1", "127.0.0.1", "/", 1000).is_none()
+}
+
+test "set cookie expiry max age precedence" {
+    let _opt = parse_set_cookie("a=1; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Max-Age=60", "example.com", "/", 1000)
+    assert _opt.is_some()
+    let c1 = some_cookie(_opt)
+    assert (c1.expires ?? 0) == 1060
+    let _opt = parse_set_cookie("a=1; Max-Age=60; Expires=Sun, 06 Nov 1994 08:49:37 GMT", "example.com", "/", 1000)
+    assert _opt.is_some()
+    let c2 = some_cookie(_opt)
+    assert (c2.expires ?? 0) == 1060
+    let _opt = parse_set_cookie("a=1; Max-Age=0", "example.com", "/", 1000)
+    assert _opt.is_some()
+    let c3 = some_cookie(_opt)
+    assert (c3.expires ?? 1) == 0
+    assert c3.is_expired(1000)
+    let _opt = parse_set_cookie("a=1; Max-Age=-5", "example.com", "/", 1000)
+    assert _opt.is_some()
+    let c4 = some_cookie(_opt)
+    assert (c4.expires ?? 1) == 0
+    let _opt = parse_set_cookie("a=1; Max-Age=abc; Expires=Sun, 06 Nov 1994 08:49:37 GMT", "example.com", "/", 1000)
+    assert _opt.is_some()
+    let c5 = some_cookie(_opt)
+    assert (c5.expires ?? 0) == 784111777
+    let _opt = parse_set_cookie("a=1; Max-Age=10", "example.com", "/", 1000)
+    assert _opt.is_some()
+    let c6 = some_cookie(_opt)
+    assert (c6.expires ?? 0) == 1010
+    assert !c6.is_expired(1009)
+    assert c6.is_expired(1010)
+}
+
+test "set cookie rejects invalid syntax" {
+    assert parse_set_cookie("=value", "example.com", "/", 1000).is_none()
+    assert parse_set_cookie("novalue", "example.com", "/", 1000).is_none()
+    assert parse_set_cookie("", "example.com", "/", 1000).is_none()
+    assert parse_set_cookie("a=x\x01y", "example.com", "/", 1000).is_none()
+    let long_val = Vec.filled<u8>(4200, 'a')
+    let long = "a=${std.text.from_utf8_lossy(long_val.view_of())}"
+    assert parse_set_cookie(long, "example.com", "/", 1000).is_none()
+    let _opt = parse_set_cookie("token=abc==; Path=/", "example.com", "/", 1000)
+    assert _opt.is_some()
+    let eq_val = some_cookie(_opt)
+    assert eq_val.value == "abc=="
+}
+
+test "cookie jar store replace and expire" {
+    let jar = CookieJar.new()
+    assert jar.set_from_header("a=1; Path=/", "example.com", "/", 1000)
+    assert jar.count() == 1
+    assert jar.set_from_header("a=2; Path=/", "example.com", "/", 1000)
+    assert jar.count() == 1
+    assert jar.cookie_header("example.com", "/", false, 1000) == "a=2"
+    assert jar.set_from_header("b=3; Path=/", "example.com", "/", 1000)
+    assert jar.count() == 2
+    assert jar.set_from_header("a=1; Path=/; Max-Age=0", "example.com", "/", 1000)
+    assert jar.count() == 1
+    assert jar.set_from_header("c=4; Path=/; Max-Age=1", "example.com", "/", 1000)
+    assert jar.count() == 2
+    jar.remove_expired(1002)
+    assert jar.count() == 1
+    assert jar.cookie_header("example.com", "/", false, 1002) == "b=3"
+}
+
+test "cookie jar matching domain path secure expiry" {
+    let jar = CookieJar.new()
+    let _ = jar.set_from_header("root=1; Path=/", "example.com", "/", 1000)
+    let _ = jar.set_from_header("app=2; Path=/app", "example.com", "/", 1000)
+    let _ = jar.set_from_header("sub=3; Domain=example.com; Path=/", "www.example.com", "/", 1000)
+    let _ = jar.set_from_header("sec=4; Path=/; Secure", "example.com", "/", 1000)
+    let _ = jar.set_from_header("exp=5; Path=/; Max-Age=10", "example.com", "/", 1000)
+    assert jar.count() == 5
+    assert jar.cookie_header("example.com", "/app/page", false, 1005) == "app=2; root=1; sub=3; exp=5"
+    assert jar.cookie_header("example.com", "/app/page", true, 1005) == "app=2; root=1; sub=3; sec=4; exp=5"
+    assert jar.cookie_header("example.com", "/app/page", false, 1011) == "app=2; root=1; sub=3"
+    assert jar.cookie_header("example.com", "/application", false, 1005) == "root=1; sub=3; exp=5"
+    assert jar.cookie_header("www.example.com", "/app/x", false, 1005) == "sub=3"
+    assert jar.cookie_header("other.org", "/", false, 1005) == ""
+    assert jar.cookie_header("badexample.com", "/", false, 1005) == ""
+}
+
+test "cookie host only not sent to subdomain" {
+    let jar = CookieJar.new()
+    let _ = jar.set_from_header("a=1; Path=/", "example.com", "/", 1000)
+    assert jar.cookie_header("example.com", "/", false, 1000) == "a=1"
+    assert jar.cookie_header("sub.example.com", "/", false, 1000) == ""
+}
+
+test "cookie same site contexts" {
+    let jar = CookieJar.new()
+    let _ = jar.set_from_header("strict=1; Path=/; SameSite=Strict", "example.com", "/", 1000)
+    let _ = jar.set_from_header("lax=2; Path=/; SameSite=Lax", "example.com", "/", 1000)
+    let _ = jar.set_from_header("none=3; Path=/; SameSite=None; Secure", "example.com", "/", 1000)
+    assert jar.cookie_header_for("example.com", "/", true, 1000, .SameSite) == "strict=1; lax=2; none=3"
+    assert jar.cookie_header_for("example.com", "/", true, 1000, .CrossSite) == "none=3"
+    assert jar.cookie_header_for("example.com", "/", true, 1000, .CrossSiteTopLevelNavigation) == "lax=2; none=3"
+    assert jar.cookie_header_for("example.com", "/", false, 1000, .SameSite) == "strict=1; lax=2"
+}
+
+test "domain and path match rules" {
+    assert domain_match("example.com", "example.com")
+    assert domain_match("a.b.example.com", "example.com")
+    assert !domain_match("badexample.com", "example.com")
+    assert !domain_match("127.0.0.1", "0.0.1")
+    assert path_match("/app", "/app")
+    assert path_match("/app/x", "/app")
+    assert path_match("/app/x", "/app/")
+    assert !path_match("/application", "/app")
+    assert !path_match("/", "/app")
+}
+
+// --- HSTS ---
+
+test "hsts parse directives" {
+    let _opt = parse_hsts("max-age=31536000; includeSubDomains")
+    assert _opt.is_some()
+    let p = some_policy(_opt)
+    assert p.max_age == 31536000
+    assert p.include_subdomains
+    let _opt = parse_hsts("MAX-AGE=\"600\"; includesubdomains")
+    assert _opt.is_some()
+    let q = some_policy(_opt)
+    assert q.max_age == 600
+    assert q.include_subdomains
+    let _opt = parse_hsts("max-age=60; unknown=x")
+    assert _opt.is_some()
+    let r = some_policy(_opt)
+    assert r.max_age == 60
+    assert !r.include_subdomains
+    assert parse_hsts("includeSubDomains").is_none()
+    assert parse_hsts("max-age=abc").is_none()
+    assert parse_hsts("max-age=").is_none()
+    assert parse_hsts("max-age=60; max-age=120").is_none()
+}
+
+test "hsts store upgrade and subdomains" {
+    let store = HstsStore.new()
+    assert store.apply("max-age=3600; includeSubDomains", "example.com", 1000)
+    assert store.count() == 1
+    assert store.should_upgrade("example.com", 1000)
+    assert store.should_upgrade("www.example.com", 1000)
+    assert store.should_upgrade("a.b.example.com", 1000)
+    assert !store.should_upgrade("badexample.com", 1000)
+    assert !store.should_upgrade("example.com", 4601)
+    assert !store.apply("max-age=60", "127.0.0.1", 1000)
+    assert !store.should_upgrade("127.0.0.1", 1000)
+    assert !store.apply("max-age=0", "example.com", 2000)
+    assert store.count() == 0
+    assert !store.should_upgrade("example.com", 2000)
+}
+
+test "hsts exact host without subdomains" {
+    let store = HstsStore.new()
+    assert store.apply("max-age=3600", "example.com", 1000)
+    assert store.should_upgrade("example.com", 1000)
+    assert !store.should_upgrade("www.example.com", 1000)
+}
+
+test "hsts apply response requires secure" {
+    let store = HstsStore.new()
+    let hs = [Header { name: "Strict-Transport-Security", value: "max-age=3600" }].to_vec()
+    assert !store.apply_response(hs, "example.com", false, 1000)
+    assert store.count() == 0
+    assert store.apply_response(hs, "example.com", true, 1000)
+    assert store.count() == 1
+}
+
+test "hsts upgrade url and request" {
+    let store = HstsStore.new()
+    let _ = store.apply("max-age=3600; includeSubDomains", "example.com", 1000)
+    assert store.upgrade_url("http://example.com/a?b=1#f", 1000) == "https://example.com/a?b=1#f"
+    assert store.upgrade_url("http://www.example.com/x", 1000) == "https://www.example.com/x"
+    assert store.upgrade_url("http://other.com/", 1000) == "http://other.com/"
+    assert store.upgrade_url("https://example.com/", 1000) == "https://example.com/"
+    assert store.upgrade_url("http://example.com:8080/p", 1000) == "https://example.com:8080/p"
+    let req = Request.new("GET", "http://example.com/page")
+    req.with_header("Accept", "text/html")
+    let up = store.upgrade_request(req, 1000)
+    assert up.url == "https://example.com/page"
+    assert (up.header("accept") ?? "") == "text/html"
+}
+
+// --- cache directives ---
+
+test "cache control parse directives" {
+    let cc = parse_cache_control("max-age=60, public, must-revalidate, no-transform")
+    assert (cc.max_age ?? 0) == 60
+    assert cc.public && cc.must_revalidate && cc.no_transform
+    assert !cc.no_store && !cc.private
+    let c2 = parse_cache_control("no-store, private=\"x,y\", s-maxage=120, stale-while-revalidate=30")
+    assert c2.no_store && c2.private
+    assert (c2.s_maxage ?? 0) == 120
+    assert (c2.stale_while_revalidate ?? 0) == 30
+    let c3 = parse_cache_control("max-age=abc, min-fresh=15, only-if-cached, immutable, proxy-revalidate, no-cache")
+    assert c3.max_age.is_none()
+    assert (c3.min_fresh ?? 0) == 15
+    assert c3.only_if_cached && c3.immutable && c3.proxy_revalidate && c3.no_cache
+    let c4 = parse_cache_control("max-age=10, max-age=20")
+    assert (c4.max_age ?? 0) == 10
+    let c5 = parse_cache_control("max-stale")
+    assert c5.max_stale_any
+    assert c5.max_stale.is_none()
+    let c6 = parse_cache_control("max-stale=5")
+    assert !c6.max_stale_any
+    assert (c6.max_stale ?? 0) == 5
+}
+
+test "cache control merges headers" {
+    let hs = [
+        Header { name: "Cache-Control", value: "public, max-age=10" },
+        Header { name: "cache-control", value: "must-revalidate, max-age=20" },
+    ].to_vec()
+    let cc = cache_control(hs)
+    assert cc.public && cc.must_revalidate
+    assert (cc.max_age ?? 0) == 10
+}
+
+test "etag parse and match" {
+    let _opt = parse_etag("\"abc\"")
+    assert _opt.is_some()
+    let a = some_etag(_opt)
+    assert !a.weak && a.tag == "abc"
+    assert a.format() == "\"abc\""
+    let _opt = parse_etag("W/\"abc\"")
+    assert _opt.is_some()
+    let b = some_etag(_opt)
+    assert b.weak && b.tag == "abc"
+    assert b.format() == "W/\"abc\""
+    assert !etag_strong_match(a, b)
+    assert etag_weak_match(a, b)
+    assert etag_strong_match(a, a.clone())
+    let _opt = parse_etag("\"def\"")
+    assert _opt.is_some()
+    let c = some_etag(_opt)
+    assert !etag_weak_match(a, c)
+    assert parse_etag("abc").is_none()
+    assert parse_etag("W/abc").is_none()
+    assert parse_etag("\"a\"b\"").is_none()
+}
+
+test "vary names and matching" {
+    let hs = [
+        Header { name: "Vary", value: "Accept-Encoding, Accept-Language" },
+        Header { name: "vary", value: "accept-encoding" },
+    ].to_vec()
+    let names = vary_names(hs)
+    assert names.len() == 2
+    assert names[0] == "accept-encoding"
+    assert names[1] == "accept-language"
+    let star = vary_names([Header { name: "Vary", value: "*" }].to_vec())
+    assert star.len() == 1 && star[0] == "*"
+    let vary = ["accept-encoding", "accept"].to_vec()
+    let req_ok = [
+        Header { name: "Accept-Encoding", value: "gzip" },
+        Header { name: "Accept", value: "a" },
+        Header { name: "Accept", value: "b" },
+    ].to_vec()
+    let stored_ok = [
+        Header { name: "accept-encoding", value: "gzip" },
+        Header { name: "accept", value: "a, b" },
+    ].to_vec()
+    assert vary_matches(vary, req_ok, stored_ok)
+    let req_bad = [Header { name: "Accept-Encoding", value: "br" }].to_vec()
+    assert !vary_matches(vary, req_bad, stored_ok)
+    assert !vary_matches(star, req_ok, stored_ok)
+}
+
+test "freshness max age and expires" {
+    let date = format_http_date(1900)
+    let hs = [
+        Header { name: "Date", value: date.clone() },
+        Header { name: "Cache-Control", value: "max-age=200" },
+    ].to_vec()
+    assert (freshness_lifetime_seconds(hs, false) ?? 0) == 200
+    assert current_age_seconds(hs, 2000) == 100
+    assert is_response_fresh(hs, 2000, false)
+    assert !is_response_fresh(hs, 2200, false)
+    let hs_shared = [
+        Header { name: "Date", value: date.clone() },
+        Header { name: "Cache-Control", value: "max-age=200, s-maxage=10" },
+    ].to_vec()
+    assert (freshness_lifetime_seconds(hs_shared, true) ?? 0) == 10
+    assert (freshness_lifetime_seconds(hs_shared, false) ?? 0) == 200
+    let hs_exp = [
+        Header { name: "Date", value: date.clone() },
+        Header { name: "Expires", value: format_http_date(2000) },
+    ].to_vec()
+    assert (freshness_lifetime_seconds(hs_exp, false) ?? 0) == 100
+    assert is_response_fresh(hs_exp, 1950, false)
+    assert !is_response_fresh(hs_exp, 2000, false)
+    let hs_age = [
+        Header { name: "Date", value: date.clone() },
+        Header { name: "Age", value: "150" },
+        Header { name: "Cache-Control", value: "max-age=200" },
+    ].to_vec()
+    assert current_age_seconds(hs_age, 2000) == 150
+    assert is_response_fresh(hs_age, 2000, false)
+    assert !is_response_fresh(hs_age, 2100, false)
+    let hs_nostore = [
+        Header { name: "Date", value: date.clone() },
+        Header { name: "Cache-Control", value: "no-store, max-age=200" },
+    ].to_vec()
+    assert !is_response_fresh(hs_nostore, 2000, false)
+    let hs_nocache = [
+        Header { name: "Date", value: date.clone() },
+        Header { name: "Cache-Control", value: "no-cache, max-age=200" },
+    ].to_vec()
+    assert !is_response_fresh(hs_nocache, 2000, false)
+}
+
+test "cacheable status and revalidation" {
+    assert is_cacheable_status(200)
+    assert is_cacheable_status(301)
+    assert is_cacheable_status(404)
+    assert is_cacheable_status(410)
+    assert !is_cacheable_status(201)
+    assert !is_cacheable_status(302)
+    assert !is_cacheable_status(500)
+    assert requires_revalidation([Header { name: "Cache-Control", value: "no-cache" }].to_vec())
+    assert requires_revalidation([Header { name: "Cache-Control", value: "must-revalidate" }].to_vec())
+    assert !requires_revalidation([Header { name: "Cache-Control", value: "public, max-age=60" }].to_vec())
+}
+
+// --- redirects ---
+
+test "redirect method rewrite rules" {
+    assert redirect_method(301, "POST") == "GET"
+    assert redirect_method(302, "post") == "GET"
+    assert redirect_method(301, "PUT") == "PUT"
+    assert redirect_method(303, "POST") == "GET"
+    assert redirect_method(303, "DELETE") == "GET"
+    assert redirect_method(303, "HEAD") == "HEAD"
+    assert redirect_method(307, "POST") == "POST"
+    assert redirect_method(308, "POST") == "POST"
+    assert redirect_method(302, "GET") == "GET"
+    assert redirect_method(200, "POST") == "POST"
+    assert is_redirect_status(308)
+    assert !is_redirect_status(304)
+}
+
+test "redirect request drops body on 303" {
+    let req = Request.new("POST", "http://example.com/a")
+    req.with_header("Host", "example.com")
+    req.with_header("Content-Type", "text/plain")
+    req.with_header("Content-Length", "4")
+    req.with_header("X-Keep", "yes")
+    req.body = b"data".to_vec()
+    let resp = Response { status: 303, reason: "See Other", headers: [Header { name: "Location", value: "/b" }].to_vec(), body: Vec.new<u8>() }
+    let next = redirect_request(req, resp, "http://example.com/a")?
+    assert next.method == "GET"
+    assert next.url == "http://example.com/b"
+    assert next.body.len() == 0
+    assert next.header("content-type").is_none()
+    assert next.header("content-length").is_none()
+    assert next.header("host").is_none()
+    assert (next.header("x-keep") ?? "") == "yes"
+}
+
+test "redirect request preserves body on 307" {
+    let req = Request.new("POST", "http://example.com/a")
+    req.with_header("Content-Type", "text/plain")
+    req.body = b"data".to_vec()
+    let resp = Response { status: 307, reason: "Temporary Redirect", headers: [Header { name: "Location", value: "http://example.com/b" }].to_vec(), body: Vec.new<u8>() }
+    let next = redirect_request(req, resp, "http://example.com/a")?
+    assert next.method == "POST"
+    assert next.url == "http://example.com/b"
+    assert next.body.len() == 4
+    assert (next.header("content-type") ?? "") == "text/plain"
+}
+
+test "redirect request strips credentials cross origin" {
+    let req = Request.new("GET", "http://example.com/a")
+    req.with_header("Authorization", "Bearer t")
+    req.with_header("Cookie", "a=1")
+    req.with_header("X-Test", "keep")
+    let cross_resp = Response { status: 302, reason: "Found", headers: [Header { name: "Location", value: "http://other.com/b" }].to_vec(), body: Vec.new<u8>() }
+    let cross = redirect_request(req, cross_resp, "http://example.com/a")?
+    assert cross.header("authorization").is_none()
+    assert cross.header("cookie").is_none()
+    assert (cross.header("x-test") ?? "") == "keep"
+    let same_resp = Response { status: 302, reason: "Found", headers: [Header { name: "Location", value: "/b" }].to_vec(), body: Vec.new<u8>() }
+    let same = redirect_request(req, same_resp, "http://example.com/a")?
+    assert (same.header("authorization") ?? "") == "Bearer t"
+    assert (same.header("cookie") ?? "") == "a=1"
+}
+
+test "redirect request resolves relative location" {
+    let req = Request.new("GET", "http://example.com/a/b/c")
+    let resp = Response { status: 302, reason: "Found", headers: [Header { name: "Location", value: "../d?x=1" }].to_vec(), body: Vec.new<u8>() }
+    let next = redirect_request(req, resp, "http://example.com/a/b/c")?
+    assert next.url == "http://example.com/a/d?x=1"
+    let proto = Response { status: 302, reason: "Found", headers: [Header { name: "Location", value: "//other.com/x" }].to_vec(), body: Vec.new<u8>() }
+    let next2 = redirect_request(req, proto, "http://example.com/a/b/c")?
+    assert next2.url == "http://other.com/x"
+    let missing = Response { status: 302, reason: "Found", headers: Vec.new<Header>(), body: Vec.new<u8>() }
+    let bad = try { let _ = redirect_request(req, missing, "http://example.com/")?; false } catch { Error.Protocol { .. } => true, _ => false }
+    assert bad
+    let ftp = Response { status: 302, reason: "Found", headers: [Header { name: "Location", value: "ftp://example.com/x" }].to_vec(), body: Vec.new<u8>() }
+    let unsup = try { let _ = redirect_request(req, ftp, "http://example.com/")?; false } catch { Error.Unsupported { .. } => true, _ => false }
+    assert unsup
+}
+
+test "redirect target only http" {
+    let r1 = Response { status: 302, reason: "Found", headers: [Header { name: "Location", value: "/next" }].to_vec(), body: Vec.new<u8>() }
+    assert (redirect_target(r1, "http://example.com/a") ?? "") == "http://example.com/next"
+    let r2 = Response { status: 302, reason: "Found", headers: [Header { name: "Location", value: "mailto:x@example.com" }].to_vec(), body: Vec.new<u8>() }
+    assert redirect_target(r2, "http://example.com/a").is_none()
+    let r3 = Response { status: 200, reason: "OK", headers: [Header { name: "Location", value: "/next" }].to_vec(), body: Vec.new<u8>() }
+    assert redirect_target(r3, "http://example.com/a").is_none()
+}
+
+// --- proxy, pool, transport ---
+
+test "serialize connect request" {
+    let p = Proxy { host: "proxy.local", port: 8080 }
+    let plain = std.text.from_utf8_lossy(serialize_connect(p, "example.com", 443))
+    assert plain == "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Connection: keep-alive\r\n\r\n"
+    let auth = Proxy { host: "proxy.local", port: 8080, username: "user", password: "pass" }
+    let with_auth = std.text.from_utf8_lossy(serialize_connect(auth, "example.com", 443))
+    assert with_auth.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n")
+    let v6 = std.text.from_utf8_lossy(serialize_connect(p, "::1", 8443))
+    assert v6.starts_with("CONNECT [::1]:8443 HTTP/1.1\r\n")
+}
+
+test "connection pool put take and count" {
+    let pool = ConnectionPool.new()
+    assert pool.count() == 0
+    assert pool.put(PooledConn { key: "a", fd: 10, last_used_ns: 100 }).is_none()
+    assert pool.count() == 1
+    assert pool.put(PooledConn { key: "b", fd: 11, last_used_ns: 101 }).is_none()
+    assert pool.count() == 2
+    let a_opt = pool.take("a")
+    assert a_opt.is_some()
+    let a = some_conn(a_opt)
+    assert a.fd == 10
+    assert pool.count() == 1
+    assert pool.take("a").is_none()
+    let ev_opt = pool.put(PooledConn { key: "b", fd: 12, last_used_ns: 102 })
+    assert ev_opt.is_some()
+    let evicted = some_conn(ev_opt)
+    assert evicted.fd == 11
+    assert pool.count() == 1
+    let b_opt = pool.take("b")
+    assert b_opt.is_some()
+    let b = some_conn(b_opt)
+    assert b.fd == 12
+    assert pool.count() == 0
+}
+
+test "transport defaults" {
+    let t = Transport.default()
+    assert t.connect_timeout_ms == 10000
+    assert t.read_timeout_ms == 30000
+    assert t.write_timeout_ms == 30000
+    assert t.total_timeout_ms == 60000
+    assert t.max_body_bytes == 16777216
+    assert t.max_header_bytes == 65536
+    assert t.max_redirects == 10
+    assert t.follow_redirects
+    assert t.keep_alive
+    assert t.proxy.is_none()
+    assert t.user_agent == "Redfox/0.1 (Blood)"
+}
+
+// --- loopback integration over real TCP sockets ---
+
+fn loopback_wait_readable(conn: std.os.Fd, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return false }
+    let armed: bool = try {
+        std.sys.Poll.register_fd(mut poll, conn.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { _ => false }
+    if !armed {
+        std.sys.Poll.close(mut poll) ?? ()
+        return false
+    }
+    let events = Vec.new<std.sys.PollEvent>()
+    let ready = false
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+        let left = deadline_ns - now
+        let waited: Option<u64> = try { .Some(std.sys.Poll.wait(mut poll, mut events, .Some(left))?) } catch { _ => .None }
+        match waited {
+            .Some(n) => {
+                if n > 0 {
+                    ready = true
+                    break
+                }
+            },
+            .None => {},
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    ready
+}
+
+fn loopback_recv_some(conn: std.os.Fd, mut rx: std.bytes.Bytes, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !loopback_wait_readable(conn, deadline_ns) { return false }
+    let n: Option<u64> = try { .Some(std.sys.Net.recv_upto(conn, mut rx, 65536)?) } catch { _ => .None }
+    match n {
+        .Some(got) => got > 0,
+        .None => false,
+    }
+}
+
+fn loopback_read_request(conn: std.os.Fd, mut rx: std.bytes.Bytes, deadline_ns: u64) -> Option<Request> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while true {
+        let end = header_end(rx.view_of())
+        if end != u64.MAX {
+            let parsed: Option<Request> = try { .Some(parse_request(rx.view_of())?) } catch { _ => .None }
+            match parsed {
+                .Some(req) => {
+                    let need: u64 = try {
+                        match parse_content_length(req.headers)? {
+                            .Some(n) => n,
+                            .None => 0u64,
+                        }
+                    } catch { _ => 0u64 }
+                    let total = end + 4 + need
+                    while rx.len() < total {
+                        if !loopback_recv_some(conn, mut rx, deadline_ns) { return .None }
+                    }
+                    let full: Option<Request> = try { .Some(parse_request(rx.view_of())?) } catch { _ => .None }
+                    rx.clear()
+                    return full
+                },
+                .None => return .None,
+            }
+        }
+        if !loopback_recv_some(conn, mut rx, deadline_ns) { return .None }
+    }
+    .None
+}
+
+fn loopback_send_text(conn: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.Net.send(conn, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn loopback_serve_redirect(conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 3_000_000_000)
+    let rx = std.bytes.Bytes.new()
+    let req1 = loopback_read_request(conn, mut rx, deadline)
+    let r1 = match req1 { .Some(r) => r, .None => return false }
+    if !r1.url.contains("/old") { return false }
+    if !loopback_send_text(conn, "HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n") { return false }
+    let req2 = loopback_read_request(conn, mut rx, deadline)
+    let r2 = match req2 { .Some(r) => r, .None => return false }
+    if !r2.url.contains("/new") { return false }
+    if !loopback_send_text(conn, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nmoved") { return false }
+    let req3 = loopback_read_request(conn, mut rx, deadline)
+    let r3 = match req3 { .Some(r) => r, .None => return false }
+    if !r3.url.contains("/again") { return false }
+    loopback_send_text(conn, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nagain")
+}
+
+fn loopback_accept_and(raw: i32, scenario: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = std.os.from_raw(raw)
+    let result: bool = try {
+        let conn = std.sys.Net.accept(listener)?
+        let ok = match scenario {
+            1 => loopback_serve_redirect(conn),
+            2 => loopback_serve_chunked(conn),
+            3 => loopback_serve_timeout(conn),
+            4 => loopback_serve_huge(conn),
+            5 => loopback_serve_continue(conn),
+            6 => loopback_serve_reject(conn),
+            7 => loopback_serve_proxy(conn),
+            8 => loopback_serve_connect(conn),
+            _ => loopback_serve_echo_close(conn),
+        }
+        std.sys.Net.close_quiet(conn)
+        ok
+    } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move listener)
+    result
+}
+
+fn loopback_read_head(conn: std.os.Fd, mut rx: std.bytes.Bytes, deadline_ns: u64) -> Option<(str, Vec<Header>, u64)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while true {
+        let end = header_end(rx.view_of())
+        if end != u64.MAX {
+            let head_text = std.text.from_utf8_lossy(rx.view_range(0, end))
+            let lines = head_text.split("\r\n")
+            if lines.len() == 0 { return .None }
+            let headers = parse_header_lines(lines, 1)
+            return .Some((lines[0].clone(), headers, end + 4))
+        }
+        if !loopback_recv_some(conn, mut rx, deadline_ns) { return .None }
+    }
+    .None
+}
+
+fn loopback_serve_timeout(conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 3_000_000_000)
+    let rx = std.bytes.Bytes.new()
+    let got = loopback_read_head(conn, mut rx, deadline)
+    match got {
+        .Some(_) => {},
+        .None => return false,
+    }
+    std.sys.Clock.sleep(std.time.millis(200))
+    true
+}
+
+fn loopback_serve_huge(conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 3_000_000_000)
+    let rx = std.bytes.Bytes.new()
+    let got = loopback_read_head(conn, mut rx, deadline)
+    match got {
+        .Some(_) => {},
+        .None => return false,
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n")
+    let i: u64 = 0
+    while i < 1000 {
+        out.push_byte('x')
+        i += 1
+    }
+    let _ = loopback_send_text(conn, std.text.from_utf8_lossy(out.view_of()))
+    true
+}
+
+fn loopback_serve_continue(conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 3_000_000_000)
+    let rx = std.bytes.Bytes.new()
+    let got = loopback_read_head(conn, mut rx, deadline)
+    let (line, _headers, head_len) = match got {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if !line.starts_with("POST /continue HTTP/1.1") { return false }
+    if !loopback_send_text(conn, "HTTP/1.1 100 Continue\r\n\r\n") { return false }
+    while rx.len() < head_len + 5 {
+        if !loopback_recv_some(conn, mut rx, deadline) { return false }
+    }
+    let body = std.text.from_utf8_lossy(rx.view_range(head_len, head_len + 5))
+    if body != "hello" { return false }
+    loopback_send_text(conn, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\ngot 5")
+}
+
+fn loopback_serve_reject(conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 3_000_000_000)
+    let rx = std.bytes.Bytes.new()
+    let got = loopback_read_head(conn, mut rx, deadline)
+    let (line, _headers, _head_len) = match got {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if !line.starts_with("POST /reject HTTP/1.1") { return false }
+    loopback_send_text(conn, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+fn loopback_serve_proxy(conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 3_000_000_000)
+    let rx = std.bytes.Bytes.new()
+    let got = loopback_read_head(conn, mut rx, deadline)
+    let (line, headers, _head_len) = match got {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if line != "GET http://example.com/via-proxy HTTP/1.1" { return false }
+    let host = header_value(headers, "host") ?? ""
+    if host != "example.com" { return false }
+    loopback_send_text(conn, "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied")
+}
+
+fn loopback_serve_connect(conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 3_000_000_000)
+    let rx = std.bytes.Bytes.new()
+    let got = loopback_read_head(conn, mut rx, deadline)
+    let (line, headers, _head_len) = match got {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if !line.starts_with("CONNECT example.com:443 HTTP/1.1") { return false }
+    if (header_value(headers, "host") ?? "") != "example.com:443" { return false }
+    loopback_send_text(conn, "HTTP/1.1 200 Connection established\r\n\r\n")
+}
+
+fn loopback_serve_echo_close(conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 3_000_000_000)
+    let rx = std.bytes.Bytes.new()
+    let req_opt = loopback_read_request(conn, mut rx, deadline)
+    let req = match req_opt { .Some(r) => r, .None => return false }
+    if req.method != "POST" || req.text() != "payload" { return false }
+    loopback_send_text(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\necho:payload")
+}
+
+fn loopback_serve_chunked(conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 3_000_000_000)
+    let rx = std.bytes.Bytes.new()
+    let req = loopback_read_request(conn, mut rx, deadline)
+    let r = match req { .Some(x) => x, .None => return false }
+    if !r.url.contains("/chunked") { return false }
+    let msg = b"chunked over tcp"
+    let gz = encode_gzip(msg)
+    let body = encode_chunked(gz.view_of())
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n"
+    if !loopback_send_text(conn, head) { return false }
+    try {
+        std.sys.Net.send(conn, body.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "loopback http client redirect and keepalive" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            scope {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+                let port_opt: Option<u16> = try { .Some(std.sys.Net.local_port(listener)?) } catch { _ => .None }
+                let raw = std.os.into_raw(move listener)
+                let port = match port_opt {
+                    .Some(p) => p,
+                    .None => { assert false; 0u16 },
+                }
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { loopback_accept_and(raw, 1u64) }
+                let transport = Transport.default()
+                transport.read_timeout_ms = 3000
+                transport.total_timeout_ms = 5000
+                let client = Client.new(transport)
+                let base = "http://127.0.0.1:${port}"
+                let client_ok: bool = try {
+                    let req1 = Request.new("GET", "${base}/old")
+                    let resp1 = client.send(req1)?
+                    assert resp1.status == 200
+                    assert resp1.text() == "moved"
+                    assert client.pool_count() == 1
+                    let req2 = Request.new("GET", "${base}/again")
+                    let resp2 = client.send(req2)?
+                    assert resp2.status == 200
+                    assert resp2.text() == "again"
+                    true
+                } catch { _ => false }
+                client.close()
+                let server_ok = std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false
+                assert client_ok
+                assert server_ok
+            }
+        }
+    }
+}
+
+test "loopback http client chunked gzip over tcp" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            scope {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+                let port_opt: Option<u16> = try { .Some(std.sys.Net.local_port(listener)?) } catch { _ => .None }
+                let raw = std.os.into_raw(move listener)
+                let port = match port_opt {
+                    .Some(p) => p,
+                    .None => { assert false; 0u16 },
+                }
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { loopback_accept_and(raw, 2u64) }
+                let transport = Transport.default()
+                transport.read_timeout_ms = 3000
+                transport.total_timeout_ms = 5000
+                let client_ok: bool = try {
+                    let resp = send(Request.new("GET", "http://127.0.0.1:${port}/chunked"), transport)?
+                    assert resp.status == 200
+                    assert resp.text() == "chunked over tcp"
+                    assert (resp.header("content-encoding") ?? "") == "gzip"
+                    true
+                } catch { _ => false }
+                let server_ok = std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false
+                assert client_ok
+                assert server_ok
+            }
+        }
+    }
+}
+
+test "loopback http client timeout" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            scope {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+                let port_opt: Option<u16> = try { .Some(std.sys.Net.local_port(listener)?) } catch { _ => .None }
+                let raw = std.os.into_raw(move listener)
+                let port = match port_opt { .Some(p) => p, .None => { assert false; 0u16 } }
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { loopback_accept_and(raw, 3u64) }
+                let transport = Transport.default()
+                transport.read_timeout_ms = 60
+                transport.total_timeout_ms = 500
+                let timed_out: bool = try {
+                    let _ = send(Request.new("GET", "http://127.0.0.1:${port}/slow"), transport)?
+                    false
+                } catch { Error.Timeout => true, _ => false }
+                let server_ok = std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false
+                assert timed_out
+                assert server_ok
+            }
+        }
+    }
+}
+
+test "loopback http client body cap" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            scope {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+                let port_opt: Option<u16> = try { .Some(std.sys.Net.local_port(listener)?) } catch { _ => .None }
+                let raw = std.os.into_raw(move listener)
+                let port = match port_opt { .Some(p) => p, .None => { assert false; 0u16 } }
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { loopback_accept_and(raw, 4u64) }
+                let transport = Transport.default()
+                transport.max_body_bytes = 16
+                let too_big: bool = try {
+                    let _ = send(Request.new("GET", "http://127.0.0.1:${port}/huge"), transport)?
+                    false
+                } catch { Error.TooLarge { .. } => true, _ => false }
+                let server_ok = std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false
+                assert too_big
+                assert server_ok
+            }
+        }
+    }
+}
+
+test "loopback http client 100 continue" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            scope {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+                let port_opt: Option<u16> = try { .Some(std.sys.Net.local_port(listener)?) } catch { _ => .None }
+                let raw = std.os.into_raw(move listener)
+                let port = match port_opt { .Some(p) => p, .None => { assert false; 0u16 } }
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { loopback_accept_and(raw, 5u64) }
+                let transport = Transport.default()
+                transport.read_timeout_ms = 2000
+                let req = Request.new("POST", "http://127.0.0.1:${port}/continue")
+                req.with_header("Expect", "100-continue")
+                req.body = b"hello".to_vec()
+                let client_ok: bool = try {
+                    let resp = send(req, transport)?
+                    assert resp.status == 200
+                    assert resp.text() == "got 5"
+                    true
+                } catch { _ => false }
+                let server_ok = std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false
+                assert client_ok
+                assert server_ok
+            }
+        }
+    }
+}
+
+test "loopback http client final response before continue" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            scope {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+                let port_opt: Option<u16> = try { .Some(std.sys.Net.local_port(listener)?) } catch { _ => .None }
+                let raw = std.os.into_raw(move listener)
+                let port = match port_opt { .Some(p) => p, .None => { assert false; 0u16 } }
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { loopback_accept_and(raw, 6u64) }
+                let transport = Transport.default()
+                transport.read_timeout_ms = 2000
+                let req = Request.new("POST", "http://127.0.0.1:${port}/reject")
+                req.with_header("Expect", "100-continue")
+                req.body = b"big-body".to_vec()
+                let client_ok: bool = try {
+                    let resp = send(req, transport)?
+                    assert resp.status == 413
+                    assert resp.body.len() == 0
+                    true
+                } catch { _ => false }
+                let server_ok = std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false
+                assert client_ok
+                assert server_ok
+            }
+        }
+    }
+}
+
+test "loopback http client forward proxy" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            scope {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+                let port_opt: Option<u16> = try { .Some(std.sys.Net.local_port(listener)?) } catch { _ => .None }
+                let raw = std.os.into_raw(move listener)
+                let port = match port_opt { .Some(p) => p, .None => { assert false; 0u16 } }
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { loopback_accept_and(raw, 7u64) }
+                let transport = Transport.default()
+                transport.proxy = .Some(Proxy { host: "127.0.0.1", port: port.to_u64() })
+                let client_ok: bool = try {
+                    let resp = send(Request.new("GET", "http://example.com/via-proxy"), transport)?
+                    assert resp.status == 200
+                    assert resp.text() == "proxied"
+                    true
+                } catch { _ => false }
+                let server_ok = std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false
+                assert client_ok
+                assert server_ok
+            }
+        }
+    }
+}
+
+test "loopback proxy connect tunnel" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            scope {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+                let port_opt: Option<u16> = try { .Some(std.sys.Net.local_port(listener)?) } catch { _ => .None }
+                let raw = std.os.into_raw(move listener)
+                let port = match port_opt { .Some(p) => p, .None => { assert false; 0u16 } }
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { loopback_accept_and(raw, 8u64) }
+                let transport = Transport.default()
+                transport.read_timeout_ms = 2000
+                let fd_opt: Option<std.os.Fd> = try {
+                    .Some(connect_tunnel(Proxy { host: "127.0.0.1", port: port.to_u64() }, "example.com", 443, transport)?)
+                } catch { _ => .None }
+                let client_ok = fd_opt.is_some()
+                match fd_opt {
+                    .Some(fd) => std.sys.Net.close_quiet(fd),
+                    .None => {},
+                }
+                let server_ok = std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false
+                assert client_ok
+                assert server_ok
+            }
+        }
+    }
+}
+
+test "loopback http client post until close" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            scope {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+                let port_opt: Option<u16> = try { .Some(std.sys.Net.local_port(listener)?) } catch { _ => .None }
+                let raw = std.os.into_raw(move listener)
+                let port = match port_opt { .Some(p) => p, .None => { assert false; 0u16 } }
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { loopback_accept_and(raw, 9u64) }
+                let transport = Transport.default()
+                transport.read_timeout_ms = 2000
+                let req = Request.new("POST", "http://127.0.0.1:${port}/echo")
+                req.body = b"payload".to_vec()
+                let client_ok: bool = try {
+                    let resp = send(req, transport)?
+                    assert resp.status == 200
+                    assert resp.text() == "echo:payload"
+                    true
+                } catch { _ => false }
+                let server_ok = std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false
+                assert client_ok
+                assert server_ok
+            }
+        }
+    }
 }

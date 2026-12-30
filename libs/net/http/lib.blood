@@ -1,5 +1,10 @@
 namespace net.http
 
+/// Largest response/request head (start line + headers + terminator) accepted by default.
+pub const DEFAULT_MAX_HEADER_BYTES: u64 = 64 * 1024
+/// Largest decoded message body accepted by default (also caps decompressed output).
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024
+
 @derive(Eq, Show)
 pub struct Header {
     pub name: str,
@@ -26,30 +31,81 @@ pub struct Response {
 pub enum Error {
     Malformed { what: str },
     Unsupported { what: str },
+    Dns { host: str },
+    Connect { host: str, port: u64 },
+    Io { what: str },
+    Tls { what: str },
+    Protocol { what: str },
+    Timeout,
+    TooLarge { limit: u64 },
+    TooManyRedirects { limit: u64 },
 }
 
+/// HTTP reason phrase for a status code (RFC 9110 §15).
 pub fn status_text(code: u64) -> str {
     match code {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        102 => "Processing",
+        103 => "Early Hints",
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
+        203 => "Non-Authoritative Information",
         204 => "No Content",
+        205 => "Reset Content",
         206 => "Partial Content",
+        207 => "Multi-Status",
+        208 => "Already Reported",
+        226 => "IM Used",
+        300 => "Multiple Choices",
         301 => "Moved Permanently",
         302 => "Found",
+        303 => "See Other",
         304 => "Not Modified",
+        305 => "Use Proxy",
         307 => "Temporary Redirect",
         308 => "Permanent Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
+        402 => "Payment Required",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
         408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
         413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Content",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
         _ => "Unknown",
     }
 }
@@ -68,15 +124,38 @@ pub fn Request.with_header(mut r: Request, name: str, value: str) {
     r.headers.push(Header { name: name.clone(), value: value.clone() })
 }
 
-pub fn Request.header(r: Request, name: str) -> Option<str> {
-    let wanted = unicode.to_lower_ascii(name)
-    for h in r.headers {
-        if unicode.to_lower_ascii(h.name) == wanted { return .Some(h.value.clone()) }
-    }
-    .None
+pub fn Request.set_body(mut r: Request, body: Vec<u8>) {
+    r.body = body.clone()
 }
 
-fn header_value(headers: Vec<Header>, name: str) -> Option<str> {
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    header_value(r.headers, name)
+}
+
+/// Every value for header `name`, in order (Set-Cookie, Cache-Control, ... may repeat).
+pub fn Request.header_all(r: Request, name: str) -> Vec<str> {
+    header_values(r.headers, name)
+}
+
+pub fn Request.has_header(r: Request, name: str) -> bool {
+    r.header(name).is_some()
+}
+
+pub fn Request.text(r: Request) -> str {
+    std.text.from_utf8_lossy(r.body.view_of())
+}
+
+pub fn Request.remove_header(mut r: Request, name: str) {
+    let wanted = unicode.to_lower_ascii(name)
+    let kept = Vec.new<Header>()
+    let old = std.mem.take(mut r.headers)
+    for h in move old {
+        if unicode.to_lower_ascii(h.name) != wanted { kept.push(move h) }
+    }
+    r.headers = kept
+}
+
+pub fn header_value(headers: Vec<Header>, name: str) -> Option<str> {
     let wanted = unicode.to_lower_ascii(name)
     for h in headers {
         if unicode.to_lower_ascii(h.name) == wanted { return .Some(h.value.clone()) }
@@ -84,8 +163,50 @@ fn header_value(headers: Vec<Header>, name: str) -> Option<str> {
     .None
 }
 
+/// All values of header `name` in order, case-insensitive on the name.
+pub fn header_values(headers: Vec<Header>, name: str) -> Vec<str> {
+    let wanted = unicode.to_lower_ascii(name)
+    let out = Vec.new<str>()
+    for h in headers {
+        if unicode.to_lower_ascii(h.name) == wanted { out.push(h.value.clone()) }
+    }
+    out
+}
+
+/// True when header `name` has `token` as one of its comma-separated tokens
+/// (case-insensitive), e.g. `Connection: close` or `Transfer-Encoding: gzip, chunked`.
+pub fn header_has_token(headers: Vec<Header>, name: str, token: str) -> bool {
+    let wanted = unicode.to_lower_ascii(token)
+    let values = header_values(headers, name)
+    for v in values {
+        for part in v.split(",") {
+            if unicode.to_lower_ascii(part.trim()) == wanted { return true }
+        }
+    }
+    false
+}
+
 pub fn Response.header(resp: Response, name: str) -> Option<str> {
     header_value(resp.headers, name)
+}
+
+/// Every value for response header `name` (e.g. all Set-Cookie lines).
+pub fn Response.header_all(resp: Response, name: str) -> Vec<str> {
+    header_values(resp.headers, name)
+}
+
+pub fn Response.has_header(resp: Response, name: str) -> bool {
+    resp.header(name).is_some()
+}
+
+pub fn Response.remove_header(mut resp: Response, name: str) {
+    let wanted = unicode.to_lower_ascii(name)
+    let kept = Vec.new<Header>()
+    let old = std.mem.take(mut resp.headers)
+    for h in move old {
+        if unicode.to_lower_ascii(h.name) != wanted { kept.push(move h) }
+    }
+    resp.headers = kept
 }
 
 pub fn Response.text(resp: Response) -> str {
@@ -96,6 +217,18 @@ pub fn Response.location(resp: Response) -> Option<str> {
     resp.header("location")
 }
 
+/// Media type from Content-Type without parameters, lower-cased.
+pub fn Response.content_type(resp: Response) -> Option<str> {
+    match resp.header("content-type") {
+        .Some(v) => {
+            let semi = v.find(";") ?? u64.MAX
+            let media = if semi == u64.MAX { v.trim() } else { v[0..semi].trim() }
+            .Some(unicode.to_lower_ascii(media))
+        },
+        .None => .None,
+    }
+}
+
 pub fn Response.is_redirect(resp: Response) -> bool {
     if resp.location().is_none() { return false }
     match resp.status {
@@ -104,8 +237,39 @@ pub fn Response.is_redirect(resp: Response) -> bool {
     }
 }
 
-/// Serializes an HTTP/1.1 request. Adds Host from the URL when missing.
-pub fn Request.serialize(r: Request) -> Vec<u8> {
+fn is_token_byte(b: u8) -> bool {
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+fn valid_header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        if !is_token_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+/// Strips CR/LF/NUL from a header value so callers cannot inject extra header lines.
+fn sanitize_header_value(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 13 || b == 10 || b == 0 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn serialize_request_impl(r: Request, include_body: bool, absolute_form: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_str(r.method)
     out.push_byte(' ')
@@ -123,6 +287,15 @@ pub fn Request.serialize(r: Request) -> Vec<u8> {
                     p.push_str(u.query)
                 }
                 target = p.to_str() ?? "/"
+                host = url.host_port(u)
+                if absolute_form {
+                    let a = std.bytes.Bytes.new()
+                    a.push_str(u.scheme)
+                    a.push_str("://")
+                    a.push_str(host)
+                    a.push_str(target)
+                    target = a.to_str() ?? target
+                }
             } else {
                 target = r.url.clone()
             }
@@ -141,9 +314,10 @@ pub fn Request.serialize(r: Request) -> Vec<u8> {
         out.push_str("\r\n")
     }
     for h in r.headers {
+        if !valid_header_name(h.name) { continue }
         out.push_str(h.name)
         out.push_str(": ")
-        out.push_str(h.value)
+        out.push_str(sanitize_header_value(h.value))
         out.push_str("\r\n")
     }
     if r.body.len() > 0 && r.header("content-length").is_none() {
@@ -152,8 +326,60 @@ pub fn Request.serialize(r: Request) -> Vec<u8> {
         out.push_str("\r\n")
     }
     out.push_str("\r\n")
-    out.push_bytes(r.body.view_of())
+    if include_body {
+        out.push_bytes(r.body.view_of())
+    }
     out.into_vec()
+}
+
+/// Serializes an HTTP/1.1 request. Adds Host from the URL when missing.
+pub fn Request.serialize(r: Request) -> Vec<u8> {
+    serialize_request_impl(r, true, false)
+}
+
+/// Serializes request head only (no body bytes), keeping Content-Length; used for 100-continue.
+pub fn Request.serialize_head(r: Request) -> Vec<u8> {
+    serialize_request_impl(r, false, false)
+}
+
+/// Serializes a request in absolute-form (used when talking to an HTTP forward proxy).
+pub fn Request.serialize_absolute(r: Request) -> Vec<u8> {
+    serialize_request_impl(r, true, true)
+}
+
+/// Absolute-form request head without body bytes (proxy + 100-continue).
+pub fn Request.serialize_absolute_head(r: Request) -> Vec<u8> {
+    serialize_request_impl(r, false, true)
+}
+
+/// Serializes an HTTP/1.1 response (status line, headers, body).
+pub fn Response.serialize(resp: Response) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status)
+    out.push_byte(' ')
+    let reason = if resp.reason.is_empty() { status_text(resp.status) } else { resp.reason.clone() }
+    out.push_str(reason)
+    out.push_str("\r\n")
+    for h in resp.headers {
+        if !valid_header_name(h.name) { continue }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(sanitize_header_value(h.value))
+        out.push_str("\r\n")
+    }
+    if resp.body.len() > 0 && resp.header("content-length").is_none() && resp.header("transfer-encoding").is_none() {
+        out.push_str("Content-Length: ")
+        out.push_u64(resp.body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(resp.body.view_of())
+    out.into_vec()
+}
+
+pub fn serialize_response(resp: Response) -> Vec<u8> {
+    resp.serialize()
 }
 
 fn find_header_end(bytes: [u8]) -> u64 {
@@ -164,11 +390,23 @@ fn find_header_end(bytes: [u8]) -> u64 {
     u64.MAX
 }
 
+/// Index of the `\r\n\r\n` header terminator, or `u64.MAX` when absent.
+pub fn header_end(bytes: [u8]) -> u64 {
+    find_header_end(bytes)
+}
+
 fn parse_header_lines(lines: Vec<str>, start: u64) -> Vec<Header> {
     let headers = Vec.new<Header>()
     for i in start..lines.len() {
         let line = lines[i]
         if line.is_empty() { continue }
+        if (line.byte(0) == ' ' || line.byte(0) == '\t') && !headers.is_empty() {
+            let last = headers.len() - 1
+            let prev = headers[last].value.clone()
+            let name = headers[last].name.clone()
+            headers[last] = Header { name, value: "${prev} ${line.trim()}" }
+            continue
+        }
         let colon = line.find(":") ?? u64.MAX
         if colon == u64.MAX { continue }
         let name = line[0..colon].trim()
@@ -180,15 +418,19 @@ fn parse_header_lines(lines: Vec<str>, start: u64) -> Vec<Header> {
     headers
 }
 
-/// Parses an HTTP/1.x response (headers + body; chunked bodies are not decoded yet).
-pub fn parse_response(bytes: [u8]) -> Response fails { Error } {
-    let head_end = find_header_end(bytes)
-    if head_end == u64.MAX { fail .Malformed { what: "missing header terminator" } }
-    let head = std.text.from_utf8_lossy(bytes[0..head_end])
-    let lines = head.split("\r\n")
-    if lines.len() == 0 { fail .Malformed { what: "empty response" } }
-    let status_line = lines[0].trim()
-    let parts = status_line.split(" ")
+/// Parsed response start line and headers.
+@derive(Eq, Show)
+pub struct ResponseHead {
+    pub version: str,
+    pub status: u64,
+    pub reason: str,
+    pub headers: Vec<Header>,
+    /// Byte length of the head including the terminating CRLFCRLF.
+    pub head_len: u64,
+}
+
+fn parse_status_line(status_line: str) -> ResponseHead fails { Error } {
+    let parts = status_line.trim().split(" ")
     if parts.len() < 2 { fail .Malformed { what: "bad status line" } }
     if !parts[0].starts_with("HTTP/") { fail .Malformed { what: "bad protocol" } }
     let status = std.num.parse_u64(parts[1]) ?? 0
@@ -199,39 +441,477 @@ pub fn parse_response(bytes: [u8]) -> Response fails { Error } {
             if i > 2 { out.push_byte(' ') }
             out.push_str(parts[i])
         }
-        out.to_str() ?? ""
+        let r = out.to_str() ?? ""
+        if r.trim().is_empty() { status_text(status) } else { r }
     } else {
         status_text(status)
     }
+    ResponseHead { version: parts[0].clone(), status, reason, headers: [], head_len: 0 }
+}
+
+/// Parses the response status line and headers from `bytes` (body bytes may follow).
+pub fn parse_response_head(bytes: [u8], max_header_bytes: u64) -> ResponseHead fails { Error } {
+    let head_end = find_header_end(bytes)
+    if head_end == u64.MAX { fail .Malformed { what: "missing header terminator" } }
+    let head_len = head_end + 4
+    if max_header_bytes > 0 && head_len > max_header_bytes {
+        fail .TooLarge { limit: max_header_bytes }
+    }
+    let head = std.text.from_utf8_lossy(bytes[0..head_end])
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { fail .Malformed { what: "empty response" } }
+    let mut_head = parse_status_line(lines[0])?
     let headers = parse_header_lines(lines, 1)
-    let body_start = head_end + 4
-    let body = Vec.new<u8>()
-    if body_start < bytes.len() {
-        for i in body_start..bytes.len() {
-            body.push(bytes[i])
+    mut_head.headers = headers
+    mut_head.head_len = head_len
+    mut_head
+}
+
+/// Body framing selected by a message's Transfer-Encoding / Content-Length headers.
+@derive(Eq, Show)
+pub enum Framing {
+    None,
+    Length { len: u64 },
+    Chunked,
+    UntilClose,
+}
+
+/// Parses every Content-Length value; rejects malformed or conflicting lengths.
+pub fn parse_content_length(headers: Vec<Header>) -> Option<u64> fails { Error } {
+    let values = header_values(headers, "content-length")
+    if values.is_empty() { return .None }
+    let seen = false
+    let chosen: u64 = 0
+    for v in values {
+        for part in v.split(",") {
+            let t = part.trim()
+            if t.is_empty() { fail .Malformed { what: "empty content-length" } }
+            for i in 0..t.len() {
+                let b = t.byte(i)
+                if b < '0' || b > '9' { fail .Malformed { what: "bad content-length" } }
+            }
+            let n: u64 = try { std.num.parse_u64(t)? } catch { _ => fail .Malformed { what: "content-length overflow" } }
+            if seen && n != chosen { fail .Malformed { what: "conflicting content-length" } }
+            chosen = n
+            seen = true
         }
     }
-    Response { status, reason, headers, body }
+    if seen { .Some(chosen) } else { .None }
+}
+
+fn transfer_encoding_tokens(headers: Vec<Header>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for v in header_values(headers, "transfer-encoding") {
+        for part in v.split(",") {
+            let t = unicode.to_lower_ascii(part.trim())
+            if !t.is_empty() { out.push(t) }
+        }
+    }
+    out
+}
+
+/// Selects body framing for a response (RFC 9112 §6.3).
+pub fn response_framing(status: u64, method: str, headers: Vec<Header>) -> Framing fails { Error } {
+    if status >= 100 && status < 200 { return Framing.None }
+    if status == 204 || status == 304 { return Framing.None }
+    if unicode.to_upper_ascii(method) == "HEAD" { return Framing.None }
+    let te = transfer_encoding_tokens(headers)
+    if !te.is_empty() {
+        let last = te[te.len() - 1]
+        if last == "chunked" {
+            let i: u64 = 0
+            while i + 1 < te.len() {
+                if te[i] == "chunked" { fail .Malformed { what: "chunked must be the final transfer-coding" } }
+                i += 1
+            }
+            return Framing.Chunked
+        }
+        return Framing.UntilClose
+    }
+    match parse_content_length(headers)? {
+        .Some(len) => Framing.Length { len },
+        .None => Framing.UntilClose,
+    }
+}
+
+/// Selects body framing for a request (chunked, Content-Length, or empty).
+pub fn request_framing(headers: Vec<Header>) -> Framing fails { Error } {
+    let te = transfer_encoding_tokens(headers)
+    if !te.is_empty() {
+        let last = te[te.len() - 1]
+        if last == "chunked" {
+            let i: u64 = 0
+            while i + 1 < te.len() {
+                if te[i] == "chunked" { fail .Malformed { what: "chunked must be the final transfer-coding" } }
+                i += 1
+            }
+            return Framing.Chunked
+        }
+        return Framing.None
+    }
+    match parse_content_length(headers)? {
+        .Some(len) => Framing.Length { len },
+        .None => Framing.None,
+    }
+}
+
+/// Incremental chunked transfer-coding decoder (RFC 9112 §7.1).
+pub struct ChunkedDecoder {
+    pub body: Vec<u8>,
+    pub trailers: Vec<Header>,
+    pub done: bool,
+    pub consumed: u64,
+    pub max_body: u64,
+    priv state: u8,
+    priv line: Vec<u8>,
+    priv remaining: u64,
+    priv wire: u64,
+}
+
+pub fn ChunkedDecoder.new(max_body: u64) -> ChunkedDecoder {
+    ChunkedDecoder {
+        body: Vec.new<u8>(),
+        trailers: Vec.new<Header>(),
+        done: false,
+        consumed: 0,
+        max_body,
+        state: 0,
+        line: Vec.new<u8>(),
+        remaining: 0,
+        wire: 0,
+    }
+}
+
+fn parse_chunk_size(line: [u8]) -> u64 fails { Error } {
+    let s = std.text.from_utf8_lossy(line)
+    let trimmed = s.trim()
+    let semi = trimmed.find(";") ?? u64.MAX
+    let hex_part = if semi == u64.MAX { trimmed } else { trimmed[0..semi].trim() }
+    if hex_part.is_empty() { fail .Malformed { what: "empty chunk size" } }
+    let value: u64 = 0
+    for i in 0..hex_part.len() {
+        let b = hex_part.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+            else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+            else { fail .Malformed { what: "bad chunk size" } }
+        if value > (std.u64.MAX - d) / 16 { fail .Malformed { what: "chunk size overflow" } }
+        value = value * 16 + d
+    }
+    value
+}
+
+/// Feeds raw wire bytes into the decoder; returns how many bytes of `data` it consumed.
+/// Fails `Malformed` on invalid chunk syntax and `TooLarge` when the decoded body exceeds `max_body`.
+pub fn ChunkedDecoder.push(mut d: ChunkedDecoder, data: [u8]) -> u64 fails { Error } {
+    let i: u64 = 0
+    while i < data.len() && !d.done {
+        if d.state == 0 {
+            let b = data[i]
+            i += 1
+            d.wire += 1
+            if b == 10 {
+                if d.line.len() == 0 || d.line[d.line.len() - 1] != 13 {
+                    fail .Malformed { what: "chunk size line missing CR" }
+                }
+                d.line.truncate(d.line.len() - 1)
+                let size = parse_chunk_size(d.line.view_of())?
+                d.line.clear()
+                if size == 0 {
+                    d.state = 3
+                } else {
+                    if size > d.max_body || d.body.len() > d.max_body - size {
+                        fail .TooLarge { limit: d.max_body }
+                    }
+                    d.remaining = size
+                    d.state = 1
+                }
+            } else {
+                d.line.push(b)
+                if d.line.len() > 8192 { fail .Malformed { what: "chunk size line too long" } }
+            }
+        } else if d.state == 1 {
+            let avail = data.len() - i
+            let take = if avail < d.remaining { avail } else { d.remaining }
+            let j = i
+            let end = i + take
+            while j < end {
+                d.body.push(data[j])
+                j += 1
+            }
+            i += take
+            d.wire += take
+            d.remaining -= take
+            if d.remaining == 0 {
+                d.state = 2
+                d.line.clear()
+            }
+        } else if d.state == 2 {
+            let b = data[i]
+            i += 1
+            d.wire += 1
+            if d.line.len() == 0 {
+                if b != 13 { fail .Malformed { what: "chunk data missing CRLF" } }
+                d.line.push(b)
+            } else {
+                if b != 10 { fail .Malformed { what: "chunk data missing CRLF" } }
+                d.line.clear()
+                d.state = 0
+            }
+        } else if d.state == 3 {
+            let b = data[i]
+            i += 1
+            d.wire += 1
+            if b == 10 {
+                if d.line.len() == 0 || d.line[d.line.len() - 1] != 13 {
+                    fail .Malformed { what: "trailer line missing CR" }
+                }
+                d.line.truncate(d.line.len() - 1)
+                if d.line.len() == 0 {
+                    d.done = true
+                    d.consumed = d.wire
+                    d.state = 4
+                } else {
+                    let s = std.text.from_utf8_lossy(d.line.view_of())
+                    let colon = s.find(":") ?? u64.MAX
+                    if colon != u64.MAX {
+                        let name = s[0..colon].trim()
+                        let val = s[colon + 1..].trim()
+                        if !name.is_empty() {
+                            d.trailers.push(Header { name: name.clone(), value: val.clone() })
+                        }
+                    }
+                    d.line.clear()
+                }
+            } else {
+                d.line.push(b)
+                if d.line.len() > 8192 { fail .Malformed { what: "trailer line too long" } }
+            }
+        }
+    }
+    i
+}
+
+@derive(Eq, Show)
+pub struct ChunkedDecoded {
+    pub body: Vec<u8>,
+    pub trailers: Vec<Header>,
+    pub consumed: u64,
+}
+
+/// Decodes a complete chunked body; fails when the stream ends before the terminal chunk.
+pub fn decode_chunked(data: [u8], max_body: u64) -> ChunkedDecoded fails { Error } {
+    let d = ChunkedDecoder.new(max_body)
+    let _ = d.push(data)?
+    if !d.done { fail .Malformed { what: "truncated chunked body" } }
+    let body = std.mem.take(mut d.body)
+    let trailers = std.mem.take(mut d.trailers)
+    ChunkedDecoded { body, trailers, consumed: d.consumed }
+}
+
+/// Encodes `data` as a single chunked body (one chunk plus terminator).
+pub fn encode_chunked(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if data.len() > 0 {
+        out.push_hex(data.len(), 0, std.enc.Case.Lower)
+        out.push_str("\r\n")
+        out.push_bytes(data)
+        out.push_str("\r\n")
+    }
+    out.push_str("0\r\n\r\n")
+    out.into_vec()
+}
+
+/// Decodes Content-Encoding (gzip/x-gzip, deflate, identity) in reverse application order.
+/// Uses `std.compress` (RFC 1951/1952/1950) and enforces `max_body` on the decoded output.
+pub fn decode_content_encoding(headers: Vec<Header>, body: Vec<u8>, max_body: u64) -> Vec<u8> fails { Error } {
+    let encs = Vec.new<str>()
+    for h in headers {
+        if unicode.to_lower_ascii(h.name) == "content-encoding" {
+            for part in h.value.split(",") {
+                let t = unicode.to_lower_ascii(part.trim())
+                if !t.is_empty() { encs.push(t) }
+            }
+        }
+    }
+    let current = body.clone()
+    let idx = encs.len()
+    while idx > 0 {
+        idx -= 1
+        let enc = encs[idx]
+        if enc == "identity" {
+            continue
+        } else if enc == "gzip" || enc == "x-gzip" {
+            let res: Result<Vec<u8>, std.compress.gzip.Error> = try { .Ok(std.compress.gzip.decompress(current.view_of(), max_body)?) } catch { e => .Err(e) }
+            match res {
+                .Ok(v) => { current = v },
+                .Err(e) => match e {
+                    .OutputTooLarge => fail .TooLarge { limit: max_body },
+                    .BadMagic | .Corrupt | .Truncated | .ChecksumMismatch => fail .Malformed { what: "gzip decode failed" },
+                },
+            }
+        } else if enc == "deflate" {
+            let opts = std.compress.deflate.Options { max_out: max_body, max_blocks: 1_000_000, size_hint: 0 }
+            let zres: Result<Vec<u8>, std.compress.deflate.Error> = try { .Ok(std.compress.deflate.inflate_zlib(current.view_of(), opts)?) } catch { e => .Err(e) }
+            match zres {
+                .Ok(v) => { current = v },
+                .Err(ze) => match ze {
+                    .OutputTooLarge => fail .TooLarge { limit: max_body },
+                    .Malformed | .Truncated | .ChecksumMismatch | .BlockLimit | .UnsupportedDictionary => {
+                        let rres: Result<Vec<u8>, std.compress.deflate.Error> = try { .Ok(std.compress.deflate.inflate_raw(current.view_of(), max_body)?) } catch { e => .Err(e) }
+                        match rres {
+                            .Ok(v) => { current = v },
+                            .Err(re) => match re {
+                                .OutputTooLarge => fail .TooLarge { limit: max_body },
+                                .Malformed | .Truncated | .ChecksumMismatch | .BlockLimit | .UnsupportedDictionary => fail .Malformed { what: "deflate decode failed" },
+                            },
+                        }
+                    },
+                },
+            }
+        } else {
+            fail .Unsupported { what: "content-encoding: $enc" }
+        }
+    }
+    current
+}
+
+/// Compresses `data` as a gzip member.
+pub fn encode_gzip(data: [u8]) -> Vec<u8> {
+    std.compress.gzip.compress(data)
+}
+
+/// Compresses `data` as a zlib-wrapped deflate stream.
+pub fn encode_deflate(data: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib(data)
+}
+
+fn is_forbidden_trailer(name: str) -> bool {
+    let n = unicode.to_lower_ascii(name)
+    n == "content-length" || n == "transfer-encoding" || n == "connection" || n == "trailer" || n == "host" || n == "te" || n == "upgrade"
+}
+
+fn body_from_remaining(bytes: [u8], start: u64, max_body: u64) -> Vec<u8> fails { Error } {
+    let out = Vec.new<u8>()
+    if start < bytes.len() {
+        let n = bytes.len() - start
+        if n > max_body { fail .TooLarge { limit: max_body } }
+        let i = start
+        while i < bytes.len() {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    out
+}
+
+fn error_is_malformed(e: Error) -> bool {
+    match e {
+        .Malformed { .. } => true,
+        _ => false,
+    }
+}
+
+/// Parses an HTTP/1.x response, decoding Content-Length, chunked bodies and Content-Encoding.
+/// A chunked response whose body is already de-chunked (curl `-i` keeps the header but decodes
+/// the body) falls back to the raw remaining bytes; [[parse_response_for]] stays strict.
+pub fn parse_response(bytes: [u8]) -> Response fails { Error } {
+    parse_response_inner("GET", bytes, DEFAULT_MAX_BODY_BYTES, true)?
+}
+
+/// Like [[parse_response]], with request method (HEAD has no body) and an explicit body cap.
+/// Chunked transfer coding is decoded strictly here.
+pub fn parse_response_for(method: str, bytes: [u8], max_body_bytes: u64) -> Response fails { Error } {
+    parse_response_inner(method, bytes, max_body_bytes, false)?
+}
+
+fn parse_response_inner(method: str, bytes: [u8], max_body_bytes: u64, lenient_chunked: bool) -> Response fails { Error } {
+    let head = parse_response_head(bytes, DEFAULT_MAX_HEADER_BYTES)?
+    let framing = response_framing(head.status, method, head.headers)?
+    let body_start = head.head_len
+    let raw_body: Vec<u8> = match framing {
+        Framing.None => Vec.new<u8>(),
+        Framing.Length { len } => {
+            if len > max_body_bytes { fail .TooLarge { limit: max_body_bytes } }
+            if body_start + len > bytes.len() { fail .Malformed { what: "truncated body" } }
+            body_from_remaining(bytes[0..body_start + len], body_start, max_body_bytes)?
+        },
+        Framing.Chunked => {
+            let dec_res: Result<ChunkedDecoded, Error> = try { .Ok(decode_chunked(bytes[body_start..], max_body_bytes)?) } catch { e => .Err(e) }
+            match dec_res {
+                .Ok(decoded) => {
+                    for t in decoded.trailers {
+                        if !is_forbidden_trailer(t.name) {
+                            head.headers.push(Header { name: t.name.clone(), value: t.value.clone() })
+                        }
+                    }
+                    decoded.body
+                },
+                .Err(e) => {
+                    if lenient_chunked && error_is_malformed(e) {
+                        body_from_remaining(bytes, body_start, max_body_bytes)?
+                    } else {
+                        fail e
+                    }
+                },
+            }
+        },
+        Framing.UntilClose => body_from_remaining(bytes, body_start, max_body_bytes)?,
+    }
+    let body = decode_content_encoding(head.headers, raw_body, max_body_bytes)?
+    Response { status: head.status, reason: head.reason, headers: head.headers, body }
+}
+
+fn request_body_from_remaining(bytes: [u8], start: u64, max_body: u64) -> Vec<u8> fails { Error } {
+    let out = Vec.new<u8>()
+    if start < bytes.len() {
+        let n = bytes.len() - start
+        if n > max_body { fail .TooLarge { limit: max_body } }
+        let i = start
+        while i < bytes.len() {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    out
 }
 
 /// Parses an HTTP/1.x request (used by the RequestServer unit tests and loopback harness).
+/// Decodes Content-Length and chunked request bodies.
 pub fn parse_request(bytes: [u8]) -> Request fails { Error } {
     let head_end = find_header_end(bytes)
     if head_end == u64.MAX { fail .Malformed { what: "missing header terminator" } }
+    let head_len = head_end + 4
+    if head_len > DEFAULT_MAX_HEADER_BYTES { fail .TooLarge { limit: DEFAULT_MAX_HEADER_BYTES } }
     let head = std.text.from_utf8_lossy(bytes[0..head_end])
     let lines = head.split("\r\n")
     if lines.len() == 0 { fail .Malformed { what: "empty request" } }
     let parts = lines[0].trim().split(" ")
     if parts.len() < 3 { fail .Malformed { what: "bad request line" } }
+    if !parts[2].starts_with("HTTP/") { fail .Malformed { what: "bad protocol" } }
     let headers = parse_header_lines(lines, 1)
-    let body = Vec.new<u8>()
-    let body_start = head_end + 4
-    if body_start < bytes.len() {
-        for i in body_start..bytes.len() {
-            body.push(bytes[i])
-        }
+    let framing = request_framing(headers)?
+    let body: Vec<u8> = match framing {
+        Framing.None => Vec.new<u8>(),
+        Framing.Chunked => {
+            let decoded = decode_chunked(bytes[head_len..], DEFAULT_MAX_BODY_BYTES)?
+            decoded.body
+        },
+        Framing.Length { len } => {
+            if len > DEFAULT_MAX_BODY_BYTES { fail .TooLarge { limit: DEFAULT_MAX_BODY_BYTES } }
+            if head_len + len > bytes.len() { fail .Malformed { what: "truncated request body" } }
+            request_body_from_remaining(bytes[0..head_len + len], head_len, DEFAULT_MAX_BODY_BYTES)?
+        },
+        Framing.UntilClose => request_body_from_remaining(bytes, head_len, DEFAULT_MAX_BODY_BYTES)?,
     }
     let host = header_value(headers, "host") ?? ""
-    let target = if host.is_empty() { parts[1].clone() } else { "http://$host${parts[1]}" }
+    let raw_target = parts[1]
+    let target = if raw_target.starts_with("http://") || raw_target.starts_with("https://") {
+        raw_target.clone()
+    } else if host.is_empty() {
+        raw_target.clone()
+    } else {
+        "http://$host$raw_target"
+    }
     Request { method: unicode.to_upper_ascii(parts[0]), url: target, headers, body }
 }

@@ -1,0 +1,81 @@
+namespace net.http
+
+pub fn is_redirect_status(status: u64) -> bool {
+    match status {
+        301 | 302 | 303 | 307 | 308 => true,
+        _ => false,
+    }
+}
+
+/// Method rewrite for a redirect status (RFC 9110 §15.4 / Fetch):
+/// 303 -> GET (HEAD stays HEAD), 301/302 turn POST into GET, 307/308 preserve the method.
+pub fn redirect_method(status: u64, method: str) -> str {
+    let m = unicode.to_upper_ascii(method)
+    match status {
+        303 => if m == "HEAD" { "HEAD" } else { "GET" },
+        301 | 302 => if m == "POST" { "GET" } else { m },
+        307 | 308 => m,
+        _ => m,
+    }
+}
+
+fn origin_of(url_str: str) -> str {
+    let parsed: Option<url.Url> = try { .Some(url.parse(url_str)?) } catch { _ => .None }
+    match parsed {
+        .Some(u) => url.origin(u),
+        .None => "null".clone(),
+    }
+}
+
+/// Resolves a response's Location against the request URL; only http(s) targets are returned.
+pub fn redirect_target(resp: Response, current_url: str) -> Option<str> {
+    if !is_redirect_status(resp.status) { return .None }
+    match resp.location() {
+        .None => .None,
+        .Some(loc) => {
+            let resolved: Option<url.Url> = try { .Some(url.resolve(current_url, loc)?) } catch { _ => .None }
+            match resolved {
+                .Some(u) => {
+                    if u.scheme == "http" || u.scheme == "https" { .Some(url.serialize(u)) } else { .None }
+                },
+                .None => .None,
+            }
+        },
+    }
+}
+
+/// Builds the request that follows a redirect response: resolves Location, rewrites the method
+/// per status, drops the body and its headers when the method becomes GET/HEAD, strips
+/// Authorization/Cookie on cross-origin hops, and removes Host so it is recomputed.
+pub fn redirect_request(original: Request, resp: Response, current_url: str) -> Request fails { Error } {
+    let loc = match resp.location() {
+        .Some(l) => l,
+        .None => fail .Protocol { what: "redirect missing Location" },
+    }
+    let resolved: Option<url.Url> = try { .Some(url.resolve(current_url, loc)?) } catch { _ => .None }
+    let u = match resolved {
+        .Some(x) => x,
+        .None => fail .Malformed { what: "invalid redirect location" },
+    }
+    if u.scheme != "http" && u.scheme != "https" {
+        fail .Unsupported { what: "redirect scheme: ${u.scheme}" }
+    }
+    let new_url = url.serialize(u)
+    let method = redirect_method(resp.status, original.method)
+    let dropped_body = method == "GET" || method == "HEAD"
+    let cross = origin_of(current_url) != origin_of(new_url)
+    let headers = Vec.new<Header>()
+    for h in original.headers {
+        let n = unicode.to_lower_ascii(h.name)
+        if n == "host" { continue }
+        if dropped_body && (n == "content-length" || n == "content-type" || n == "transfer-encoding" || n == "expect") {
+            continue
+        }
+        if cross && (n == "authorization" || n == "cookie" || n == "proxy-authorization") {
+            continue
+        }
+        headers.push(Header { name: h.name.clone(), value: h.value.clone() })
+    }
+    let body = if dropped_body { Vec.new<u8>() } else { original.body.clone() }
+    Request { method, url: new_url, headers, body }
+}

@@ -1,0 +1,437 @@
+namespace crypto
+
+/// Unsigned arbitrary-precision integer stored as little-endian 32-bit limbs with no
+/// trailing zero limbs (zero is the empty limb vector). Used by RSA modular exponentiation
+/// and ECDSA P-256/P-384 arithmetic; verification-only, not constant-time.
+@derive(Eq, Show)
+pub struct Big {
+    pub limbs: Vec<u32>,
+}
+
+/// Normalizes a limb vector into a `Big` by dropping trailing zero limbs.
+pub fn big_from_limbs(limbs: Vec<u32>) -> Big {
+    let n = limbs.len()
+    while n > 0 && limbs[n - 1] == 0 {
+        n -= 1
+    }
+    let out = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        out.push(limbs[i])
+    }
+    Big { limbs: out }
+}
+
+pub fn big_zero() -> Big {
+    Big { limbs: [] }
+}
+
+pub fn big_from_u32(v: u32) -> Big {
+    if v == 0 {
+        return Big { limbs: [] }
+    }
+    let limbs = Vec.new<u32>()
+    limbs.push(v)
+    Big { limbs }
+}
+
+pub fn big_from_u64(v: u64) -> Big {
+    if v == 0 {
+        return Big { limbs: [] }
+    }
+    let lo = (v & 0xFFFF_FFFF).to_u32()
+    let hi = (v >> 32).to_u32()
+    let limbs = Vec.new<u32>()
+    limbs.push(lo)
+    if hi != 0 {
+        limbs.push(hi)
+    }
+    Big { limbs }
+}
+
+/// Parses a big-endian unsigned byte string (leading zeros allowed).
+pub fn big_from_be(bytes: [u8]) -> Big {
+    let start: u64 = 0
+    while start < bytes.len() && bytes[start] == 0 {
+        start += 1
+    }
+    let limbs = Vec.new<u32>()
+    let i = bytes.len()
+    while i > start {
+        let chunk = if i >= start + 4 { i - 4 } else { start }
+        let v: u32 = 0
+        for j in chunk..i {
+            v = (v << 8) | bytes[j].to_u32()
+        }
+        limbs.push(v)
+        i = chunk
+    }
+    Big { limbs }
+}
+
+/// Parses a hexadecimal string (optional `0x` prefix; `_`, `:` and whitespace ignored).
+pub fn big_from_hex(s: str) -> Big {
+    let nibbles = Vec.new<u8>()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let v = hex_nibble(c)
+        if v != 255 {
+            nibbles.push(v)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let idx: u64 = 0
+    if nibbles.len() % 2 == 1 {
+        out.push_byte(nibbles[0])
+        idx = 1
+    }
+    while idx + 1 < nibbles.len() {
+        out.push_byte((nibbles[idx] << 4) | nibbles[idx + 1])
+        idx += 2
+    }
+    big_from_be(out.view_of())
+}
+
+pub fn big_is_zero(b: Big) -> bool {
+    b.limbs.len() == 0
+}
+
+pub fn big_bit_len(b: Big) -> u64 {
+    let n = b.limbs.len()
+    if n == 0 {
+        return 0
+    }
+    let top = b.limbs[n - 1]
+    let bits: u64 = 0
+    let x = top
+    while x != 0 {
+        bits += 1
+        x = x >> 1
+    }
+    (n - 1) * 32 + bits
+}
+
+pub fn big_get_bit(b: Big, index: u64) -> u8 {
+    let limb_idx = index / 32
+    if limb_idx >= b.limbs.len() {
+        return 0
+    }
+    let bit = index % 32
+    ((b.limbs[limb_idx] >> bit.to_u32()) & 1).to_u8()
+}
+
+/// Returns -1 when a < b, 0 when equal, 1 when a > b.
+pub fn big_cmp(a: Big, b: Big) -> i64 {
+    let an = a.limbs.len()
+    let bn = b.limbs.len()
+    if an < bn {
+        return -1
+    }
+    if an > bn {
+        return 1
+    }
+    let i = an
+    while i > 0 {
+        i -= 1
+        if a.limbs[i] < b.limbs[i] {
+            return -1
+        }
+        if a.limbs[i] > b.limbs[i] {
+            return 1
+        }
+    }
+    0
+}
+
+pub fn big_add(a: Big, b: Big) -> Big {
+    let an = a.limbs.len()
+    let bn = b.limbs.len()
+    let n = if an > bn { an } else { bn }
+    let out = Vec.with_capacity<u32>(n + 1)
+    let carry: u64 = 0
+    for i in 0..n {
+        let av: u64 = if i < an { a.limbs[i].to_u64() } else { 0 }
+        let bv: u64 = if i < bn { b.limbs[i].to_u64() } else { 0 }
+        let s = av + bv + carry
+        out.push((s & 0xFFFF_FFFF).to_u32())
+        carry = s >> 32
+    }
+    if carry != 0 {
+        out.push(carry.to_u32())
+    }
+    Big { limbs: out }
+}
+
+/// Subtracts b from a; the caller must ensure a >= b.
+pub fn big_sub(a: Big, b: Big) -> Big {
+    let an = a.limbs.len()
+    let bn = b.limbs.len()
+    let out = Vec.with_capacity<u32>(an)
+    let borrow: u64 = 0
+    for i in 0..an {
+        let av: u64 = a.limbs[i].to_u64()
+        let bv: u64 = if i < bn { b.limbs[i].to_u64() } else { 0 }
+        let sub = bv + borrow
+        if av >= sub {
+            out.push((av - sub).to_u32())
+            borrow = 0
+        } else {
+            out.push((av + 0x1_0000_0000 - sub).to_u32())
+            borrow = 1
+        }
+    }
+    big_from_limbs(out)
+}
+
+pub fn big_mul(a: Big, b: Big) -> Big {
+    let an = a.limbs.len()
+    let bn = b.limbs.len()
+    if an == 0 || bn == 0 {
+        return big_zero()
+    }
+    let out = Vec.filled<u32>(an + bn + 1, 0)
+    for i in 0..an {
+        let ai = a.limbs[i].to_u64()
+        let carry: u64 = 0
+        for j in 0..bn {
+            let cur = out[i + j].to_u64() + ai * b.limbs[j].to_u64() + carry
+            out[i + j] = (cur & 0xFFFF_FFFF).to_u32()
+            carry = cur >> 32
+        }
+        let k = i + bn
+        let c = carry
+        while c != 0 {
+            let cur = out[k].to_u64() + c
+            out[k] = (cur & 0xFFFF_FFFF).to_u32()
+            c = cur >> 32
+            k += 1
+        }
+    }
+    big_from_limbs(out)
+}
+
+pub fn big_shl1(a: Big) -> Big {
+    let n = a.limbs.len()
+    let out = Vec.with_capacity<u32>(n + 1)
+    let carry: u32 = 0
+    for i in 0..n {
+        let v = a.limbs[i]
+        out.push((v << 1) | carry)
+        carry = v >> 31
+    }
+    if carry != 0 {
+        out.push(carry)
+    }
+    big_from_limbs(out)
+}
+
+/// Right shift by `bits` bits.
+pub fn big_shr(a: Big, bits: u64) -> Big {
+    let word = bits / 32
+    let shift = bits % 32
+    let n = a.limbs.len()
+    if word >= n {
+        return big_zero()
+    }
+    let count = n - word
+    let out = Vec.with_capacity<u32>(count)
+    for i in 0..count {
+        if shift == 0 {
+            out.push(a.limbs[i + word])
+        } else {
+            let lo = a.limbs[i + word] >> shift.to_u32()
+            let hi: u32 = if i + word + 1 < n {
+                a.limbs[i + word + 1] << (32 - shift).to_u32()
+            } else {
+                0
+            }
+            out.push(lo | hi)
+        }
+    }
+    big_from_limbs(out)
+}
+
+/// Remainder of a divided by m (m must be non-zero).
+pub fn big_mod(a: Big, m: Big) -> Big {
+    if m.limbs.len() == 0 {
+        return big_zero()
+    }
+    if big_cmp(a, m) < 0 {
+        return a.clone()
+    }
+    let r = big_zero()
+    let i = big_bit_len(a)
+    while i > 0 {
+        i -= 1
+        let shifted = big_shl1(r)
+        let added = if big_get_bit(a, i) == 1 {
+            big_add(shifted, big_from_u32(1))
+        } else {
+            shifted
+        }
+        let reduced = if big_cmp(added, m) >= 0 {
+            big_sub(added, m)
+        } else {
+            added
+        }
+        r = reduced
+    }
+    r
+}
+
+/// Big-endian encoding with exactly `len` bytes; fails when the value does not fit.
+pub fn big_to_be(b: Big, len: u64) -> Vec<u8> fails { Error } {
+    if big_bit_len(b) > len * 8 {
+        fail .Invalid { what: "integer does not fit in output length" }
+    }
+    let out = Vec.with_capacity<u8>(len)
+    for pos in 0..len {
+        let idx = len - 1 - pos
+        let limb_idx = idx / 4
+        let shift = (idx % 4) * 8
+        let byte: u8 = if limb_idx < b.limbs.len() {
+            ((b.limbs[limb_idx] >> shift.to_u32()) & 0xFF).to_u8()
+        } else {
+            0
+        }
+        out.push(byte)
+    }
+    out
+}
+
+pub fn big_to_hex(b: Big) -> str {
+    let bits = big_bit_len(b)
+    if bits == 0 {
+        return "00"
+    }
+    let len = (bits + 7) / 8
+    let bytes: Vec<u8> = big_to_be(b, len) ?? []
+    hex(bytes)
+}
+
+/// Montgomery multiplication context for an odd modulus m (at least one limb).
+@derive(Eq, Show)
+pub struct Mont {
+    pub m: Big,
+    pub k: u64,
+    pub n0inv: u32,
+    pub r2: Big,
+}
+
+/// Builds a Montgomery context for an odd modulus m: n0inv = -m[0]^-1 mod 2^32 and
+/// r2 = R^2 mod m with R = 2^(32*k).
+pub fn mont_new(m: Big) -> Mont {
+    let k = m.limbs.len()
+    let m0 = m.limbs[0].to_u64()
+    let x: u64 = 1
+    for _bit in 0..6 {
+        let mx = (m0 * x) & 0xFFFF_FFFF
+        let t = (2 + 0x1_0000_0000 - mx) & 0xFFFF_FFFF
+        x = (x * t) & 0xFFFF_FFFF
+    }
+    let n0inv = ((0x1_0000_0000 - x) & 0xFFFF_FFFF).to_u32()
+    let acc = big_from_u32(1)
+    let steps = 64 * k
+    for _bit in 0..steps {
+        acc = big_add(acc, acc)
+        if big_cmp(acc, m) >= 0 {
+            acc = big_sub(acc, m)
+        }
+    }
+    Mont { m: m.clone(), k, n0inv, r2: acc }
+}
+
+/// Montgomery product a*b*R^-1 mod m for a, b < m (CIOS with 32-bit limbs).
+pub fn mont_mul(a: Big, b: Big, ctx: Mont) -> Big {
+    let k = ctx.k
+    let an = a.limbs.len()
+    let bn = b.limbs.len()
+    let t = Vec.filled<u32>(2 * k + 2, 0)
+    for i in 0..k {
+        let ai: u64 = if i < an { a.limbs[i].to_u64() } else { 0 }
+        let carry: u64 = 0
+        for j in 0..k {
+            let bj: u64 = if j < bn { b.limbs[j].to_u64() } else { 0 }
+            let s: u64 = t[i + j].to_u64() + ai * bj + carry
+            t[i + j] = (s & 0xFFFF_FFFF).to_u32()
+            carry = s >> 32
+        }
+        let idx = i + k
+        let c = carry
+        while c != 0 {
+            let s = t[idx].to_u64() + c
+            t[idx] = (s & 0xFFFF_FFFF).to_u32()
+            c = s >> 32
+            idx += 1
+        }
+    }
+    for i in 0..k {
+        let u: u64 = (t[i].to_u64() * ctx.n0inv.to_u64()) & 0xFFFF_FFFF
+        let carry: u64 = 0
+        for j in 0..k {
+            let s: u64 = t[i + j].to_u64() + u * ctx.m.limbs[j].to_u64() + carry
+            t[i + j] = (s & 0xFFFF_FFFF).to_u32()
+            carry = s >> 32
+        }
+        let idx = i + k
+        let c = carry
+        while c != 0 {
+            let s = t[idx].to_u64() + c
+            t[idx] = (s & 0xFFFF_FFFF).to_u32()
+            c = s >> 32
+            idx += 1
+        }
+    }
+    let res_limbs = Vec.with_capacity<u32>(k + 1)
+    for i in 0..k + 1 {
+        res_limbs.push(t[k + i])
+    }
+    let res = big_from_limbs(res_limbs)
+    if big_cmp(res, ctx.m) >= 0 {
+        big_sub(res, ctx.m)
+    } else {
+        res
+    }
+}
+
+/// Converts a value x < m into Montgomery form (x*R mod m).
+pub fn mont_to_mont(x: Big, ctx: Mont) -> Big {
+    mont_mul(x, ctx.r2, ctx)
+}
+
+/// Converts a Montgomery-form value back to standard form.
+pub fn mont_from_mont(x: Big, ctx: Mont) -> Big {
+    mont_mul(x, big_from_u32(1), ctx)
+}
+
+/// Modular exponentiation for Montgomery-form inputs and outputs.
+pub fn mont_pow_mont(ctx: Mont, base_mont: Big, exp: Big) -> Big {
+    let one = big_from_u32(1)
+    let acc = mont_mul(one, ctx.r2, ctx)
+    let i = big_bit_len(exp)
+    while i > 0 {
+        i -= 1
+        acc = mont_mul(acc, acc, ctx)
+        if big_get_bit(exp, i) == 1 {
+            acc = mont_mul(acc, base_mont, ctx)
+        }
+    }
+    acc
+}
+
+/// Computes base^exp mod m (base may be >= m; exponent is non-negative).
+pub fn mont_pow(ctx: Mont, base: Big, exp: Big) -> Big {
+    let b = if big_cmp(base, ctx.m) >= 0 {
+        big_mod(base, ctx.m)
+    } else {
+        base.clone()
+    }
+    let bm = mont_to_mont(b, ctx)
+    let acc = mont_pow_mont(ctx, bm, exp)
+    mont_from_mont(acc, ctx)
+}
+
+/// Computes base^exp mod m using Montgomery multiplication.
+pub fn big_modpow(base: Big, exp: Big, m: Big) -> Big {
+    let ctx = mont_new(m)
+    mont_pow(ctx, base, exp)
+}

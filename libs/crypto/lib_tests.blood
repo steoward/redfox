@@ -18,3 +18,133 @@ test "constant time compare and hex" {
     assert !constant_time_eq(b"abc", b"ab")
     assert hex(b"\x00\x0f\xff") == "000fff"
 }
+
+test "unhex roundtrip and errors" {
+    let v = unhex("00 0f ff")?
+    assert v.len() == 3
+    assert v[0] == 0 && v[1] == 15 && v[2] == 255
+    assert hex(v) == "000fff"
+    let bad = try { let _ = unhex("zz")?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert bad
+    let odd = try { let _ = unhex("abc")?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert odd
+}
+
+test "sha1 FIPS 180-4 vectors (legacy)" {
+    let empty: [u8; 0] = b""
+    assert hex(sha1(empty)) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert hex(sha1(b"abc")) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert hex(sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+}
+
+test "sha384 FIPS 180-4 vectors" {
+    let empty: [u8; 0] = b""
+    assert hex(sha384(empty)) == "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+    assert hex(sha384(b"abc")) == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+    let long = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    assert hex(sha384(long)) == "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"
+}
+
+test "sha512 FIPS 180-4 vectors" {
+    let empty: [u8; 0] = b""
+    assert hex(sha512(empty)) == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    assert hex(sha512(b"abc")) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    let long = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    assert hex(sha512(long)) == "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+}
+
+test "sha3 FIPS 202 vectors" {
+    let empty: [u8; 0] = b""
+    assert hex(sha3_224(b"abc")) == "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf"
+    assert hex(sha3_256(b"abc")) == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+    assert hex(sha3_256(empty)) == "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+    assert hex(sha3_384(b"abc")) == "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25"
+    assert hex(sha3_512(b"abc")) == "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"
+    assert hex(sha3_512(empty)) == "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"
+    assert hex(shake128(b"abc", 32)) == "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8"
+    assert hex(shake256(b"abc", 64)) == "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4"
+}
+
+test "hash dispatch matches individual functions" {
+    assert hex(hash(.Sha1, b"abc")) == hex(sha1(b"abc"))
+    assert hex(hash(.Sha256, b"abc")) == hex(sha256(b"abc"))
+    assert hex(hash(.Sha384, b"abc")) == hex(sha384(b"abc"))
+    assert hex(hash(.Sha512, b"abc")) == hex(sha512(b"abc"))
+    assert hex(hash(.Sha3_256, b"abc")) == hex(sha3_256(b"abc"))
+    assert hash_len(.Sha384) == 48
+    assert hash_len(.Sha512) == 64
+}
+
+test "hmac-sha1/sha384/sha512 RFC 4231 vectors" {
+    let k1 = Vec.filled<u8>(20, 0x0b)
+    assert hex(hmac_sha1(k1, b"Hi There")) == "b617318655057264e28bc0b6fb378c8ef146be00"
+    assert hex(hmac_sha256(k1, b"Hi There")) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    assert hex(hmac_sha384(k1, b"Hi There")) == "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"
+    assert hex(hmac_sha512(k1, b"Hi There")) == "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
+
+    assert hex(hmac_sha1(b"Jefe", b"what do ya want for nothing?")) == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+    assert hex(hmac_sha384(b"Jefe", b"what do ya want for nothing?")) == "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"
+    assert hex(hmac_sha512(b"Jefe", b"what do ya want for nothing?")) == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+
+    let k3 = Vec.filled<u8>(20, 0xaa)
+    let d3 = Vec.filled<u8>(50, 0xdd)
+    assert hex(hmac_sha256(k3, d3)) == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+    assert hex(hmac_sha384(k3, d3)) == "88062608d3e6ad8a0aa2ace014c8a86f0aa635d947ac9febe83ef4e55966144b2a5ab39dc13814b94e3ab6e101a34f27"
+    assert hex(hmac_sha512(k3, d3)) == "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb"
+
+    let k4 = unhex("0102030405060708090a0b0c0d0e0f10111213141516171819")?
+    let d4 = Vec.filled<u8>(50, 0xcd)
+    assert hex(hmac_sha256(k4, d4)) == "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+    assert hex(hmac_sha384(k4, d4)) == "3e8a69b7783c25851933ab6290af6ca77a9981480850009cc5577c6e1f573b4e6801dd23c4a7d679ccf8a386c674cffb"
+    assert hex(hmac_sha512(k4, d4)) == "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd"
+
+    let k6 = Vec.filled<u8>(131, 0xaa)
+    let d6 = b"Test Using Larger Than Block-Size Key - Hash Key First"
+    assert hex(hmac_sha1(k6, d6)) == "90d0dace1c1bdc957339307803160335bde6df2b"
+    assert hex(hmac_sha256(k6, d6)) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    assert hex(hmac_sha384(k6, d6)) == "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952"
+    assert hex(hmac_sha512(k6, d6)) == "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
+
+    assert hex(hmac(.Sha384, b"Jefe", b"what do ya want for nothing?")) == hex(hmac_sha384(b"Jefe", b"what do ya want for nothing?"))
+    assert hex(hmac(.Sha512, b"Jefe", b"what do ya want for nothing?")) == hex(hmac_sha512(b"Jefe", b"what do ya want for nothing?"))
+}
+
+test "hkdf-sha256 RFC 5869 test vectors" {
+    let ikm = unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")?
+    let salt = unhex("000102030405060708090a0b0c")?
+    let info = unhex("f0f1f2f3f4f5f6f7f8f9")?
+    let prk = hkdf_extract(salt, ikm)
+    assert hex(prk) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+    let okm = hkdf_expand(prk, info, 42)?
+    assert hex(okm) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+
+    let ikm2 = unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f")?
+    let salt2 = unhex("606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf")?
+    let info2 = unhex("b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")?
+    let prk2 = hkdf_extract(salt2, ikm2)
+    assert hex(prk2) == "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244"
+    let okm2 = hkdf_expand(prk2, info2, 82)?
+    assert hex(okm2) == "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"
+
+    let prk3 = hkdf_extract(b"", ikm)
+    assert hex(prk3) == "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04"
+    let okm3 = hkdf_expand(prk3, b"", 42)?
+    assert hex(okm3) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+}
+
+test "hkdf-sha384/sha512 vectors and bounds" {
+    let ikm = unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")?
+    let salt = unhex("000102030405060708090a0b0c")?
+    let info = unhex("f0f1f2f3f4f5f6f7f8f9")?
+    let prk384 = hkdf_sha384_extract(salt, ikm)
+    assert hex(prk384) == "704b39990779ce1dc548052c7dc39f303570dd13fb39f7acc564680bef80e8dec70ee9a7e1f3e293ef68eceb072a5ade"
+    let okm384 = hkdf_sha384_expand(prk384, info, 82)?
+    assert hex(okm384) == "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5d95d1da3e62587b22eb8943d0fab6bb631a2fe9df1a68c6ce5d56116a52005b3f122b88b39b7251f"
+    let prk512 = hkdf_sha512_extract(salt, ikm)
+    assert hex(prk512) == "665799823737ded04a88e47e54a5890bb2c3d247c7a4254a8e61350723590a26c36238127d8661b88cf80ef802d57e2f7cebcf1e00e083848be19929c61b4237"
+    let okm512 = hkdf_sha512_expand(prk512, info, 82)?
+    assert hex(okm512) == "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cbcce0dff7098769cf15959867d571c1715450cb530137be3fb62f3cf32b84feba8f1eb1b563e20d97"
+    assert hkdf_expand(prk384, info, 0)?.len() == 0
+    let too_long = try { let _ = hkdf_expand(prk384, info, 255 * 32 + 1)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert too_long
+}

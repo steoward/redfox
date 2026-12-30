@@ -1,0 +1,113 @@
+namespace crypto
+
+/// One decoded PEM block: its label (`CERTIFICATE`, `PUBLIC KEY`, ...) and DER payload.
+@derive(Eq, Show)
+pub struct PemBlock {
+    pub label: str,
+    pub der: Vec<u8>,
+}
+
+priv fn b64_val(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        return c - 'A'
+    }
+    if c >= 'a' && c <= 'z' {
+        return c - 'a' + 26
+    }
+    if c >= '0' && c <= '9' {
+        return c - '0' + 52
+    }
+    if c == '+' || c == '-' {
+        return 62
+    }
+    if c == '/' || c == '_' {
+        return 63
+    }
+    255
+}
+
+/// Decodes standard (or URL-safe) base64, ignoring ASCII whitespace; `=` padding is required.
+pub fn base64_decode(data: [u8]) -> Vec<u8> fails { Error } {
+    let vals = Vec.new<u8>()
+    for i in 0..data.len() {
+        let c = data[i]
+        let ws = c == ' ' || c == '\n' || c == '\r' || c == '\t'
+        if !ws {
+            if c == '=' {
+                vals.push(64)
+            } else {
+                let v = b64_val(c)
+                if v == 255 {
+                    fail .Invalid { what: "base64: invalid character" }
+                }
+                vals.push(v)
+            }
+        }
+    }
+    if vals.len() % 4 != 0 {
+        fail .Invalid { what: "base64: length not a multiple of 4" }
+    }
+    let out = Vec.with_capacity<u8>(vals.len() / 4 * 3)
+    let i: u64 = 0
+    while i < vals.len() {
+        let a = vals[i]
+        let b = vals[i + 1]
+        let c = vals[i + 2]
+        let d = vals[i + 3]
+        if a >= 64 || b >= 64 {
+            fail .Invalid { what: "base64: invalid padding" }
+        }
+        out.push((a << 2) | (b >> 4))
+        if c == 64 {
+            if d != 64 {
+                fail .Invalid { what: "base64: invalid padding" }
+            }
+        } else {
+            if c >= 64 {
+                fail .Invalid { what: "base64: invalid padding" }
+            }
+            out.push(((b & 15) << 4) | (c >> 2))
+            if d != 64 {
+                if d >= 64 {
+                    fail .Invalid { what: "base64: invalid padding" }
+                }
+                out.push(((c & 3) << 6) | d)
+            }
+        }
+        i += 4
+    }
+    out
+}
+
+/// Decodes every PEM block in `text` (RFC 7468); fails on an unterminated block or bad base64.
+pub fn pem_decode(text: str) -> Vec<PemBlock> fails { Error } {
+    let blocks = Vec.new<PemBlock>()
+    let lines = text.lines()
+    let in_block = false
+    let label = ""
+    let b64 = std.bytes.Bytes.new()
+    for line in lines {
+        let trimmed = line.trim()
+        if !in_block {
+            if trimmed.starts_with("-----BEGIN ") && trimmed.ends_with("-----") {
+                let end = trimmed.len() - 5
+                label = trimmed[11..end].clone()
+                b64.clear()
+                in_block = true
+            }
+        } else {
+            if trimmed.starts_with("-----END ") {
+                let der = base64_decode(b64.view_of())?
+                blocks.push(PemBlock { label: label.clone(), der })
+                in_block = false
+                label = ""
+            } else if trimmed.len() > 0 {
+                b64.push_str(trimmed)
+            }
+        }
+    }
+    if in_block {
+        fail .Invalid { what: "pem: missing END line" }
+    }
+    blocks
+}

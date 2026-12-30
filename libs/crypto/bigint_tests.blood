@@ -1,0 +1,62 @@
+namespace crypto
+
+test "bigint hex and byte conversion" {
+    assert big_to_hex(big_from_hex("00ff10")) == "ff10"
+    assert big_to_hex(big_from_u64(0)) == "00"
+    assert big_to_hex(big_from_u64(0x1_0000_0000)) == "0100000000"
+    assert hex(big_to_be(big_from_u64(255), 4)?) == "000000ff"
+    assert big_cmp(big_from_be(unhex("0000ff")?), big_from_u64(255)) == 0
+    let big = try { let _ = big_to_be(big_from_u64(256), 1)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert big
+    assert big_bit_len(big_zero()) == 0
+    assert big_bit_len(big_from_u64(1)) == 1
+    assert big_bit_len(big_from_u64(255)) == 8
+    assert big_bit_len(big_from_u64(256)) == 9
+    assert big_bit_len(big_from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")) == 256
+}
+
+test "bigint add, sub, mul and cmp" {
+    let a = big_from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+    let one = big_from_u32(1)
+    let two256 = big_add(a, one)
+    assert big_to_hex(two256) == "010000000000000000000000000000000000000000000000000000000000000000"
+    assert big_to_hex(big_sub(two256, one)) == "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let sq = big_mul(a, a)
+    // (2^256 - 1)^2 = 2^512 - 2^257 + 1
+    assert big_to_hex(sq) == "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0000000000000000000000000000000000000000000000000000000000000001"
+    assert big_cmp(one, two256) == -1
+    assert big_cmp(two256, one) == 1
+    assert big_cmp(one, big_from_u32(1)) == 0
+    assert big_mul(big_from_u64(123456789), big_from_u64(987654321)) == big_from_u64(121932631112635269)
+}
+
+test "bigint shifts, mod and modpow" {
+    let v = big_from_hex("123456789abcdef0")
+    assert big_to_hex(big_shr(v, 4)) == "0123456789abcdef"
+    assert big_to_hex(big_shr(v, 32)) == "12345678"
+    assert big_is_zero(big_shr(v, 64))
+    assert big_get_bit(big_from_u64(5), 0) == 1
+    assert big_get_bit(big_from_u64(5), 1) == 0
+    assert big_get_bit(big_from_u64(5), 2) == 1
+    assert big_mod(big_from_u64(1_000_000_000), big_from_u64(7)) == big_from_u64(6)
+    assert big_mod(big_from_hex("ffffffffffffffffffffffffffffffff"), big_from_u64(10)) == big_from_u64(5)
+    assert big_modpow(big_from_u64(3), big_from_u64(96), big_from_u64(97)) == big_from_u64(1)
+    assert big_modpow(big_from_u64(7), big_from_u64(13), big_from_u64(97)) == big_from_u64(38)
+    assert big_modpow(big_from_u64(2), big_from_u64(0), big_from_u64(97)) == big_from_u64(1)
+}
+
+test "montgomery multiplication matches schoolbook mod" {
+    let m = big_from_u64(97)
+    let ctx = mont_new(m)
+    let a = big_from_u64(45)
+    let b = big_from_u64(67)
+    let am = mont_to_mont(a, ctx)
+    let bm = mont_to_mont(b, ctx)
+    let pm = mont_mul(am, bm, ctx)
+    let p = mont_from_mont(pm, ctx)
+    assert big_to_hex(p) == big_to_hex(big_from_u64(8))
+    let p2 = mont_pow(ctx, a, big_from_u64(3))
+    assert big_to_hex(p2) == big_to_hex(big_from_u64(45 * 45 * 45 % 97))
+    let p3 = mont_pow(ctx, big_from_u64(123456), big_from_u64(5))
+    assert big_to_hex(p3) == big_to_hex(big_modpow(big_from_u64(123456), big_from_u64(5), m))
+}

@@ -1,0 +1,317 @@
+namespace crypto
+
+/// One parsed DER TLV node. `start`..`end` are byte offsets into the input buffer,
+/// `content` holds the owned content octets, and `children` holds the parsed child nodes
+/// of constructed values.
+@derive(Eq, Show)
+pub struct DerNode {
+    pub tag: u8,
+    pub class: u8,
+    pub constructed: bool,
+    pub start: u64,
+    pub content_start: u64,
+    pub end: u64,
+    pub content: Vec<u8>,
+    pub children: Vec<DerNode>,
+}
+
+priv fn der_parse_at(data: [u8], offset: u64, limit: u64) -> (DerNode, u64) fails { Error } {
+    if offset + 2 > limit {
+        fail .Invalid { what: "der: truncated tag or length" }
+    }
+    let tag = data[offset]
+    let class = (tag >> 6) & 3
+    let constructed = (tag & 0x20) != 0
+    if (tag & 0x1F) == 0x1F {
+        fail .Unsupported { what: "der: high tag number form" }
+    }
+    let lb = data[offset + 1]
+    let pos = offset + 2
+    let content_len: u64 = 0
+    if lb < 0x80 {
+        content_len = lb.to_u64()
+    } else if lb == 0x80 {
+        fail .Unsupported { what: "der: indefinite length" }
+    } else {
+        let nbytes = (lb & 0x7F).to_u64()
+        if nbytes == 0 || nbytes > 4 {
+            fail .Invalid { what: "der: invalid length encoding" }
+        }
+        if pos + nbytes > limit {
+            fail .Invalid { what: "der: truncated length" }
+        }
+        for i in 0..nbytes {
+            content_len = (content_len << 8) | data[pos + i].to_u64()
+        }
+        pos += nbytes
+    }
+    if content_len > limit - pos {
+        fail .Invalid { what: "der: content exceeds input" }
+    }
+    let content_end = pos + content_len
+    let content = Vec.with_capacity<u8>(content_len)
+    for i in 0..content_len {
+        content.push(data[pos + i])
+    }
+    let children = Vec.new<DerNode>()
+    if constructed {
+        let child_pos = pos
+        while child_pos < content_end {
+            let (child, next) = der_parse_at(data, child_pos, content_end)?
+            children.push(move child)
+            child_pos = next
+        }
+    }
+    let node = DerNode {
+        tag,
+        class,
+        constructed,
+        start: offset,
+        content_start: pos,
+        end: content_end,
+        content,
+        children,
+    }
+    (node, content_end)
+}
+
+/// Parses exactly one DER TLV from `data`; trailing bytes are rejected.
+pub fn der_parse(data: [u8]) -> DerNode fails { Error } {
+    let (node, next) = der_parse_at(data, 0, data.len())?
+    if next != data.len() {
+        fail .Invalid { what: "der: trailing bytes after top-level value" }
+    }
+    node
+}
+
+pub fn der_tag_number(node: DerNode) -> u8 {
+    node.tag & 0x1F
+}
+
+pub fn der_is(node: DerNode, class: u8, number: u8) -> bool {
+    node.class == class && (node.tag & 0x1F) == number
+}
+
+/// Index of the first child with the given class and tag number.
+pub fn der_child(node: DerNode, class: u8, number: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < node.children.len() {
+        let c = node.children[i]
+        if c.class == class && (c.tag & 0x1F) == number {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Unsigned big-endian magnitude of an INTEGER (leading zero bytes stripped).
+pub fn der_integer_bytes(node: DerNode) -> Vec<u8> fails { Error } {
+    if node.class != 0 || (node.tag & 0x1F) != 2 || node.constructed {
+        fail .Invalid { what: "der: expected INTEGER" }
+    }
+    if node.content.len() == 0 {
+        fail .Invalid { what: "der: empty INTEGER" }
+    }
+    if (node.content[0] & 0x80) != 0 {
+        fail .Invalid { what: "der: negative INTEGER" }
+    }
+    let start: u64 = 0
+    while start + 1 < node.content.len() && node.content[start] == 0 {
+        start += 1
+    }
+    let out = Vec.with_capacity<u8>(node.content.len() - start)
+    for i in start..node.content.len() {
+        out.push(node.content[i])
+    }
+    out
+}
+
+pub fn der_integer_u64(node: DerNode) -> u64 fails { Error } {
+    let bytes = der_integer_bytes(node)?
+    if bytes.len() > 8 {
+        fail .Invalid { what: "der: INTEGER too large for u64" }
+    }
+    let v: u64 = 0
+    for b in bytes {
+        v = (v << 8) | b.to_u64()
+    }
+    v
+}
+
+pub fn der_boolean(node: DerNode) -> bool fails { Error } {
+    if node.class != 0 || (node.tag & 0x1F) != 1 || node.constructed || node.content.len() != 1 {
+        fail .Invalid { what: "der: expected BOOLEAN" }
+    }
+    node.content[0] != 0
+}
+
+/// Decodes an OBJECT IDENTIFIER into dotted decimal form.
+pub fn der_oid(node: DerNode) -> str fails { Error } {
+    if node.class != 0 || (node.tag & 0x1F) != 6 || node.constructed {
+        fail .Invalid { what: "der: expected OBJECT IDENTIFIER" }
+    }
+    if node.content.len() == 0 {
+        fail .Invalid { what: "der: empty OID" }
+    }
+    let first = node.content[0].to_u64()
+    let a: u64 = if first < 80 { first / 40 } else { 2 }
+    let b: u64 = if first < 80 { first % 40 } else { first - 80 }
+    let out = "${a}.${b}"
+    let acc: u64 = 0
+    let saw_arc = false
+    for i in 1..node.content.len() {
+        let byte = node.content[i].to_u64()
+        if acc > 0x00FF_FFFF_FFFF_FFFF {
+            fail .Invalid { what: "der: OID arc too large" }
+        }
+        acc = (acc << 7) | (byte & 0x7F)
+        if (byte & 0x80) == 0 {
+            out.push(".")
+            std.text.push_u64(mut out, acc)
+            acc = 0
+            saw_arc = true
+        }
+    }
+    if acc != 0 {
+        fail .Invalid { what: "der: truncated OID" }
+    }
+    let _ = saw_arc
+    out
+}
+
+/// BIT STRING content with the unused-bits octet removed (must be zero unused bits).
+pub fn der_bit_string(node: DerNode) -> Vec<u8> fails { Error } {
+    if node.class != 0 || (node.tag & 0x1F) != 3 || node.constructed {
+        fail .Invalid { what: "der: expected BIT STRING" }
+    }
+    if node.content.len() == 0 {
+        fail .Invalid { what: "der: empty BIT STRING" }
+    }
+    if node.content[0] != 0 {
+        fail .Invalid { what: "der: unsupported BIT STRING padding" }
+    }
+    let out = Vec.with_capacity<u8>(node.content.len() - 1)
+    for i in 1..node.content.len() {
+        out.push(node.content[i])
+    }
+    out
+}
+
+/// OCTET STRING content.
+pub fn der_octet_string(node: DerNode) -> Vec<u8> fails { Error } {
+    if node.class != 0 || (node.tag & 0x1F) != 4 || node.constructed {
+        fail .Invalid { what: "der: expected OCTET STRING" }
+    }
+    let out = Vec.with_capacity<u8>(node.content.len())
+    for i in 0..node.content.len() {
+        out.push(node.content[i])
+    }
+    out
+}
+
+/// Decodes a primitive ASN.1 character string (UTF8String, PrintableString, IA5String,
+/// VisibleString, NumericString, or Latin-1 TeletexString) into UTF-8 text.
+pub fn der_string(node: DerNode) -> str fails { Error } {
+    if node.class != 0 || node.constructed {
+        fail .Invalid { what: "der: expected primitive string" }
+    }
+    let number = node.tag & 0x1F
+    if number == 12 || number == 19 || number == 22 || number == 26 || number == 18 {
+        let s = try {
+            std.text.from_utf8_slice(node.content)?
+        } catch {
+            _ => fail .Invalid { what: "der: malformed string" },
+        }
+        return s
+    }
+    if number == 20 {
+        let out = std.bytes.Bytes.new()
+        for b in node.content {
+            if b < 0x80 {
+                out.push_byte(b)
+            } else {
+                out.push_byte(0xC0 | (b >> 6))
+                out.push_byte(0x80 | (b & 0x3F))
+            }
+        }
+        let s = try {
+            out.to_str()?
+        } catch {
+            _ => fail .Invalid { what: "der: malformed TeletexString" },
+        }
+        return s
+    }
+    fail .Unsupported { what: "der: unsupported string type" }
+}
+
+priv fn parse_digits(bytes: [u8], start: u64, len: u64) -> u64 fails { Error } {
+    if start + len > bytes.len() {
+        fail .Invalid { what: "der: truncated time" }
+    }
+    let v: u64 = 0
+    for i in 0..len {
+        let c = bytes[start + i]
+        if c < '0' || c > '9' {
+            fail .Invalid { what: "der: bad time digit" }
+        }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    v
+}
+
+priv fn ymd_hms_to_unix(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> u64 fails { Error } {
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 {
+        fail .Invalid { what: "der: time out of range" }
+    }
+    let y = year.to_i64()
+    let m = month.to_i64()
+    let d = day.to_i64()
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    let secs = days * 86400 + hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
+    if secs < 0 {
+        fail .Invalid { what: "der: time before Unix epoch" }
+    }
+    secs.to_u64()
+}
+
+/// Converts a UTCTime (`YYMMDDHHMMSSZ`) or GeneralizedTime (`YYYYMMDDHHMMSSZ`) to Unix seconds.
+pub fn der_time_unix(node: DerNode) -> u64 fails { Error } {
+    if node.class != 0 || node.constructed {
+        fail .Invalid { what: "der: expected time" }
+    }
+    let number = node.tag & 0x1F
+    let b = node.content
+    if number == 23 {
+        if b.len() != 13 || b[12] != 'Z' {
+            fail .Invalid { what: "der: unsupported UTCTime form" }
+        }
+        let yy = parse_digits(b, 0, 2)?
+        let year = if yy >= 50 { 1900 + yy } else { 2000 + yy }
+        let month = parse_digits(b, 2, 2)?
+        let day = parse_digits(b, 4, 2)?
+        let hour = parse_digits(b, 6, 2)?
+        let minute = parse_digits(b, 8, 2)?
+        let second = parse_digits(b, 10, 2)?
+        return ymd_hms_to_unix(year, month, day, hour, minute, second)?
+    }
+    if number == 24 {
+        if b.len() != 15 || b[14] != 'Z' {
+            fail .Invalid { what: "der: unsupported GeneralizedTime form" }
+        }
+        let year = parse_digits(b, 0, 4)?
+        let month = parse_digits(b, 4, 2)?
+        let day = parse_digits(b, 6, 2)?
+        let hour = parse_digits(b, 8, 2)?
+        let minute = parse_digits(b, 10, 2)?
+        let second = parse_digits(b, 12, 2)?
+        return ymd_hms_to_unix(year, month, day, hour, minute, second)?
+    }
+    fail .Invalid { what: "der: expected UTCTime or GeneralizedTime" }
+}

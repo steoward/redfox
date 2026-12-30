@@ -1,0 +1,75 @@
+namespace crypto
+
+test "der parses sequence, integer, octet string and children" {
+    let der = unhex("30080201050403616263")?
+    let root = der_parse(der)?
+    assert root.tag == 0x30 && root.class == 0 && root.constructed
+    assert root.children.len() == 2
+    assert der_is(root, 0, 16)
+    assert der_integer_u64(root.children[0])? == 5
+    assert der_tag_number(root.children[0]) == 2
+    assert hex(der_octet_string(root.children[1])?) == "616263"
+    assert der_child(root, 0, 4).is_some()
+    assert der_child(root, 0, 2).is_some()
+    assert der_child(root, 0, 5).is_none()
+
+    let big = der_parse(unhex("02020080")?)?
+    assert hex(der_integer_bytes(big)?) == "80"
+    assert der_integer_u64(big)? == 128
+    let neg = der_parse(unhex("020180")?)?
+    let neg_rejected = try { let _ = der_integer_bytes(neg)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert neg_rejected
+}
+
+test "der parses OIDs, bit strings, booleans and strings" {
+    let oid1 = der_parse(unhex("06092a864886f70d01010b")?)?
+    assert der_oid(oid1)? == "1.2.840.113549.1.1.11"
+    let oid2 = der_parse(unhex("0603551d11")?)?
+    assert der_oid(oid2)? == "2.5.29.17"
+    let oid3 = der_parse(unhex("0603551d13")?)?
+    assert der_oid(oid3)? == "2.5.29.19"
+    let oid4 = der_parse(unhex("0603550403")?)?
+    assert der_oid(oid4)? == "2.5.4.3"
+    let oid5 = der_parse(unhex("06082a8648ce3d030107")?)?
+    assert der_oid(oid5)? == "1.2.840.10045.3.1.7"
+
+    let bits = der_parse(unhex("030300abcd")?)?
+    assert hex(der_bit_string(bits)?) == "abcd"
+    let bad_bits = try { let _ = der_bit_string(der_parse(unhex("030204abcd")?)?)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert bad_bits
+
+    assert der_boolean(der_parse(unhex("0101ff")?)?)?
+    assert !der_boolean(der_parse(unhex("010100")?)?)?
+
+    assert der_string(der_parse(unhex("0c03616263")?)?)? == "abc"
+    assert der_string(der_parse(unhex("130378797a")?)?)? == "xyz"
+    assert der_string(der_parse(unhex("1603614062")?)?)? == "a@b"
+}
+
+test "der parses UTCTime and GeneralizedTime" {
+    let t1 = der_parse(unhex("170d3236303130313030303030305a")?)?
+    assert der_time_unix(t1)? == 1767225600
+    let t2 = der_parse(unhex("180f32303236303130313030303030305a")?)?
+    assert der_time_unix(t2)? == 1767225600
+    let t3 = der_parse(unhex("170d3439313233313233353935395a")?)?
+    assert der_time_unix(t3)? == 2524607999
+    let t4 = der_parse(unhex("170d3530303130313030303030305a")?)?
+    let before_epoch = try { let _ = der_time_unix(t4)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert before_epoch
+    let bad = der_parse(unhex("170d3236313330313030303030305a")?)?
+    let bad_month = try { let _ = der_time_unix(bad)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert bad_month
+}
+
+test "der rejects malformed encodings" {
+    let trailing = try { let _ = der_parse(unhex("3000ff")?)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert trailing
+    let truncated = try { let _ = der_parse(unhex("30050201")?)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert truncated
+    let too_long = try { let _ = der_parse(unhex("3005")?)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert too_long
+    let indefinite = try { let _ = der_parse(unhex("30800000")?)?; false } catch { Error.Unsupported { .. } => true, Error.Invalid { .. } => false, Error.Authentication => false }
+    assert indefinite
+    let high_tag = try { let _ = der_parse(unhex("1f0100")?)?; false } catch { Error.Unsupported { .. } => true, Error.Invalid { .. } => false, Error.Authentication => false }
+    assert high_tag
+}

@@ -1,5 +1,19 @@
 namespace tls
 
+// Fixture PKI from Blood pkg/tls v0.0.25 tests: Ed25519 and P-256 roots/leaves with SAN
+// example.test, valid 2026-12-10 .. 2036-12-07.
+priv const TEST_LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const TEST_ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const TEST_KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+priv const TEST_P256_LEAF: str = "3082018a30820130a003020102021437ec303eb65dd370c749d750b0509263d15f475a300a06082a8648ce3d04030230233121301f06035504030c18426c6f6f6420544c532050323536205465737420526f6f74301e170d3236313231303036313730305a170d3336313230373036313730305a30173115301306035504030c0c6578616d706c652e746573743059301306072a8648ce3d020106082a8648ce3d030107034200042b476e6fd97910b3ee7a4d2db6c089025f8b593691a9e20fd0fa3adf456eacc438df0ffcb9efaa405562f1644de1a32bf61f16d18b4414fbe2d9c665d6ab5811a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d0403020348003045022100971b7a0bfaf2a602ac155338c361dfd390c6976095bb5baaff4aa8931bb522ea0220384b76857bc5b598d0e0dc5c4d029d7eda2b308004ea074127dc7e89d1bf2bb4"
+priv const TEST_P256_ROOT: str = "3082018a30820130a003020102021465fddcfc206922fa4e087ba8034a3a29a17af7f0300a06082a8648ce3d04030230233121301f06035504030c18426c6f6f6420544c532050323536205465737420526f6f74301e170d3236313231303036313730305a170d3336313230373036313730305a30233121301f06035504030c18426c6f6f6420544c532050323536205465737420526f6f743059301306072a8648ce3d020106082a8648ce3d03010703420004009f276be367fe99c8d7c8163140bb7f4f7b1f1f17dd5009beed6f6439a4b779805da9371bd71947120ac29eb95e7b5f1a1fe9d6c0a390335e89b041caa0d78fa3423040301d0603551d0e0416041468014b063b4347c956428b1212e4515f598a3bde300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a8648ce3d0403020348003045022100a64b2b1a7d2324688e19cebb7a06ea45dca9f58f464a9745fd472d2f8800e3a50220795b51a8e5c706f8188d4c467602e15cb992ba4b607baf58047b475256c34ccc"
+priv const TEST_P256_KEY: str = "af5b7ef2d7289b5bd77e79accf831a190aee3354c6ad19b83388bfd4556e9d6f"
+priv const TEST_SERVER_SEED: str = "86016c5fb70e34a0e75cfc39bb10a1f6790466a7926d9867f13e47a2eb8a4556"
+
+priv const TEST_NOW: i64 = 1800000000
+priv const TEST_EXPIRED_NOW: i64 = 2200000000
+priv const TEST_FUTURE_NOW: i64 = 1600000000
+
 test "record detection" {
     assert is_tls_record(b"\x16\x03\x01\x00\x05")
     assert is_tls_record(b"\x17\x03\x03\x00")
@@ -23,4 +37,685 @@ test "client hello prefix is a tls handshake record" {
     assert hello[5] == 0x01
     assert is_tls_record(hello)
     assert default_config("example.com").verify
+}
+
+test "hostname matching covers wildcard and TLD edge cases" {
+    assert certificate_matches_host("www.example.com", "www.example.com")
+    assert certificate_matches_host("www.example.com", "WWW.EXAMPLE.COM")
+    assert !certificate_matches_host("www.example.com", "example.com")
+    assert certificate_matches_host("*.example.com", "a.example.com")
+    assert !certificate_matches_host("*.example.com", "a.b.example.com")
+    assert !certificate_matches_host("*.com", "example.com")
+    assert !certificate_matches_host("www.*.example.com", "www.a.example.com")
+    assert certificate_matches_host("  example.com  ", "example.com")
+    assert certificate_matches_host("*.example.com", "A.Example.Com")
+}
+
+test "cipher suite code points and names" {
+    let a128 = CipherSuite.Aes128GcmSha256
+    let a256 = CipherSuite.Aes256GcmSha384
+    let chacha = CipherSuite.ChaCha20Poly1305Sha256
+    let unknown = CipherSuite.Unknown
+    assert a128.iana_code() == 0x1301
+    assert a256.iana_code() == 0x1302
+    assert chacha.iana_code() == 0x1303
+    assert unknown.iana_code() == 0
+    assert a128.name() == "TLS_AES_128_GCM_SHA256"
+    assert a256.name() == "TLS_AES_256_GCM_SHA384"
+    assert chacha.name() == "TLS_CHACHA20_POLY1305_SHA256"
+    let v13 = Version.Tls13
+    assert v13.name() == "TLS 1.3"
+    let cfg = default_config("example.com")
+    assert cfg.alpn.len() == 1 && cfg.alpn[0] == ALPN_HTTP11 && cfg.verify
+}
+
+priv fn hex(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+priv fn hex32(s: str) -> [u8; 32] {
+    let v = hex(s)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn test_seed(tag: u8) -> Vec<u8> {
+    Vec.filled<u8>(32, tag)
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if haystack.len() < needle.len() { return false }
+    let last = haystack.len() - needle.len()
+    for start in 0..last + 1 {
+        let hit = true
+        for j in 0..needle.len() {
+            if haystack[start + j] != needle[j] {
+                hit = false
+            }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn roots_for(root_hex: str) -> RootStore fails { Error } {
+    let store = RootStore.empty()
+    let der = hex(root_hex)
+    RootStore.insert_der(mut store, der.view_of())?
+    store
+}
+
+priv fn make_identity(identity: u8) -> btls.ServerIdentity fails { btls.ServerConfigError } {
+    if identity == 1 {
+        let key = btls.ServerKey.p256(hex32(TEST_P256_KEY))?
+        btls.ServerIdentity { chain: [hex(TEST_P256_LEAF)], key, names: ["example.test"] }
+    } else {
+        btls.ServerIdentity { chain: [hex(TEST_LEAF)], key: btls.ServerKey.ed25519(hex32(TEST_KEY)), names: ["example.test"] }
+    }
+}
+
+priv fn make_server(identity: u8, suite: Option<btls.CipherSuite>) -> btls.TlsServer fails { btls.ServerConfigError } {
+    let id = make_identity(identity)?
+    let identities: Vec<btls.ServerIdentity> = []
+    identities.push(move id)
+    let suites: Vec<btls.CipherSuite> = []
+    match suite {
+        .Some(s) => suites.push(s),
+        .None => (),
+    }
+    btls.TlsServer.from_config(btls.ServerConfig {
+        identities: move identities,
+        fallback: .Some(0),
+        alpn: [ALPN_HTTP11].to_vec(),
+        suites,
+        groups: [],
+    })?
+}
+
+priv fn make_test_server(identity: u8, suite: Option<btls.CipherSuite>) -> btls.TlsServer fails { Error } {
+    try {
+        make_server(identity, suite)?
+    } catch {
+        _ => fail .Unsupported { what: "test server configuration failed" }
+    }
+}
+
+priv struct Pair {
+    client: TlsClient,
+    server: btls.Session,
+}
+
+priv fn pair_up(config: ClientConfig, move roots: RootStore, seed: [u8], suite: Option<btls.CipherSuite>, identity: u8, now_unix: i64) -> Pair fails { Error } {
+    pair_up_chunked(config, move roots, seed, suite, identity, now_unix, 0)?
+}
+
+priv fn pair_up_chunked(config: ClientConfig, move roots: RootStore, seed: [u8], suite: Option<btls.CipherSuite>, identity: u8, now_unix: i64, chunk: u64) -> Pair fails { Error } {
+    let listener = try { make_server(identity, suite)? } catch {
+        _ => fail .Unsupported { what: "test server configuration failed" }
+    }
+    let server_hs = listener.handshake(hex32(TEST_SERVER_SEED))
+    listener.close()
+    let client = try { TlsClient.start(config, move roots, seed, now_unix)? } catch {
+        e => {
+            let _ = server_hs.abort()
+            fail e
+        }
+    }
+    let hello = client.take_output()
+    let srx = std.bytes.Bytes.new()
+    let stx = std.bytes.Bytes.new()
+    srx.push_bytes(hello.view_of())
+    let sp = try { server_hs.step(mut srx, mut stx)? } catch {
+        _ => {
+            client.abort()
+            fail .Protocol { reason: "test server rejected ClientHello" }
+        }
+    }
+    let server_wait = match sp {
+        btls.ServerProgress.NeedMore { hs } => hs,
+        btls.ServerProgress.Established { session, peer: _ } => {
+            session.abort()
+            client.abort()
+            fail .Protocol { reason: "test server established early" }
+        },
+    }
+    let client_flight: Vec<u8> = []
+    if chunk == 0 {
+        client_flight = try { client.feed(stx.view_of())? } catch {
+            e => {
+                let _ = server_wait.abort()
+                client.abort()
+                fail e
+            }
+        }
+    } else {
+        let view = stx.view_of()
+        let at: u64 = 0
+        while at < view.len() {
+            let end: u64 = if at + chunk < view.len() { at + chunk } else { view.len() }
+            let part = try { client.feed(view[at..end])? } catch {
+                e => {
+                    let _ = server_wait.abort()
+                    client.abort()
+                    fail e
+                }
+            }
+            for b in part {
+                client_flight.push(b)
+            }
+            at = end
+        }
+    }
+    srx.clear()
+    stx.clear()
+    srx.push_bytes(client_flight.view_of())
+    let sp2 = try { server_wait.step(mut srx, mut stx)? } catch {
+        _ => {
+            client.abort()
+            fail .Protocol { reason: "test server rejected client flight" }
+        }
+    }
+    match sp2 {
+        btls.ServerProgress.NeedMore { hs } => {
+            let _ = hs.abort()
+            client.abort()
+            fail .Protocol { reason: "test server still waiting after client flight" }
+        },
+        btls.ServerProgress.Established { session, peer: _ } => {
+            if stx.len() > 0 {
+                let extra = try { client.feed(stx.view_of())? } catch {
+                    e => {
+                        session.abort()
+                        client.abort()
+                        fail e
+                    }
+                }
+                let _ = extra
+            }
+            Pair { client, server: session }
+        },
+    }
+}
+
+priv fn srv_seal(mut s: btls.Session, data: [u8], mut tx: std.bytes.Bytes) fails { Error } {
+    tx.reserve(btls.sealed_len(data.len()))
+    match s.seal(data, mut tx) {
+        .Ok(_) => (),
+        .Err(_) => fail .Protocol { reason: "test server seal failed" },
+    }
+}
+
+priv fn srv_open(mut s: btls.Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> btls.Opened fails { Error } {
+    let opened = try { s.open(mut rx, mut plain, mut tx)? } catch {
+        _ => fail .Protocol { reason: "test server open failed" }
+    }
+    opened
+}
+
+priv fn drain_client_close(bye: [u8], mut server: btls.Session) fails { Error } {
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    rx.push_bytes(bye)
+    let opened = srv_open(mut server, mut rx, mut plain, mut tx)?
+    assert opened is btls.Opened.PeerClosed
+    server.close_notify_in_place(mut tx)
+}
+
+test "tls 1.3 handshake with SNI, ALPN and record roundtrip" {
+    let cfg = ClientConfig { server_name: "example.test", alpn: [ALPN_HTTP11].to_vec(), verify: true }
+    let pair = pair_up(cfg, roots_for(TEST_ROOT)?, test_seed(1), .None, 0, TEST_NOW)?
+    let Pair { client, server } = pair
+    defer client.abort()
+    defer server.abort()
+    assert client.is_established()
+    assert client.is_alive()
+    assert !client.peer_closed()
+    let info = client.info()
+    let info_ok = match info {
+        .Some(i) => {
+            let alpn_ok = match i.alpn {
+                .Some(p) => p == ALPN_HTTP11,
+                .None => false,
+            }
+            i.version == Version.Tls13 && i.suite == CipherSuite.Aes128GcmSha256 && alpn_ok && i.server_name == "example.test" && i.chain_len == 1 && i.not_after_unix > TEST_NOW
+        },
+        .None => false,
+    }
+    assert info_ok
+    let alpn_match = match client.alpn() {
+        .Some(p) => p == ALPN_HTTP11,
+        .None => false,
+    }
+    assert alpn_match
+    let req = b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"
+    let wire = client.write(req)?
+    assert wire.len() > 22
+    assert wire[0] == 0x17 && wire[1] == 3 && wire[2] == 3
+    let srx = std.bytes.Bytes.new()
+    let splain = std.bytes.Bytes.new()
+    let stx = std.bytes.Bytes.new()
+    srx.push_bytes(wire.view_of())
+    let opened = srv_open(mut server, mut srx, mut splain, mut stx)?
+    assert opened is btls.Opened.Data
+    assert bytes_eq(splain.view_of(), req)
+    let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    let sealed = std.bytes.Bytes.new()
+    srv_seal(mut server, resp, mut sealed)?
+    let out = client.feed(sealed.view_of())?
+    assert out.is_empty()
+    assert bytes_eq(client.take_plaintext().view_of(), resp)
+    let close_rec = client.close()
+    assert close_rec.len() > 5 && close_rec[0] == 0x17 && close_rec[1] == 3 && close_rec[2] == 3
+    drain_client_close(close_rec.view_of(), mut server)?
+}
+
+test "all three RFC 8446 cipher suites negotiate and roundtrip" {
+    let want: [btls.CipherSuite; 3] = [btls.CipherSuite.Aes128GcmSha256, btls.CipherSuite.Aes256GcmSha384, btls.CipherSuite.ChaCha20Poly1305Sha256]
+    let expected: [CipherSuite; 3] = [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384, CipherSuite.ChaCha20Poly1305Sha256]
+    for i in 0..want.len() {
+        let pair = pair_up(default_config("example.test"), roots_for(TEST_ROOT)?, test_seed((i + 10).to_u8()), .Some(want[i]), 0, TEST_NOW)?
+        let Pair { client, server } = pair
+    defer client.abort()
+    defer server.abort()
+        let suite_ok = match client.info() {
+            .Some(info) => info.suite == expected[i],
+            .None => false,
+        }
+        assert suite_ok
+        let wire = client.write(b"ping")?
+        let srx = std.bytes.Bytes.new()
+        let splain = std.bytes.Bytes.new()
+        let stx = std.bytes.Bytes.new()
+        srx.push_bytes(wire.view_of())
+        let opened = srv_open(mut server, mut srx, mut splain, mut stx)?
+        assert opened is btls.Opened.Data
+        assert bytes_eq(splain.view_of(), b"ping")
+        let sealed = std.bytes.Bytes.new()
+        srv_seal(mut server, b"pong", mut sealed)?
+        let out = client.feed(sealed.view_of())?
+        assert out.is_empty()
+        assert bytes_eq(client.take_plaintext().view_of(), b"pong")
+        let bye = client.close()
+        assert bye.len() > 5 && bye[0] == 0x17 && bye[1] == 3 && bye[2] == 3
+        drain_client_close(bye.view_of(), mut server)?
+    }
+}
+
+test "p256 server identity validates and negotiates" {
+    let cfg = ClientConfig { server_name: "example.test", alpn: [ALPN_HTTP11].to_vec(), verify: true }
+    let pair = pair_up(cfg, roots_for(TEST_P256_ROOT)?, test_seed(2), .None, 1, TEST_NOW)?
+    let Pair { client, server } = pair
+    defer client.abort()
+    defer server.abort()
+    assert client.is_established()
+    let ok = match client.info() {
+        .Some(info) => info.chain_len == 1 && info.not_after_unix > TEST_NOW,
+        .None => false,
+    }
+    assert ok
+    let bye = client.close()
+    assert bye.len() > 5 && bye[0] == 0x17 && bye[1] == 3 && bye[2] == 3
+    drain_client_close(bye.view_of(), mut server)?
+}
+
+test "client hello carries SNI and ALPN and handshake survives one-byte segments" {
+    let pair = pair_up_chunked(default_config("example.test"), roots_for(TEST_ROOT)?, test_seed(6), .None, 0, TEST_NOW, 1)?
+    let Pair { client, server } = pair
+    defer client.abort()
+    defer server.abort()
+    assert client.is_established()
+    let bye = client.close()
+    drain_client_close(bye.view_of(), mut server)?
+    let probe = TlsClient.start(default_config("example.test"), roots_for(TEST_ROOT)?, test_seed(16), TEST_NOW)?
+    defer probe.abort()
+    let hello = probe.take_output()
+    assert hello.len() > 60
+    assert hello[0] == 0x16 && hello[1] == 3 && hello[2] == 1
+    assert hello[5] == 0x01
+    assert contains_bytes(hello.view_of(), b"example.test")
+    assert contains_bytes(hello.view_of(), b"http/1.1")
+}
+
+test "chunked server records reassemble byte by byte" {
+    let pair = pair_up(default_config("example.test"), roots_for(TEST_ROOT)?, test_seed(17), .None, 0, TEST_NOW)?
+    let Pair { client, server } = pair
+    defer client.abort()
+    defer server.abort()
+    let resp = b"chunked response body that arrives one byte at a time"
+    let sealed = std.bytes.Bytes.new()
+    srv_seal(mut server, resp, mut sealed)?
+    let view = sealed.view_of()
+    for i in 0..view.len() {
+        let out = client.feed(view[i..i + 1])?
+        assert out.is_empty()
+        if i + 1 < view.len() { assert !client.has_plaintext() }
+    }
+    assert bytes_eq(client.take_plaintext().view_of(), resp)
+    let bye = client.close()
+    drain_client_close(bye.view_of(), mut server)?
+}
+
+test "large write spans records and reassembles on the server" {
+    let pair = pair_up(default_config("example.test"), roots_for(TEST_ROOT)?, test_seed(18), .None, 0, TEST_NOW)?
+    let Pair { client, server } = pair
+    defer client.abort()
+    defer server.abort()
+    let payload: Vec<u8> = []
+    for i in 0..40000 {
+        payload.push((i % 251).to_u8())
+    }
+    let wire = client.write(payload.view_of())?
+    assert wire.len() > payload.len()
+    let srx = std.bytes.Bytes.new()
+    let splain = std.bytes.Bytes.new()
+    let stx = std.bytes.Bytes.new()
+    srx.push_bytes(wire.view_of())
+    let records: u64 = 0
+    while splain.len() < payload.len() {
+        let opened = srv_open(mut server, mut srx, mut splain, mut stx)?
+        assert opened is btls.Opened.Data
+        records += 1
+        if records > 10 { assert false }
+    }
+    assert records >= 3
+    assert bytes_eq(splain.view_of(), payload.view_of())
+    let bye = client.close()
+    drain_client_close(bye.view_of(), mut server)?
+}
+
+test "certificate validation failures are distinct from protocol errors" {
+    let wrong_host = ClientConfig { server_name: "other.test", alpn: [ALPN_HTTP11].to_vec(), verify: true }
+    let err1: Option<Error> = try {
+        let p = pair_up(wrong_host, roots_for(TEST_ROOT)?, test_seed(3), .None, 0, TEST_NOW)?
+        let Pair { client, server } = p
+        client.abort()
+        server.abort()
+        .None
+    } catch { e => .Some(e) }
+    let host_ok = match err1 {
+        .Some(e) => {
+            let reason_ok = match e {
+                .CertificateInvalid { reason } => reason == "certificate hostname mismatch",
+                _ => false,
+            }
+            reason_ok && e.is_certificate() && !e.is_protocol() && e.category() == ErrorCategory.Certificate
+        },
+        .None => false,
+    }
+    assert host_ok
+    let err2: Option<Error> = try {
+        let p = pair_up(default_config("example.test"), roots_for(TEST_P256_ROOT)?, test_seed(4), .None, 0, TEST_NOW)?
+        let Pair { client, server } = p
+        client.abort()
+        server.abort()
+        .None
+    } catch { e => .Some(e) }
+    let issuer_ok = match err2 {
+        .Some(e) => match e {
+            .CertificateInvalid { reason } => reason == "unknown certificate issuer",
+            _ => false,
+        },
+        .None => false,
+    }
+    assert issuer_ok
+    let err3: Option<Error> = try {
+        let p = pair_up(default_config("example.test"), roots_for(TEST_ROOT)?, test_seed(5), .None, 0, TEST_EXPIRED_NOW)?
+        let Pair { client, server } = p
+        client.abort()
+        server.abort()
+        .None
+    } catch { e => .Some(e) }
+    let expired_ok = match err3 {
+        .Some(e) => match e {
+            .CertificateInvalid { reason } => reason == "certificate expired",
+            _ => false,
+        },
+        .None => false,
+    }
+    assert expired_ok
+    let err4: Option<Error> = try {
+        let p = pair_up(default_config("example.test"), roots_for(TEST_ROOT)?, test_seed(6), .None, 0, TEST_FUTURE_NOW)?
+        let Pair { client, server } = p
+        client.abort()
+        server.abort()
+        .None
+    } catch { e => .Some(e) }
+    let future_ok = match err4 {
+        .Some(e) => match e {
+            .CertificateInvalid { reason } => reason == "certificate not yet valid",
+            _ => false,
+        },
+        .None => false,
+    }
+    assert future_ok
+    let err5: Option<Error> = try {
+        let p = pair_up(default_config("example.test"), RootStore.empty(), test_seed(7), .None, 0, TEST_NOW)?
+        let Pair { client, server } = p
+        client.abort()
+        server.abort()
+        .None
+    } catch { e => .Some(e) }
+    let empty_ok = match err5 {
+        .Some(e) => e.is_certificate() && e.category() == ErrorCategory.Certificate,
+        .None => false,
+    }
+    assert empty_ok
+}
+
+test "garbage server input fails with protocol error, not certificate error" {
+    let client = TlsClient.start(default_config("example.test"), roots_for(TEST_ROOT)?, test_seed(8), TEST_NOW)?
+    defer client.abort()
+    let hello = client.take_output()
+    assert hello.len() > 40 && hello[0] == 0x16 && hello[5] == 0x01
+    assert contains_bytes(hello.view_of(), b"example.test")
+    let err: Option<Error> = try {
+        let _ = client.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?
+        .None
+    } catch { e => .Some(e) }
+    let ok = match err {
+        .Some(e) => e.is_protocol() && !e.is_certificate() && e.category() == ErrorCategory.Protocol,
+        .None => false,
+    }
+    assert ok
+}
+
+test "tampered application record fails closed with bad_record_mac" {
+    let pair = pair_up(default_config("example.test"), roots_for(TEST_ROOT)?, test_seed(9), .None, 0, TEST_NOW)?
+    let Pair { client, server } = pair
+    defer client.abort()
+    defer server.abort()
+    let sealed = std.bytes.Bytes.new()
+    srv_seal(mut server, b"secret payload", mut sealed)?
+    let tampered = sealed.view_of().to_vec()
+    tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 0x01
+    let err: Option<Error> = try {
+        let _ = client.feed(tampered.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    let ok = match err {
+        .Some(e) => {
+            let reason_ok = match e {
+                .Protocol { reason } => reason == "bad_record_mac",
+                _ => false,
+            }
+            reason_ok && e.is_protocol() && !e.is_certificate() && e.category() == ErrorCategory.Protocol
+        },
+        .None => false,
+    }
+    assert ok
+    assert !client.is_alive()
+    assert client.take_plaintext().is_empty()
+}
+
+test "write before handshake fails NotConnected and close aborts pending handshake" {
+    let client = TlsClient.start(default_config("example.test"), roots_for(TEST_ROOT)?, test_seed(11), TEST_NOW)?
+    defer client.abort()
+    assert !client.is_established()
+    assert !client.is_alive()
+    let err: Option<Error> = try {
+        let _ = client.write(b"early")?
+        .None
+    } catch { e => .Some(e) }
+    let ok = match err {
+        .Some(e) => e == .NotConnected && e.category() == ErrorCategory.NotConnected,
+        .None => false,
+    }
+    assert ok
+    let bye = client.close()
+    assert bye.is_empty()
+}
+
+test "peer close_notify marks the session closed" {
+    let pair = pair_up(default_config("example.test"), roots_for(TEST_ROOT)?, test_seed(12), .None, 0, TEST_NOW)?
+    let Pair { client, server } = pair
+    defer client.abort()
+    defer server.abort()
+    let sbye = std.bytes.Bytes.new()
+    server.close_notify_in_place(mut sbye)
+    assert sbye.len() > 5 && sbye.view_of()[0] == 0x17 && sbye.view_of()[1] == 3 && sbye.view_of()[2] == 3
+    let out = client.feed(sbye.view_of())?
+    assert out.is_empty()
+    assert client.peer_closed()
+    let bye = client.close()
+    assert bye.len() > 5 && bye[0] == 0x17 && bye[1] == 3 && bye[2] == 3
+}
+
+test "invalid configuration is rejected before any handshake bytes" {
+    let no_verify = ClientConfig { server_name: "example.test", alpn: [ALPN_HTTP11].to_vec(), verify: false }
+    let e1: Option<Error> = try {
+        let c = TlsClient.start(no_verify, roots_for(TEST_ROOT)?, test_seed(13), TEST_NOW)?
+        c.abort()
+        .None
+    } catch { e => .Some(e) }
+    let ok1 = match e1 {
+        .Some(e) => e.category() == ErrorCategory.Config,
+        .None => false,
+    }
+    assert ok1
+    let short_seed = Vec.filled<u8>(31, 1)
+    let e2: Option<Error> = try {
+        let c = TlsClient.start(default_config("example.test"), roots_for(TEST_ROOT)?, short_seed.view_of(), TEST_NOW)?
+        c.abort()
+        .None
+    } catch { e => .Some(e) }
+    let ok2 = match e2 {
+        .Some(e) => e.category() == ErrorCategory.Config,
+        .None => false,
+    }
+    assert ok2
+    let e3: Option<Error> = try {
+        let c = TlsClient.start(default_config("bad host name"), roots_for(TEST_ROOT)?, test_seed(14), TEST_NOW)?
+        c.abort()
+        .None
+    } catch { e => .Some(e) }
+    let ok3 = match e3 {
+        .Some(e) => e.category() == ErrorCategory.Config,
+        .None => false,
+    }
+    assert ok3
+    let bad_alpn = ClientConfig { server_name: "example.test", alpn: [""].to_vec(), verify: true }
+    let e4: Option<Error> = try {
+        let c = TlsClient.start(bad_alpn, roots_for(TEST_ROOT)?, test_seed(15), TEST_NOW)?
+        c.abort()
+        .None
+    } catch { e => .Some(e) }
+    let ok4 = match e4 {
+        .Some(e) => e.category() == ErrorCategory.Config,
+        .None => false,
+    }
+    assert ok4
+}
+
+test "trust anchors load from PEM and invalid DER is rejected" {
+    let der = hex(TEST_ROOT)
+    let b64 = std.enc.base64_str(der.view_of(), std.enc.Base64.Standard)
+    let pem = "-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n"
+    let pem_bytes = std.bytes.of_str(pem)
+    let store = RootStore.from_pem(pem_bytes.view_of())?
+    assert store.len() == 1
+    let pair = pair_up(default_config("example.test"), move store, test_seed(19), .None, 0, TEST_NOW)?
+    let Pair { client, server } = pair
+    defer client.abort()
+    defer server.abort()
+    assert client.is_established()
+    let bye = client.close()
+    drain_client_close(bye.view_of(), mut server)?
+    let bad = RootStore.empty()
+    let err: Option<Error> = try {
+        RootStore.insert_der(mut bad, b"\x30\x00")?
+        .None
+    } catch { e => .Some(e) }
+    let ok = match err {
+        .Some(e) => e.is_certificate() && e.category() == ErrorCategory.Certificate,
+        .None => false,
+    }
+    assert ok
+    assert bad.len() == 0
+}
+
+test "system trust store loads anchors" {
+    provide { std.sys.Host } {
+        let roots = RootStore.system()?
+        assert roots.len() > 0
+    }
+}
+
+test "alpn mismatch is rejected with no_application_protocol alert" {
+    let listener = make_test_server(0, .None)?
+    let server_hs = listener.handshake(hex32(TEST_SERVER_SEED))
+    listener.close()
+    let cfg = ClientConfig { server_name: "example.test", alpn: ["h2"].to_vec(), verify: true }
+    let client = try { TlsClient.start(cfg, roots_for(TEST_ROOT)?, test_seed(20), TEST_NOW)? } catch {
+        e => {
+            let _ = server_hs.abort()
+            fail e
+        }
+    }
+    defer client.abort()
+    let hello = client.take_output()
+    let srx = std.bytes.Bytes.new()
+    let stx = std.bytes.Bytes.new()
+    srx.push_bytes(hello.view_of())
+    let rejected: Option<btls.Error> = try {
+        match server_hs.step(mut srx, mut stx)? {
+            btls.ServerProgress.NeedMore { hs } => {
+                let _ = hs.abort()
+                .None
+            },
+            btls.ServerProgress.Established { session, peer: _ } => {
+                session.abort()
+                .None
+            },
+        }
+    } catch { e => .Some(e) }
+    assert rejected.is_some()
+    assert stx.len() > 0
+    let err: Option<Error> = try {
+        let _ = client.feed(stx.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    let ok = match err {
+        .Some(e) => {
+            let alert_ok = match e {
+                .Alert { description, reason } => description == 120 && reason == "no_application_protocol",
+                _ => false,
+            }
+            alert_ok && e.category() == ErrorCategory.Alert && e.is_protocol() && !e.is_certificate()
+        },
+        .None => false,
+    }
+    assert ok
 }

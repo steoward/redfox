@@ -1,5 +1,12 @@
 Package {
     name: "tls"
     version: "0.1.0"
-    deps: [Dep { name: "core" }, Dep { name: "crypto" }, Dep { name: "unicode" }]
+    caps: [.Fs, .Net, .Clock, .Random]
+    test_caps: [.Fs, .Net, .Clock, .Random]
+    deps: [
+        Dep { name: "core" },
+        Dep { name: "crypto" },
+        Dep { name: "unicode" },
+        Dep { name: "btls", caps: [.Fs] },
+    ]
 }

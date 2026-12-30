@@ -1,0 +1,55 @@
+namespace textcodec
+
+/// WHATWG single-byte decoder (§9.1): ASCII bytes map to themselves, bytes
+/// 0x80..0xFF go through the encoding's 128-entry index (0 = unmapped -> U+FFFD).
+priv fn decode_single_byte(bytes: [u8], table: [u16; 128]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if b < 0x80 {
+            out.push_byte(b)
+        } else {
+            let cp = table[(b - 0x80).to_u64()].to_u32()
+            if cp == 0 {
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            } else {
+                unicode.encode_codepoint(mut out, cp)
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Dispatches the legacy single-byte encodings to their WHATWG index tables.
+/// ISO-8859-8-I shares the ISO-8859-8 index.
+priv fn decode_single_byte_encoding(bytes: [u8], enc: Encoding) -> str {
+    match enc {
+        .Ibm866 => decode_single_byte(bytes, SB_IBM866),
+        .Iso8859_2 => decode_single_byte(bytes, SB_ISO_8859_2),
+        .Iso8859_3 => decode_single_byte(bytes, SB_ISO_8859_3),
+        .Iso8859_4 => decode_single_byte(bytes, SB_ISO_8859_4),
+        .Iso8859_5 => decode_single_byte(bytes, SB_ISO_8859_5),
+        .Iso8859_6 => decode_single_byte(bytes, SB_ISO_8859_6),
+        .Iso8859_7 => decode_single_byte(bytes, SB_ISO_8859_7),
+        .Iso8859_8 | .Iso8859_8I => decode_single_byte(bytes, SB_ISO_8859_8),
+        .Iso8859_10 => decode_single_byte(bytes, SB_ISO_8859_10),
+        .Iso8859_13 => decode_single_byte(bytes, SB_ISO_8859_13),
+        .Iso8859_14 => decode_single_byte(bytes, SB_ISO_8859_14),
+        .Iso8859_15 => decode_single_byte(bytes, SB_ISO_8859_15),
+        .Iso8859_16 => decode_single_byte(bytes, SB_ISO_8859_16),
+        .Koi8R => decode_single_byte(bytes, SB_KOI8_R),
+        .Koi8U => decode_single_byte(bytes, SB_KOI8_U),
+        .Macintosh => decode_single_byte(bytes, SB_MACINTOSH),
+        .Windows874 => decode_single_byte(bytes, SB_WINDOWS_874),
+        .Windows1250 => decode_single_byte(bytes, SB_WINDOWS_1250),
+        .Windows1251 => decode_single_byte(bytes, SB_WINDOWS_1251),
+        .Windows1252 => decode_single_byte(bytes, SB_WINDOWS_1252),
+        .Windows1253 => decode_single_byte(bytes, SB_WINDOWS_1253),
+        .Windows1254 => decode_single_byte(bytes, SB_WINDOWS_1254),
+        .Windows1255 => decode_single_byte(bytes, SB_WINDOWS_1255),
+        .Windows1256 => decode_single_byte(bytes, SB_WINDOWS_1256),
+        .Windows1257 => decode_single_byte(bytes, SB_WINDOWS_1257),
+        .Windows1258 => decode_single_byte(bytes, SB_WINDOWS_1258),
+        .XMacCyrillic => decode_single_byte(bytes, SB_X_MAC_CYRILLIC),
+        _ => decode_latin1(bytes),
+    }
+}

@@ -1,0 +1,516 @@
+namespace textcodec
+
+/// Index gb18030 ranges code point (Encoding Standard §5): maps a 4-byte GB18030
+/// pointer to a code point, or 0 when the pointer is outside the ranges (null).
+priv fn gb18030_range_codepoint(pointer: u64) -> u32 {
+    if (pointer > 39419 && pointer < 189000) || pointer > 1237575 {
+        return 0
+    }
+    if pointer == 7457 {
+        return 0xE7C7
+    }
+    let lo: u64 = 0
+    let hi: u64 = 207
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if GB18030_RANGE_POINTERS[mid].to_u64() <= pointer {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let base = GB18030_RANGE_POINTERS[lo].to_u64()
+    let cp = GB18030_RANGE_CODEPOINTS[lo].to_u64()
+    (cp + (pointer - base)).to_u32()
+}
+
+/// WHATWG gb18030 decoder (§10.2.1), shared by the GBK and gb18030 encodings.
+/// 0x80 decodes to U+20AC; 2-byte sequences use index gb18030; 4-byte sequences
+/// use index gb18030 ranges. Restored bytes are replayed from `pending`.
+priv fn decode_gb18030(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = Vec.new<u8>()
+    let first: u8 = 0
+    let second: u8 = 0
+    let third: u8 = 0
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n || pending.len() > 0 {
+        let b: u8 = 0
+        if pending.len() > 0 {
+            b = pending.pop() ?? 0
+        } else {
+            b = bytes[i]
+            i += 1
+        }
+        if third != 0 {
+            if b >= 0x30 && b <= 0x39 {
+                let pointer = (first.to_u64() - 0x81) * 12600 + (second.to_u64() - 0x30) * 1260 + (third.to_u64() - 0x81) * 10 + (b.to_u64() - 0x30)
+                let cp = gb18030_range_codepoint(pointer)
+                first = 0
+                second = 0
+                third = 0
+                if cp == 0 {
+                    unicode.encode_codepoint(mut out, 0xFFFD)
+                } else {
+                    unicode.encode_codepoint(mut out, cp)
+                }
+            } else {
+                pending.push(b)
+                pending.push(third)
+                pending.push(second)
+                first = 0
+                second = 0
+                third = 0
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            }
+        } else if second != 0 {
+            if b >= 0x81 && b <= 0xFE {
+                third = b
+            } else {
+                pending.push(b)
+                pending.push(second)
+                first = 0
+                second = 0
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            }
+        } else if first != 0 {
+            if b >= 0x30 && b <= 0x39 {
+                second = b
+            } else {
+                let lead = first
+                first = 0
+                let cp: u32 = 0
+                if (b >= 0x40 && b <= 0x7E) || (b >= 0x80 && b <= 0xFE) {
+                    let offset: u64 = if b < 0x7F { 0x40 } else { 0x41 }
+                    let pointer = (lead.to_u64() - 0x81) * 190 + (b.to_u64() - offset)
+                    if pointer < 23940 {
+                        cp = GB18030[pointer].to_u32()
+                    }
+                }
+                if cp != 0 {
+                    unicode.encode_codepoint(mut out, cp)
+                } else {
+                    if b < 0x80 {
+                        pending.push(b)
+                    }
+                    unicode.encode_codepoint(mut out, 0xFFFD)
+                }
+            }
+        } else if b < 0x80 {
+            out.push_byte(b)
+        } else if b == 0x80 {
+            unicode.encode_codepoint(mut out, 0x20AC)
+        } else if b >= 0x81 && b <= 0xFE {
+            first = b
+        } else {
+            unicode.encode_codepoint(mut out, 0xFFFD)
+        }
+    }
+    if first != 0 || second != 0 || third != 0 {
+        unicode.encode_codepoint(mut out, 0xFFFD)
+    }
+    out.to_str() ?? ""
+}
+
+/// WHATWG Big5 decoder (§11.1.1), including the four two-code-point pointers
+/// (1133/1135/1164/1166) and supplementary-plane mappings from index Big5.
+priv fn decode_big5(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = Vec.new<u8>()
+    let lead: u8 = 0
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n || pending.len() > 0 {
+        let b: u8 = 0
+        if pending.len() > 0 {
+            b = pending.pop() ?? 0
+        } else {
+            b = bytes[i]
+            i += 1
+        }
+        if lead != 0 {
+            let l = lead
+            lead = 0
+            let valid = false
+            let pointer: u64 = 0
+            if (b >= 0x40 && b <= 0x7E) || (b >= 0xA1 && b <= 0xFE) {
+                let offset: u64 = if b < 0x7F { 0x40 } else { 0x62 }
+                pointer = (l.to_u64() - 0x81) * 157 + (b.to_u64() - offset)
+                valid = true
+            }
+            let handled = false
+            if valid {
+                if pointer == 1133 {
+                    unicode.encode_codepoint(mut out, 0x00CA)
+                    unicode.encode_codepoint(mut out, 0x0304)
+                    handled = true
+                } else if pointer == 1135 {
+                    unicode.encode_codepoint(mut out, 0x00CA)
+                    unicode.encode_codepoint(mut out, 0x030C)
+                    handled = true
+                } else if pointer == 1164 {
+                    unicode.encode_codepoint(mut out, 0x00EA)
+                    unicode.encode_codepoint(mut out, 0x0304)
+                    handled = true
+                } else if pointer == 1166 {
+                    unicode.encode_codepoint(mut out, 0x00EA)
+                    unicode.encode_codepoint(mut out, 0x030C)
+                    handled = true
+                }
+            }
+            if !handled {
+                let cp: u32 = 0
+                if valid && pointer < 19782 {
+                    cp = BIG5[pointer]
+                }
+                if cp != 0 {
+                    unicode.encode_codepoint(mut out, cp)
+                } else {
+                    if b < 0x80 {
+                        pending.push(b)
+                    }
+                    unicode.encode_codepoint(mut out, 0xFFFD)
+                }
+            }
+        } else if b < 0x80 {
+            out.push_byte(b)
+        } else if b >= 0x81 && b <= 0xFE {
+            lead = b
+        } else {
+            unicode.encode_codepoint(mut out, 0xFFFD)
+        }
+    }
+    if lead != 0 {
+        unicode.encode_codepoint(mut out, 0xFFFD)
+    }
+    out.to_str() ?? ""
+}
+
+/// WHATWG EUC-JP decoder (§12.1.1): 0x8E + 0xA1..0xDF is halfwidth katakana,
+/// 0x8F + two bytes selects index jis0212, and 0xA1..0xFE pairs use index jis0208.
+priv fn decode_euc_jp(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = Vec.new<u8>()
+    let lead: u8 = 0
+    let jis0212 = false
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n || pending.len() > 0 {
+        let b: u8 = 0
+        if pending.len() > 0 {
+            b = pending.pop() ?? 0
+        } else {
+            b = bytes[i]
+            i += 1
+        }
+        if lead == 0x8E && b >= 0xA1 && b <= 0xDF {
+            lead = 0
+            unicode.encode_codepoint(mut out, 0xFF61 - 0xA1 + b.to_u32())
+        } else if lead == 0x8F && b >= 0xA1 && b <= 0xFE {
+            jis0212 = true
+            lead = b
+        } else if lead != 0 {
+            let l = lead
+            lead = 0
+            let cp: u32 = 0
+            if l >= 0xA1 && l <= 0xFE && b >= 0xA1 && b <= 0xFE {
+                let pointer = (l.to_u64() - 0xA1) * 94 + (b.to_u64() - 0xA1)
+                if jis0212 {
+                    if pointer < 8836 {
+                        cp = JIS0212[pointer].to_u32()
+                    }
+                } else {
+                    if pointer < 11280 {
+                        cp = JIS0208[pointer].to_u32()
+                    }
+                }
+            }
+            jis0212 = false
+            if cp != 0 {
+                unicode.encode_codepoint(mut out, cp)
+            } else {
+                if b < 0x80 {
+                    pending.push(b)
+                }
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            }
+        } else if b < 0x80 {
+            out.push_byte(b)
+        } else if b == 0x8E || b == 0x8F || (b >= 0xA1 && b <= 0xFE) {
+            lead = b
+        } else {
+            unicode.encode_codepoint(mut out, 0xFFFD)
+        }
+    }
+    if lead != 0 {
+        unicode.encode_codepoint(mut out, 0xFFFD)
+    }
+    out.to_str() ?? ""
+}
+
+priv const ISO_ASCII: u8 = 0
+priv const ISO_ROMAN: u8 = 1
+priv const ISO_KATAKANA: u8 = 2
+priv const ISO_LEAD: u8 = 3
+priv const ISO_TRAIL: u8 = 4
+priv const ISO_ESC_START: u8 = 5
+priv const ISO_ESC: u8 = 6
+
+/// WHATWG ISO-2022-JP decoder (§12.2.1): ASCII / Roman / katakana / JIS X 0208
+/// (leading byte, trailing byte) / escape start / escape states. The output flag
+/// reports back-to-back escape sequences as an error, per the standard.
+priv fn decode_iso_2022_jp(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = Vec.new<u8>()
+    let state: u8 = ISO_ASCII
+    let output_state: u8 = ISO_ASCII
+    let lead: u8 = 0
+    let output_flag = false
+    let i: u64 = 0
+    let n = bytes.len()
+    let finished = false
+    while !finished {
+        let is_eof = false
+        let b: u8 = 0
+        if pending.len() > 0 {
+            b = pending.pop() ?? 0
+        } else if i < n {
+            b = bytes[i]
+            i += 1
+        } else {
+            is_eof = true
+        }
+        if state == ISO_ASCII {
+            if is_eof {
+                finished = true
+            } else if b == 0x1B {
+                state = ISO_ESC_START
+            } else if b <= 0x7F && b != 0x0E && b != 0x0F && b != 0x1B {
+                output_flag = false
+                out.push_byte(b)
+            } else {
+                output_flag = false
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            }
+        } else if state == ISO_ROMAN {
+            if is_eof {
+                finished = true
+            } else if b == 0x1B {
+                state = ISO_ESC_START
+            } else if b == 0x5C {
+                output_flag = false
+                unicode.encode_codepoint(mut out, 0x00A5)
+            } else if b == 0x7E {
+                output_flag = false
+                unicode.encode_codepoint(mut out, 0x203E)
+            } else if b <= 0x7F && b != 0x0E && b != 0x0F && b != 0x1B {
+                output_flag = false
+                out.push_byte(b)
+            } else {
+                output_flag = false
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            }
+        } else if state == ISO_KATAKANA {
+            if is_eof {
+                finished = true
+            } else if b == 0x1B {
+                state = ISO_ESC_START
+            } else if b >= 0x21 && b <= 0x5F {
+                output_flag = false
+                unicode.encode_codepoint(mut out, 0xFF61 - 0x21 + b.to_u32())
+            } else {
+                output_flag = false
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            }
+        } else if state == ISO_LEAD {
+            if is_eof {
+                finished = true
+            } else if b == 0x1B {
+                state = ISO_ESC_START
+            } else if b >= 0x21 && b <= 0x7E {
+                output_flag = false
+                lead = b
+                state = ISO_TRAIL
+            } else {
+                output_flag = false
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            }
+        } else if state == ISO_TRAIL {
+            if is_eof {
+                state = ISO_LEAD
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            } else if b == 0x1B {
+                state = ISO_ESC_START
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            } else if b >= 0x21 && b <= 0x7E {
+                state = ISO_LEAD
+                let pointer = (lead.to_u64() - 0x21) * 94 + (b.to_u64() - 0x21)
+                let cp: u32 = if pointer < 11280 { JIS0208[pointer].to_u32() } else { 0 }
+                if cp != 0 {
+                    unicode.encode_codepoint(mut out, cp)
+                } else {
+                    unicode.encode_codepoint(mut out, 0xFFFD)
+                }
+            } else {
+                state = ISO_LEAD
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            }
+        } else if state == ISO_ESC_START {
+            if b == 0x24 || b == 0x28 {
+                lead = b
+                state = ISO_ESC
+            } else {
+                if !is_eof {
+                    pending.push(b)
+                }
+                output_flag = false
+                state = output_state
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            }
+        } else {
+            let l = lead
+            lead = 0
+            let new_state: u8 = 0xFF
+            if l == 0x28 && b == 0x42 {
+                new_state = ISO_ASCII
+            } else if l == 0x28 && b == 0x4A {
+                new_state = ISO_ROMAN
+            } else if l == 0x28 && b == 0x49 {
+                new_state = ISO_KATAKANA
+            } else if l == 0x24 && (b == 0x40 || b == 0x42) {
+                new_state = ISO_LEAD
+            }
+            if new_state != 0xFF {
+                state = new_state
+                output_state = new_state
+                let was_output = output_flag
+                output_flag = true
+                if was_output {
+                    unicode.encode_codepoint(mut out, 0xFFFD)
+                }
+            } else {
+                if is_eof {
+                    pending.push(l)
+                } else {
+                    pending.push(b)
+                    pending.push(l)
+                }
+                output_flag = false
+                state = output_state
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// WHATWG Shift_JIS decoder (§12.3.1): ASCII and 0x80 pass through, 0xA1..0xDF is
+/// halfwidth katakana, lead/trail pairs use index jis0208, and pointers
+/// 8836..10715 map to the private-use EUDC range U+E000..U+E757.
+priv fn decode_shift_jis(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = Vec.new<u8>()
+    let lead: u8 = 0
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n || pending.len() > 0 {
+        let b: u8 = 0
+        if pending.len() > 0 {
+            b = pending.pop() ?? 0
+        } else {
+            b = bytes[i]
+            i += 1
+        }
+        if lead != 0 {
+            let l = lead
+            lead = 0
+            let valid = false
+            let pointer: u64 = 0
+            if ((b >= 0x40 && b <= 0x7E) || (b >= 0x80 && b <= 0xFC)) && ((l >= 0x81 && l <= 0x9F) || (l >= 0xE0 && l <= 0xFC)) {
+                let offset: u64 = if b < 0x7F { 0x40 } else { 0x41 }
+                let lead_offset: u64 = if l < 0xA0 { 0x81 } else { 0xC1 }
+                pointer = (l.to_u64() - lead_offset) * 188 + (b.to_u64() - offset)
+                valid = true
+            }
+            let cp: u32 = 0
+            if valid {
+                if pointer >= 8836 && pointer <= 10715 {
+                    cp = (0xE000 + pointer - 8836).to_u32()
+                } else if pointer < 11280 {
+                    cp = JIS0208[pointer].to_u32()
+                }
+            }
+            if cp != 0 {
+                unicode.encode_codepoint(mut out, cp)
+            } else {
+                if b < 0x80 {
+                    pending.push(b)
+                }
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            }
+        } else if b < 0x80 {
+            out.push_byte(b)
+        } else if b == 0x80 {
+            unicode.encode_codepoint(mut out, 0x80)
+        } else if b >= 0xA1 && b <= 0xDF {
+            unicode.encode_codepoint(mut out, 0xFF61 - 0xA1 + b.to_u32())
+        } else if (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC) {
+            lead = b
+        } else {
+            unicode.encode_codepoint(mut out, 0xFFFD)
+        }
+    }
+    if lead != 0 {
+        unicode.encode_codepoint(mut out, 0xFFFD)
+    }
+    out.to_str() ?? ""
+}
+
+/// WHATWG EUC-KR decoder (§13.1.1): lead 0x81..0xFE, trail 0x41..0xFE,
+/// pointer (lead - 0x81) * 190 + (byte - 0x41) into index euc-kr.
+priv fn decode_euc_kr(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = Vec.new<u8>()
+    let lead: u8 = 0
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n || pending.len() > 0 {
+        let b: u8 = 0
+        if pending.len() > 0 {
+            b = pending.pop() ?? 0
+        } else {
+            b = bytes[i]
+            i += 1
+        }
+        if lead != 0 {
+            let l = lead
+            lead = 0
+            let cp: u32 = 0
+            if b >= 0x41 && b <= 0xFE {
+                let pointer = (l.to_u64() - 0x81) * 190 + (b.to_u64() - 0x41)
+                if pointer < 23940 {
+                    cp = EUC_KR[pointer].to_u32()
+                }
+            }
+            if cp != 0 {
+                unicode.encode_codepoint(mut out, cp)
+            } else {
+                if b < 0x80 {
+                    pending.push(b)
+                }
+                unicode.encode_codepoint(mut out, 0xFFFD)
+            }
+        } else if b < 0x80 {
+            out.push_byte(b)
+        } else if b >= 0x81 && b <= 0xFE {
+            lead = b
+        } else {
+            unicode.encode_codepoint(mut out, 0xFFFD)
+        }
+    }
+    if lead != 0 {
+        unicode.encode_codepoint(mut out, 0xFFFD)
+    }
+    out.to_str() ?? ""
+}

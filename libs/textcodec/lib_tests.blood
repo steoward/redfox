@@ -1,10 +1,279 @@
 namespace textcodec
 
+fn bytes_eq(actual: Vec<u8>, expected: [u8]) -> bool {
+    if actual.len() != expected.len() { return false }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] { return false }
+    }
+    true
+}
+
 test "encoding names" {
     assert (Encoding.from_name("UTF-8") ?? Encoding.Ascii) == Encoding.Utf8
     assert (Encoding.from_name("windows-1252") ?? Encoding.Ascii) == Encoding.Windows1252
     assert Encoding.from_name("nope").is_none()
     assert Encoding.Utf8.name() == "utf-8"
+    assert Encoding.Windows1252.name() == "windows-1252"
+    assert Encoding.ShiftJis.name() == "shift_jis"
+    assert Encoding.Iso8859_8I.name() == "iso-8859-8-i"
+    assert Encoding.Gb18030.name() == "gb18030"
+    assert Encoding.Utf16Le.name() == "utf-16le"
+    assert Encoding.Utf16Be.name() == "utf-16be"
+    assert Encoding.Ascii.name() == "us-ascii"
+    assert Encoding.Latin1.name() == "iso-8859-1"
+    assert (Encoding.from_name("  UTF-16  ") ?? Encoding.Ascii) == Encoding.Utf16Le
+    assert (Encoding.from_name("WINDOWS-1251") ?? Encoding.Ascii) == Encoding.Windows1251
+    assert (Encoding.from_name("iso-8859-1") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("us-ascii") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("latin1") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("gb2312") ?? Encoding.Ascii) == Encoding.Gbk
+    assert (Encoding.from_name("x-x-big5") ?? Encoding.Ascii) == Encoding.Big5
+    assert (Encoding.from_name("windows-31j") ?? Encoding.Ascii) == Encoding.ShiftJis
+    assert (Encoding.from_name("csiso2022jp") ?? Encoding.Ascii) == Encoding.Iso2022Jp
+    assert (Encoding.from_name("windows-949") ?? Encoding.Ascii) == Encoding.EucKr
+    assert (Encoding.from_name("x-mac-ukrainian") ?? Encoding.Ascii) == Encoding.XMacCyrillic
+    assert (Encoding.from_name("tis-620") ?? Encoding.Ascii) == Encoding.Windows874
+    assert (Encoding.from_name("logical") ?? Encoding.Ascii) == Encoding.Iso8859_8I
+    assert (Encoding.from_name("visual") ?? Encoding.Ascii) == Encoding.Iso8859_8
+    assert (Encoding.from_name("hz-gb-2312") ?? Encoding.Ascii) == Encoding.Replacement
+}
+
+test "whatwg names round-trip" {
+    let all = [Encoding.Utf8, Encoding.Ibm866, Encoding.Iso8859_2, Encoding.Iso8859_3, Encoding.Iso8859_4, Encoding.Iso8859_5, Encoding.Iso8859_6, Encoding.Iso8859_7, Encoding.Iso8859_8, Encoding.Iso8859_8I, Encoding.Iso8859_10, Encoding.Iso8859_13, Encoding.Iso8859_14, Encoding.Iso8859_15, Encoding.Iso8859_16, Encoding.Koi8R, Encoding.Koi8U, Encoding.Macintosh, Encoding.Windows874, Encoding.Windows1250, Encoding.Windows1251, Encoding.Windows1252, Encoding.Windows1253, Encoding.Windows1254, Encoding.Windows1255, Encoding.Windows1256, Encoding.Windows1257, Encoding.Windows1258, Encoding.XMacCyrillic, Encoding.Gbk, Encoding.Gb18030, Encoding.Big5, Encoding.EucJp, Encoding.Iso2022Jp, Encoding.ShiftJis, Encoding.EucKr, Encoding.Replacement, Encoding.Utf16Be, Encoding.Utf16Le, Encoding.XUserDefined]
+    for e in all {
+        assert (Encoding.from_name(e.name()) ?? Encoding.Ascii) == e
+    }
+}
+
+test "whatwg label table (all 228 labels)" {
+    assert (Encoding.from_name("unicode-1-1-utf-8") ?? Encoding.Ascii) == Encoding.Utf8
+    assert (Encoding.from_name("unicode11utf8") ?? Encoding.Ascii) == Encoding.Utf8
+    assert (Encoding.from_name("unicode20utf8") ?? Encoding.Ascii) == Encoding.Utf8
+    assert (Encoding.from_name("utf-8") ?? Encoding.Ascii) == Encoding.Utf8
+    assert (Encoding.from_name("utf8") ?? Encoding.Ascii) == Encoding.Utf8
+    assert (Encoding.from_name("x-unicode20utf8") ?? Encoding.Ascii) == Encoding.Utf8
+    assert (Encoding.from_name("866") ?? Encoding.Ascii) == Encoding.Ibm866
+    assert (Encoding.from_name("cp866") ?? Encoding.Ascii) == Encoding.Ibm866
+    assert (Encoding.from_name("csibm866") ?? Encoding.Ascii) == Encoding.Ibm866
+    assert (Encoding.from_name("ibm866") ?? Encoding.Ascii) == Encoding.Ibm866
+    assert (Encoding.from_name("csisolatin2") ?? Encoding.Ascii) == Encoding.Iso8859_2
+    assert (Encoding.from_name("iso-8859-2") ?? Encoding.Ascii) == Encoding.Iso8859_2
+    assert (Encoding.from_name("iso-ir-101") ?? Encoding.Ascii) == Encoding.Iso8859_2
+    assert (Encoding.from_name("iso8859-2") ?? Encoding.Ascii) == Encoding.Iso8859_2
+    assert (Encoding.from_name("iso88592") ?? Encoding.Ascii) == Encoding.Iso8859_2
+    assert (Encoding.from_name("iso_8859-2") ?? Encoding.Ascii) == Encoding.Iso8859_2
+    assert (Encoding.from_name("iso_8859-2:1987") ?? Encoding.Ascii) == Encoding.Iso8859_2
+    assert (Encoding.from_name("l2") ?? Encoding.Ascii) == Encoding.Iso8859_2
+    assert (Encoding.from_name("latin2") ?? Encoding.Ascii) == Encoding.Iso8859_2
+    assert (Encoding.from_name("csisolatin3") ?? Encoding.Ascii) == Encoding.Iso8859_3
+    assert (Encoding.from_name("iso-8859-3") ?? Encoding.Ascii) == Encoding.Iso8859_3
+    assert (Encoding.from_name("iso-ir-109") ?? Encoding.Ascii) == Encoding.Iso8859_3
+    assert (Encoding.from_name("iso8859-3") ?? Encoding.Ascii) == Encoding.Iso8859_3
+    assert (Encoding.from_name("iso88593") ?? Encoding.Ascii) == Encoding.Iso8859_3
+    assert (Encoding.from_name("iso_8859-3") ?? Encoding.Ascii) == Encoding.Iso8859_3
+    assert (Encoding.from_name("iso_8859-3:1988") ?? Encoding.Ascii) == Encoding.Iso8859_3
+    assert (Encoding.from_name("l3") ?? Encoding.Ascii) == Encoding.Iso8859_3
+    assert (Encoding.from_name("latin3") ?? Encoding.Ascii) == Encoding.Iso8859_3
+    assert (Encoding.from_name("csisolatin4") ?? Encoding.Ascii) == Encoding.Iso8859_4
+    assert (Encoding.from_name("iso-8859-4") ?? Encoding.Ascii) == Encoding.Iso8859_4
+    assert (Encoding.from_name("iso-ir-110") ?? Encoding.Ascii) == Encoding.Iso8859_4
+    assert (Encoding.from_name("iso8859-4") ?? Encoding.Ascii) == Encoding.Iso8859_4
+    assert (Encoding.from_name("iso88594") ?? Encoding.Ascii) == Encoding.Iso8859_4
+    assert (Encoding.from_name("iso_8859-4") ?? Encoding.Ascii) == Encoding.Iso8859_4
+    assert (Encoding.from_name("iso_8859-4:1988") ?? Encoding.Ascii) == Encoding.Iso8859_4
+    assert (Encoding.from_name("l4") ?? Encoding.Ascii) == Encoding.Iso8859_4
+    assert (Encoding.from_name("latin4") ?? Encoding.Ascii) == Encoding.Iso8859_4
+    assert (Encoding.from_name("csisolatincyrillic") ?? Encoding.Ascii) == Encoding.Iso8859_5
+    assert (Encoding.from_name("cyrillic") ?? Encoding.Ascii) == Encoding.Iso8859_5
+    assert (Encoding.from_name("iso-8859-5") ?? Encoding.Ascii) == Encoding.Iso8859_5
+    assert (Encoding.from_name("iso-ir-144") ?? Encoding.Ascii) == Encoding.Iso8859_5
+    assert (Encoding.from_name("iso8859-5") ?? Encoding.Ascii) == Encoding.Iso8859_5
+    assert (Encoding.from_name("iso88595") ?? Encoding.Ascii) == Encoding.Iso8859_5
+    assert (Encoding.from_name("iso_8859-5") ?? Encoding.Ascii) == Encoding.Iso8859_5
+    assert (Encoding.from_name("iso_8859-5:1988") ?? Encoding.Ascii) == Encoding.Iso8859_5
+    assert (Encoding.from_name("arabic") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("asmo-708") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("csiso88596e") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("csiso88596i") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("csisolatinarabic") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("ecma-114") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("iso-8859-6") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("iso-8859-6-e") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("iso-8859-6-i") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("iso-ir-127") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("iso8859-6") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("iso88596") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("iso_8859-6") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("iso_8859-6:1987") ?? Encoding.Ascii) == Encoding.Iso8859_6
+    assert (Encoding.from_name("csisolatingreek") ?? Encoding.Ascii) == Encoding.Iso8859_7
+    assert (Encoding.from_name("ecma-118") ?? Encoding.Ascii) == Encoding.Iso8859_7
+    assert (Encoding.from_name("elot_928") ?? Encoding.Ascii) == Encoding.Iso8859_7
+    assert (Encoding.from_name("greek") ?? Encoding.Ascii) == Encoding.Iso8859_7
+    assert (Encoding.from_name("greek8") ?? Encoding.Ascii) == Encoding.Iso8859_7
+    assert (Encoding.from_name("iso-8859-7") ?? Encoding.Ascii) == Encoding.Iso8859_7
+    assert (Encoding.from_name("iso-ir-126") ?? Encoding.Ascii) == Encoding.Iso8859_7
+    assert (Encoding.from_name("iso8859-7") ?? Encoding.Ascii) == Encoding.Iso8859_7
+    assert (Encoding.from_name("iso88597") ?? Encoding.Ascii) == Encoding.Iso8859_7
+    assert (Encoding.from_name("iso_8859-7") ?? Encoding.Ascii) == Encoding.Iso8859_7
+    assert (Encoding.from_name("iso_8859-7:1987") ?? Encoding.Ascii) == Encoding.Iso8859_7
+    assert (Encoding.from_name("sun_eu_greek") ?? Encoding.Ascii) == Encoding.Iso8859_7
+    assert (Encoding.from_name("csiso88598e") ?? Encoding.Ascii) == Encoding.Iso8859_8
+    assert (Encoding.from_name("csisolatinhebrew") ?? Encoding.Ascii) == Encoding.Iso8859_8
+    assert (Encoding.from_name("hebrew") ?? Encoding.Ascii) == Encoding.Iso8859_8
+    assert (Encoding.from_name("iso-8859-8") ?? Encoding.Ascii) == Encoding.Iso8859_8
+    assert (Encoding.from_name("iso-8859-8-e") ?? Encoding.Ascii) == Encoding.Iso8859_8
+    assert (Encoding.from_name("iso-ir-138") ?? Encoding.Ascii) == Encoding.Iso8859_8
+    assert (Encoding.from_name("iso8859-8") ?? Encoding.Ascii) == Encoding.Iso8859_8
+    assert (Encoding.from_name("iso88598") ?? Encoding.Ascii) == Encoding.Iso8859_8
+    assert (Encoding.from_name("iso_8859-8") ?? Encoding.Ascii) == Encoding.Iso8859_8
+    assert (Encoding.from_name("iso_8859-8:1988") ?? Encoding.Ascii) == Encoding.Iso8859_8
+    assert (Encoding.from_name("visual") ?? Encoding.Ascii) == Encoding.Iso8859_8
+    assert (Encoding.from_name("csiso88598i") ?? Encoding.Ascii) == Encoding.Iso8859_8I
+    assert (Encoding.from_name("iso-8859-8-i") ?? Encoding.Ascii) == Encoding.Iso8859_8I
+    assert (Encoding.from_name("logical") ?? Encoding.Ascii) == Encoding.Iso8859_8I
+    assert (Encoding.from_name("csisolatin6") ?? Encoding.Ascii) == Encoding.Iso8859_10
+    assert (Encoding.from_name("iso-8859-10") ?? Encoding.Ascii) == Encoding.Iso8859_10
+    assert (Encoding.from_name("iso-ir-157") ?? Encoding.Ascii) == Encoding.Iso8859_10
+    assert (Encoding.from_name("iso8859-10") ?? Encoding.Ascii) == Encoding.Iso8859_10
+    assert (Encoding.from_name("iso885910") ?? Encoding.Ascii) == Encoding.Iso8859_10
+    assert (Encoding.from_name("l6") ?? Encoding.Ascii) == Encoding.Iso8859_10
+    assert (Encoding.from_name("latin6") ?? Encoding.Ascii) == Encoding.Iso8859_10
+    assert (Encoding.from_name("iso-8859-13") ?? Encoding.Ascii) == Encoding.Iso8859_13
+    assert (Encoding.from_name("iso8859-13") ?? Encoding.Ascii) == Encoding.Iso8859_13
+    assert (Encoding.from_name("iso885913") ?? Encoding.Ascii) == Encoding.Iso8859_13
+    assert (Encoding.from_name("iso-8859-14") ?? Encoding.Ascii) == Encoding.Iso8859_14
+    assert (Encoding.from_name("iso8859-14") ?? Encoding.Ascii) == Encoding.Iso8859_14
+    assert (Encoding.from_name("iso885914") ?? Encoding.Ascii) == Encoding.Iso8859_14
+    assert (Encoding.from_name("csisolatin9") ?? Encoding.Ascii) == Encoding.Iso8859_15
+    assert (Encoding.from_name("iso-8859-15") ?? Encoding.Ascii) == Encoding.Iso8859_15
+    assert (Encoding.from_name("iso8859-15") ?? Encoding.Ascii) == Encoding.Iso8859_15
+    assert (Encoding.from_name("iso885915") ?? Encoding.Ascii) == Encoding.Iso8859_15
+    assert (Encoding.from_name("iso_8859-15") ?? Encoding.Ascii) == Encoding.Iso8859_15
+    assert (Encoding.from_name("l9") ?? Encoding.Ascii) == Encoding.Iso8859_15
+    assert (Encoding.from_name("iso-8859-16") ?? Encoding.Ascii) == Encoding.Iso8859_16
+    assert (Encoding.from_name("cskoi8r") ?? Encoding.Ascii) == Encoding.Koi8R
+    assert (Encoding.from_name("koi") ?? Encoding.Ascii) == Encoding.Koi8R
+    assert (Encoding.from_name("koi8") ?? Encoding.Ascii) == Encoding.Koi8R
+    assert (Encoding.from_name("koi8-r") ?? Encoding.Ascii) == Encoding.Koi8R
+    assert (Encoding.from_name("koi8_r") ?? Encoding.Ascii) == Encoding.Koi8R
+    assert (Encoding.from_name("koi8-ru") ?? Encoding.Ascii) == Encoding.Koi8U
+    assert (Encoding.from_name("koi8-u") ?? Encoding.Ascii) == Encoding.Koi8U
+    assert (Encoding.from_name("csmacintosh") ?? Encoding.Ascii) == Encoding.Macintosh
+    assert (Encoding.from_name("mac") ?? Encoding.Ascii) == Encoding.Macintosh
+    assert (Encoding.from_name("macintosh") ?? Encoding.Ascii) == Encoding.Macintosh
+    assert (Encoding.from_name("x-mac-roman") ?? Encoding.Ascii) == Encoding.Macintosh
+    assert (Encoding.from_name("dos-874") ?? Encoding.Ascii) == Encoding.Windows874
+    assert (Encoding.from_name("iso-8859-11") ?? Encoding.Ascii) == Encoding.Windows874
+    assert (Encoding.from_name("iso8859-11") ?? Encoding.Ascii) == Encoding.Windows874
+    assert (Encoding.from_name("iso885911") ?? Encoding.Ascii) == Encoding.Windows874
+    assert (Encoding.from_name("tis-620") ?? Encoding.Ascii) == Encoding.Windows874
+    assert (Encoding.from_name("windows-874") ?? Encoding.Ascii) == Encoding.Windows874
+    assert (Encoding.from_name("cp1250") ?? Encoding.Ascii) == Encoding.Windows1250
+    assert (Encoding.from_name("windows-1250") ?? Encoding.Ascii) == Encoding.Windows1250
+    assert (Encoding.from_name("x-cp1250") ?? Encoding.Ascii) == Encoding.Windows1250
+    assert (Encoding.from_name("cp1251") ?? Encoding.Ascii) == Encoding.Windows1251
+    assert (Encoding.from_name("windows-1251") ?? Encoding.Ascii) == Encoding.Windows1251
+    assert (Encoding.from_name("x-cp1251") ?? Encoding.Ascii) == Encoding.Windows1251
+    assert (Encoding.from_name("ansi_x3.4-1968") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("ascii") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("cp1252") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("cp819") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("csisolatin1") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("ibm819") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("iso-8859-1") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("iso-ir-100") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("iso8859-1") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("iso88591") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("iso_8859-1") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("iso_8859-1:1987") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("l1") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("latin1") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("us-ascii") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("windows-1252") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("x-cp1252") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert (Encoding.from_name("cp1253") ?? Encoding.Ascii) == Encoding.Windows1253
+    assert (Encoding.from_name("windows-1253") ?? Encoding.Ascii) == Encoding.Windows1253
+    assert (Encoding.from_name("x-cp1253") ?? Encoding.Ascii) == Encoding.Windows1253
+    assert (Encoding.from_name("cp1254") ?? Encoding.Ascii) == Encoding.Windows1254
+    assert (Encoding.from_name("csisolatin5") ?? Encoding.Ascii) == Encoding.Windows1254
+    assert (Encoding.from_name("iso-8859-9") ?? Encoding.Ascii) == Encoding.Windows1254
+    assert (Encoding.from_name("iso-ir-148") ?? Encoding.Ascii) == Encoding.Windows1254
+    assert (Encoding.from_name("iso8859-9") ?? Encoding.Ascii) == Encoding.Windows1254
+    assert (Encoding.from_name("iso88599") ?? Encoding.Ascii) == Encoding.Windows1254
+    assert (Encoding.from_name("iso_8859-9") ?? Encoding.Ascii) == Encoding.Windows1254
+    assert (Encoding.from_name("iso_8859-9:1989") ?? Encoding.Ascii) == Encoding.Windows1254
+    assert (Encoding.from_name("l5") ?? Encoding.Ascii) == Encoding.Windows1254
+    assert (Encoding.from_name("latin5") ?? Encoding.Ascii) == Encoding.Windows1254
+    assert (Encoding.from_name("windows-1254") ?? Encoding.Ascii) == Encoding.Windows1254
+    assert (Encoding.from_name("x-cp1254") ?? Encoding.Ascii) == Encoding.Windows1254
+    assert (Encoding.from_name("cp1255") ?? Encoding.Ascii) == Encoding.Windows1255
+    assert (Encoding.from_name("windows-1255") ?? Encoding.Ascii) == Encoding.Windows1255
+    assert (Encoding.from_name("x-cp1255") ?? Encoding.Ascii) == Encoding.Windows1255
+    assert (Encoding.from_name("cp1256") ?? Encoding.Ascii) == Encoding.Windows1256
+    assert (Encoding.from_name("windows-1256") ?? Encoding.Ascii) == Encoding.Windows1256
+    assert (Encoding.from_name("x-cp1256") ?? Encoding.Ascii) == Encoding.Windows1256
+    assert (Encoding.from_name("cp1257") ?? Encoding.Ascii) == Encoding.Windows1257
+    assert (Encoding.from_name("windows-1257") ?? Encoding.Ascii) == Encoding.Windows1257
+    assert (Encoding.from_name("x-cp1257") ?? Encoding.Ascii) == Encoding.Windows1257
+    assert (Encoding.from_name("cp1258") ?? Encoding.Ascii) == Encoding.Windows1258
+    assert (Encoding.from_name("windows-1258") ?? Encoding.Ascii) == Encoding.Windows1258
+    assert (Encoding.from_name("x-cp1258") ?? Encoding.Ascii) == Encoding.Windows1258
+    assert (Encoding.from_name("x-mac-cyrillic") ?? Encoding.Ascii) == Encoding.XMacCyrillic
+    assert (Encoding.from_name("x-mac-ukrainian") ?? Encoding.Ascii) == Encoding.XMacCyrillic
+    assert (Encoding.from_name("chinese") ?? Encoding.Ascii) == Encoding.Gbk
+    assert (Encoding.from_name("csgb2312") ?? Encoding.Ascii) == Encoding.Gbk
+    assert (Encoding.from_name("csiso58gb231280") ?? Encoding.Ascii) == Encoding.Gbk
+    assert (Encoding.from_name("gb2312") ?? Encoding.Ascii) == Encoding.Gbk
+    assert (Encoding.from_name("gb_2312") ?? Encoding.Ascii) == Encoding.Gbk
+    assert (Encoding.from_name("gb_2312-80") ?? Encoding.Ascii) == Encoding.Gbk
+    assert (Encoding.from_name("gbk") ?? Encoding.Ascii) == Encoding.Gbk
+    assert (Encoding.from_name("iso-ir-58") ?? Encoding.Ascii) == Encoding.Gbk
+    assert (Encoding.from_name("x-gbk") ?? Encoding.Ascii) == Encoding.Gbk
+    assert (Encoding.from_name("gb18030") ?? Encoding.Ascii) == Encoding.Gb18030
+    assert (Encoding.from_name("big5") ?? Encoding.Ascii) == Encoding.Big5
+    assert (Encoding.from_name("big5-hkscs") ?? Encoding.Ascii) == Encoding.Big5
+    assert (Encoding.from_name("cn-big5") ?? Encoding.Ascii) == Encoding.Big5
+    assert (Encoding.from_name("csbig5") ?? Encoding.Ascii) == Encoding.Big5
+    assert (Encoding.from_name("x-x-big5") ?? Encoding.Ascii) == Encoding.Big5
+    assert (Encoding.from_name("cseucpkdfmtjapanese") ?? Encoding.Ascii) == Encoding.EucJp
+    assert (Encoding.from_name("euc-jp") ?? Encoding.Ascii) == Encoding.EucJp
+    assert (Encoding.from_name("x-euc-jp") ?? Encoding.Ascii) == Encoding.EucJp
+    assert (Encoding.from_name("csiso2022jp") ?? Encoding.Ascii) == Encoding.Iso2022Jp
+    assert (Encoding.from_name("iso-2022-jp") ?? Encoding.Ascii) == Encoding.Iso2022Jp
+    assert (Encoding.from_name("csshiftjis") ?? Encoding.Ascii) == Encoding.ShiftJis
+    assert (Encoding.from_name("ms932") ?? Encoding.Ascii) == Encoding.ShiftJis
+    assert (Encoding.from_name("ms_kanji") ?? Encoding.Ascii) == Encoding.ShiftJis
+    assert (Encoding.from_name("shift-jis") ?? Encoding.Ascii) == Encoding.ShiftJis
+    assert (Encoding.from_name("shift_jis") ?? Encoding.Ascii) == Encoding.ShiftJis
+    assert (Encoding.from_name("sjis") ?? Encoding.Ascii) == Encoding.ShiftJis
+    assert (Encoding.from_name("windows-31j") ?? Encoding.Ascii) == Encoding.ShiftJis
+    assert (Encoding.from_name("x-sjis") ?? Encoding.Ascii) == Encoding.ShiftJis
+    assert (Encoding.from_name("cseuckr") ?? Encoding.Ascii) == Encoding.EucKr
+    assert (Encoding.from_name("csksc56011987") ?? Encoding.Ascii) == Encoding.EucKr
+    assert (Encoding.from_name("euc-kr") ?? Encoding.Ascii) == Encoding.EucKr
+    assert (Encoding.from_name("iso-ir-149") ?? Encoding.Ascii) == Encoding.EucKr
+    assert (Encoding.from_name("korean") ?? Encoding.Ascii) == Encoding.EucKr
+    assert (Encoding.from_name("ks_c_5601-1987") ?? Encoding.Ascii) == Encoding.EucKr
+    assert (Encoding.from_name("ks_c_5601-1989") ?? Encoding.Ascii) == Encoding.EucKr
+    assert (Encoding.from_name("ksc5601") ?? Encoding.Ascii) == Encoding.EucKr
+    assert (Encoding.from_name("ksc_5601") ?? Encoding.Ascii) == Encoding.EucKr
+    assert (Encoding.from_name("windows-949") ?? Encoding.Ascii) == Encoding.EucKr
+    assert (Encoding.from_name("csiso2022kr") ?? Encoding.Ascii) == Encoding.Replacement
+    assert (Encoding.from_name("hz-gb-2312") ?? Encoding.Ascii) == Encoding.Replacement
+    assert (Encoding.from_name("iso-2022-cn") ?? Encoding.Ascii) == Encoding.Replacement
+    assert (Encoding.from_name("iso-2022-cn-ext") ?? Encoding.Ascii) == Encoding.Replacement
+    assert (Encoding.from_name("iso-2022-kr") ?? Encoding.Ascii) == Encoding.Replacement
+    assert (Encoding.from_name("replacement") ?? Encoding.Ascii) == Encoding.Replacement
+    assert (Encoding.from_name("unicodefffe") ?? Encoding.Ascii) == Encoding.Utf16Be
+    assert (Encoding.from_name("utf-16be") ?? Encoding.Ascii) == Encoding.Utf16Be
+    assert (Encoding.from_name("csunicode") ?? Encoding.Ascii) == Encoding.Utf16Le
+    assert (Encoding.from_name("iso-10646-ucs-2") ?? Encoding.Ascii) == Encoding.Utf16Le
+    assert (Encoding.from_name("ucs-2") ?? Encoding.Ascii) == Encoding.Utf16Le
+    assert (Encoding.from_name("unicode") ?? Encoding.Ascii) == Encoding.Utf16Le
+    assert (Encoding.from_name("unicodefeff") ?? Encoding.Ascii) == Encoding.Utf16Le
+    assert (Encoding.from_name("utf-16") ?? Encoding.Ascii) == Encoding.Utf16Le
+    assert (Encoding.from_name("utf-16le") ?? Encoding.Ascii) == Encoding.Utf16Le
+    assert (Encoding.from_name("x-user-defined") ?? Encoding.Ascii) == Encoding.XUserDefined
 }
 
 test "latin1 and windows-1252 decode" {
@@ -16,9 +285,461 @@ test "latin1 and windows-1252 decode" {
     assert decode(b"\xff", Encoding.Ascii) == "\u{FFFD}"
 }
 
+test "utf-8 decoder whatwg replacement" {
+    assert decode(b"hello", Encoding.Utf8) == "hello"
+    assert decode(b"\xc3\xa9", Encoding.Utf8) == "é"
+    assert decode(b"\xe2\x82\xac", Encoding.Utf8) == "€"
+    assert decode(b"\xf0\x9f\x98\x80", Encoding.Utf8) == "😀"
+    assert decode(b"\xf0\x9f\x98\x80\xe2\x82\xac", Encoding.Utf8) == "😀€"
+    assert decode(b"\x00A\x7f", Encoding.Utf8) == "\u{0}A\u{7f}"
+    // maximal subparts: each invalid maximal subpart is one U+FFFD
+    assert decode(b"\xe0\x80\x80", Encoding.Utf8) == "\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert decode(b"\xe1\x80\x41", Encoding.Utf8) == "\u{FFFD}A"
+    assert decode(b"\xf4\x90\x80\x80", Encoding.Utf8) == "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert decode(b"\xed\xa0\x80", Encoding.Utf8) == "\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert decode(b"\xc2\xc2\xa9", Encoding.Utf8) == "\u{FFFD}\u{A9}"
+    assert decode(b"\xc0\xaf", Encoding.Utf8) == "\u{FFFD}\u{FFFD}"
+    assert decode(b"\xe2\x82", Encoding.Utf8) == "\u{FFFD}"
+    assert decode(b"\xf0\x9f\x98", Encoding.Utf8) == "\u{FFFD}"
+    assert decode(b"\xc2", Encoding.Utf8) == "\u{FFFD}"
+    assert decode(b"\x80\xbf", Encoding.Utf8) == "\u{FFFD}\u{FFFD}"
+    assert decode(b"\xf5\x80\x80\x80", Encoding.Utf8) == "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+}
+
+test "bom sniff and decode strip" {
+    let empty: [u8; 0] = b""
+    assert sniff_bom(empty).is_none()
+    assert sniff_bom(b"hi").is_none()
+    assert sniff_bom(b"\xef\xbb") .is_none()
+    assert (sniff_bom(b"\xef\xbb\xbfhi") ?? Encoding.Ascii) == Encoding.Utf8
+    assert (sniff_bom(b"\xfe\xff\x00h") ?? Encoding.Ascii) == Encoding.Utf16Be
+    assert (sniff_bom(b"\xff\xfeh\x00") ?? Encoding.Ascii) == Encoding.Utf16Le
+    assert decode(b"\xef\xbb\xbfhi", Encoding.Utf8) == "hi"
+    assert decode(b"\xef\xbb\xbfhi", Encoding.Windows1252) == "hi"
+    assert decode(b"\xef\xbb\xbf", Encoding.Utf8) == ""
+    assert decode(b"\xff\xfeh\x00", Encoding.Utf8) == "h"
+    assert decode(b"\xfe\xff\x00h", Encoding.Windows1252) == "h"
+    assert decode(b"\xff\xfe\x41\x00\x42\x00", Encoding.Utf16Le) == "AB"
+    assert decode(b"\xfe\xff\x00\x41\x00\x42", Encoding.Utf16Be) == "AB"
+}
+
+test "utf-16le and utf-16be decoders" {
+    assert decode(b"\x41\x00\x42\x00", Encoding.Utf16Le) == "AB"
+    assert decode(b"\x00\x41\x00\x42", Encoding.Utf16Be) == "AB"
+    assert decode(b"\x3d\xd8\x00\xde", Encoding.Utf16Le) == "😀"
+    assert decode(b"\xd8\x3d\xde\x00", Encoding.Utf16Be) == "😀"
+    assert decode(b"\xa9\x00", Encoding.Utf16Le) == "©"
+    assert decode(b"\x00\xa9", Encoding.Utf16Be) == "©"
+    // lone leading surrogate followed by a non-trailing unit: error + reprocess
+    assert decode(b"\x00\xd8\x41\x00", Encoding.Utf16Le) == "\u{FFFD}A"
+    assert decode(b"\xd8\x00\x00\x41", Encoding.Utf16Be) == "\u{FFFD}A"
+    // lone trailing surrogate
+    assert decode(b"\x00\xdc", Encoding.Utf16Le) == "\u{FFFD}"
+    assert decode(b"\xdc\x00", Encoding.Utf16Be) == "\u{FFFD}"
+    // truncated leading surrogate at end of stream
+    assert decode(b"\x00\xd8", Encoding.Utf16Le) == "\u{FFFD}"
+    // odd trailing byte
+    assert decode(b"\x41\x00\x42", Encoding.Utf16Le) == "A\u{FFFD}"
+    // leading surrogate, another leading surrogate, then trailing surrogate
+    assert decode(b"\x00\xd8\x00\xd8\x00\xdc", Encoding.Utf16Le) == "\u{FFFD}\u{10000}"
+}
+
+test "legacy single-byte decoders (whatwg index vectors)" {
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Ibm866) == "A\u{410}\u{431}\u{2591}\u{2514}\u{440}\u{449}\u{401}\u{A0}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_2) == "A\u{80}\u{104}\u{B0}\u{154}\u{155}\u{E9}\u{111}\u{2D9}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_3) == "A\u{80}\u{126}\u{B0}\u{C0}\u{E0}\u{E9}\u{FFFD}\u{2D9}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_4) == "A\u{80}\u{104}\u{B0}\u{100}\u{101}\u{E9}\u{111}\u{2D9}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_5) == "A\u{80}\u{401}\u{410}\u{420}\u{440}\u{449}\u{2116}\u{45F}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_6) == "A\u{80}\u{FFFD}\u{FFFD}\u{FFFD}\u{640}\u{649}\u{650}\u{FFFD}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_7) == "A\u{80}\u{2018}\u{B0}\u{390}\u{3B0}\u{3B9}\u{3C0}\u{FFFD}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_8) == "A\u{80}\u{FFFD}\u{B0}\u{FFFD}\u{5D0}\u{5D9}\u{5E0}\u{FFFD}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_8I) == "A\u{80}\u{FFFD}\u{B0}\u{FFFD}\u{5D0}\u{5D9}\u{5E0}\u{FFFD}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_10) == "A\u{80}\u{104}\u{B0}\u{100}\u{101}\u{E9}\u{F0}\u{138}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_13) == "A\u{80}\u{201D}\u{B0}\u{104}\u{105}\u{E9}\u{161}\u{2019}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_14) == "A\u{80}\u{1E02}\u{1E1E}\u{C0}\u{E0}\u{E9}\u{175}\u{FF}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_15) == "A\u{80}\u{A1}\u{B0}\u{C0}\u{E0}\u{E9}\u{F0}\u{FF}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Iso8859_16) == "A\u{80}\u{104}\u{B0}\u{C0}\u{E0}\u{E9}\u{111}\u{FF}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Koi8R) == "A\u{2500}\u{2551}\u{255F}\u{44E}\u{42E}\u{418}\u{41F}\u{42A}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Koi8U) == "A\u{2500}\u{2551}\u{255F}\u{44E}\u{42E}\u{418}\u{41F}\u{42A}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Macintosh) == "A\u{C4}\u{B0}\u{221E}\u{BF}\u{2021}\u{C8}\u{F8FF}\u{2C7}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Windows874) == "A\u{20AC}\u{E01}\u{E10}\u{E20}\u{E40}\u{E49}\u{E50}\u{FFFD}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Windows1250) == "A\u{20AC}\u{2C7}\u{B0}\u{154}\u{155}\u{E9}\u{111}\u{2D9}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Windows1251) == "A\u{402}\u{40E}\u{B0}\u{410}\u{430}\u{439}\u{440}\u{44F}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Windows1252) == "A\u{20AC}\u{A1}\u{B0}\u{C0}\u{E0}\u{E9}\u{F0}\u{FF}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Windows1253) == "A\u{20AC}\u{385}\u{B0}\u{390}\u{3B0}\u{3B9}\u{3C0}\u{FFFD}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Windows1254) == "A\u{20AC}\u{A1}\u{B0}\u{C0}\u{E0}\u{E9}\u{11F}\u{FF}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Windows1255) == "A\u{20AC}\u{A1}\u{B0}\u{5B0}\u{5D0}\u{5D9}\u{5E0}\u{FFFD}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Windows1256) == "A\u{20AC}\u{60C}\u{B0}\u{6C1}\u{E0}\u{E9}\u{64B}\u{6D2}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Windows1257) == "A\u{20AC}\u{FFFD}\u{B0}\u{104}\u{105}\u{E9}\u{161}\u{2D9}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.Windows1258) == "A\u{20AC}\u{A1}\u{B0}\u{C0}\u{E0}\u{E9}\u{111}\u{FF}"
+    assert decode(b"\x41\x80\xa1\xb0\xc0\xe0\xe9\xf0\xff", Encoding.XMacCyrillic) == "A\u{410}\u{B0}\u{221E}\u{458}\u{430}\u{439}\u{440}\u{20AC}"
+    // windows-1252 maps the five C1 gaps (0x81, 0x8D, 0x8F, 0x90, 0x9D) to U+0081.. per the WHATWG index
+    assert decode(b"\x81\x8d\x8f\x90\x9d", Encoding.Windows1252) == "\u{81}\u{8D}\u{8F}\u{90}\u{9D}"
+    // the compatibility encodings keep their non-WHATWG meanings
+    assert decode(b"\x80\x81\x9f\xff", Encoding.Latin1) == "\u{80}\u{81}\u{9f}\u{ff}"
+    assert decode(b"\x41\x80\xff", Encoding.Ascii) == "A\u{FFFD}\u{FFFD}"
+}
+
+test "gbk and gb18030 decoder" {
+    assert decode(b"A\x80B", Encoding.Gbk) == "A\u{20AC}B"
+    assert decode(b"A\x80B", Encoding.Gb18030) == "A\u{20AC}B"
+    assert decode(b"\xc4\xe3", Encoding.Gbk) == "\u{4F60}"
+    assert decode(b"\xc4\xe3", Encoding.Gb18030) == "\u{4F60}"
+    assert decode(b"\x81\x40", Encoding.Gbk) == "\u{4E02}"
+    assert decode(b"\x81\x40", Encoding.Gb18030) == "\u{4E02}"
+    assert decode(b"\x90\x30\x81\x30", Encoding.Gbk) == "\u{10000}"
+    assert decode(b"\x94\x39\xfc\x36", Encoding.Gbk) == "\u{1F600}"
+    assert decode(b"\x81\x35\xf4\x37", Encoding.Gbk) == "\u{E7C7}"
+    // invalid 4-byte sequence: restore second, third, byte and reprocess them
+    assert decode(b"\x81\x30\x81\x41", Encoding.Gbk) == "\u{FFFD}0\u{4E04}"
+    // second byte restored after bad third byte
+    assert decode(b"\x81\x30\x41", Encoding.Gbk) == "\u{FFFD}0A"
+    assert decode(b"\x81\x30", Encoding.Gbk) == "\u{FFFD}"
+    assert decode(b"\x81\x20\x41", Encoding.Gbk) == "\u{FFFD} A"
+    assert decode(b"\x81\x80", Encoding.Gbk) == "\u{4E90}"
+    assert decode(b"\x61\x62\x81", Encoding.Gbk) == "ab\u{FFFD}"
+    assert decode(b"\xff", Encoding.Gbk) == "\u{FFFD}"
+    assert decode(b"\x85\x30\x81\x30", Encoding.Gbk) == "\u{FFFD}"
+}
+
+test "big5 decoder" {
+    assert decode(b"\xa4\x40", Encoding.Big5) == "\u{4E00}"
+    assert decode(b"\x87\x45", Encoding.Big5) == "\u{27267}"
+    assert decode(b"\x88\x62", Encoding.Big5) == "\u{CA}\u{304}"
+    assert decode(b"\x88\x64", Encoding.Big5) == "\u{CA}\u{30C}"
+    assert decode(b"\x88\xa3", Encoding.Big5) == "\u{EA}\u{304}"
+    assert decode(b"\x88\xa5", Encoding.Big5) == "\u{EA}\u{30C}"
+    assert decode(b"\x81\x41", Encoding.Big5) == "\u{FFFD}A"
+    assert decode(b"\xa4\x80", Encoding.Big5) == "\u{FFFD}"
+    assert decode(b"\xa4", Encoding.Big5) == "\u{FFFD}"
+    assert decode(b"\x80", Encoding.Big5) == "\u{FFFD}"
+}
+
+test "euc-jp decoder" {
+    assert decode(b"\xa4\xa2", Encoding.EucJp) == "\u{3042}"
+    assert decode(b"\x8e\xb1", Encoding.EucJp) == "\u{FF71}"
+    assert decode(b"\x8f\xa2\xaf", Encoding.EucJp) == "\u{2D8}"
+    assert decode(b"\x8e\x41", Encoding.EucJp) == "\u{FFFD}A"
+    assert decode(b"\x8f\x41", Encoding.EucJp) == "\u{FFFD}A"
+    assert decode(b"\xa1\x41", Encoding.EucJp) == "\u{FFFD}A"
+    assert decode(b"\xa4", Encoding.EucJp) == "\u{FFFD}"
+    assert decode(b"\x80", Encoding.EucJp) == "\u{FFFD}"
+}
+
+test "iso-2022-jp decoder" {
+    assert decode(b"hello", Encoding.Iso2022Jp) == "hello"
+    assert decode(b"\x1b\x24\x42\x24\x22\x1b\x28\x42", Encoding.Iso2022Jp) == "\u{3042}"
+    assert decode(b"\x1b\x28\x4a\x5c\x7e\x1b\x28\x42", Encoding.Iso2022Jp) == "\u{A5}\u{203E}"
+    assert decode(b"\x1b\x28\x49\x21\x31\x1b\x28\x42", Encoding.Iso2022Jp) == "\u{FF61}\u{FF71}"
+    assert decode(b"\x1b\x28\x42\x1b\x28\x42\x41", Encoding.Iso2022Jp) == "\u{FFFD}A"
+    assert decode(b"\x1b\x28\x58\x59\x5a", Encoding.Iso2022Jp) == "\u{FFFD}(XYZ"
+    assert decode(b"\x1b\x24\x42\x24", Encoding.Iso2022Jp) == "\u{FFFD}"
+    assert decode(b"\x1b\x28", Encoding.Iso2022Jp) == "\u{FFFD}("
+    assert decode(b"\x61\x0e\x62", Encoding.Iso2022Jp) == "a\u{FFFD}b"
+    assert decode(b"\x80", Encoding.Iso2022Jp) == "\u{FFFD}"
+    assert decode(b"\x1b\x24\x42\x24\x20\x41", Encoding.Iso2022Jp) == "\u{FFFD}\u{FFFD}"
+}
+
+test "shift_jis decoder" {
+    assert decode(b"\x82\xa0", Encoding.ShiftJis) == "\u{3042}"
+    assert decode(b"\xb1", Encoding.ShiftJis) == "\u{FF71}"
+    assert decode(b"\xf0\x40", Encoding.ShiftJis) == "\u{E000}"
+    assert decode(b"\x80", Encoding.ShiftJis) == "\u{80}"
+    assert decode(b"\x81\x7f", Encoding.ShiftJis) == "\u{FFFD}\u{7F}"
+    assert decode(b"\xa0", Encoding.ShiftJis) == "\u{FFFD}"
+    assert decode(b"\xfd", Encoding.ShiftJis) == "\u{FFFD}"
+    assert decode(b"\x82", Encoding.ShiftJis) == "\u{FFFD}"
+}
+
+test "euc-kr decoder" {
+    assert decode(b"\xb0\xa1", Encoding.EucKr) == "\u{AC00}"
+    assert decode(b"\x81\x40", Encoding.EucKr) == "\u{FFFD}@"
+    assert decode(b"\x80", Encoding.EucKr) == "\u{FFFD}"
+    assert decode(b"\xff", Encoding.EucKr) == "\u{FFFD}"
+    assert decode(b"\xb0", Encoding.EucKr) == "\u{FFFD}"
+}
+
+test "x-user-defined and replacement decoders" {
+    assert decode(b"A\x80\xff", Encoding.XUserDefined) == "A\u{F780}\u{F7FF}"
+    assert decode(b"abc", Encoding.Replacement) == "\u{FFFD}"
+    assert decode(b"\xff\xfe", Encoding.Replacement) == ""
+    assert decode(b"", Encoding.Replacement) == ""
+}
+
 test "sniff charset parameter" {
     let empty: [u8; 0] = b""
     assert sniff("text/html; charset=windows-1252", empty) == Encoding.Windows1252
-    assert sniff("text/html", empty) == Encoding.Utf8
-    assert sniff("text/html; charset=\"iso-8859-1\"", empty) == Encoding.Latin1
+    assert sniff("text/html", empty) == Encoding.Windows1252
+    assert sniff("text/html; charset=\"iso-8859-1\"", empty) == Encoding.Windows1252
+    assert sniff("text/html; charset=\"shift_jis\"", empty) == Encoding.ShiftJis
+    assert sniff("text/html; charset = 'windows-1251'", empty) == Encoding.Windows1251
+    assert sniff("text/html; boundary=x; charset=koi8-r", empty) == Encoding.Koi8R
+    assert sniff("text/html;charset=UTF-8", empty) == Encoding.Utf8
+    assert sniff("text/html; charset=unknown", empty) == Encoding.Windows1252
+    assert sniff("", empty) == Encoding.Windows1252
+    assert (sniff_content_type("text/html; charset=windows-1252") ?? Encoding.Utf8) == Encoding.Windows1252
+    assert (sniff_content_type("text/html; charset=\"utf-8\"") ?? Encoding.Utf8) == Encoding.Utf8
+    assert sniff_content_type("text/html").is_none()
+    assert sniff_content_type("text/html; charset=bogus").is_none()
+}
+
+test "sniff order: bom before header before meta before default" {
+    assert sniff("text/html; charset=windows-1251", b"\xef\xbb\xbf<meta charset=\"windows-1252\">") == Encoding.Utf8
+    assert sniff("text/html; charset=windows-1251", b"\xff\xfeh\x00") == Encoding.Utf16Le
+    assert sniff("text/html", b"\xfe\xff\x00h") == Encoding.Utf16Be
+    assert sniff("text/html; charset=windows-1251", b"<meta charset=\"shift_jis\">") == Encoding.Windows1251
+    assert sniff("text/html", b"<meta charset=\"shift_jis\">") == Encoding.ShiftJis
+    assert sniff("", b"<meta charset=\"windows-1250\">") == Encoding.Windows1250
+    assert sniff("text/html", b"plain text") == Encoding.Windows1252
+}
+
+test "sniff meta prescan" {
+    assert sniff("text/html", b"<html><head><META CHARSET='utf-8'></head>") == Encoding.Utf8
+    assert sniff("text/html", b"<meta charset=windows-1250>") == Encoding.Windows1250
+    assert sniff("text/html", b"<!-- <meta charset=\"utf-8\"> --><meta charset=\"windows-1252\">") == Encoding.Windows1252
+    assert sniff("text/html", b"<meta http-equiv=\"Content-Type\" content=\"text/html; charset=iso-8859-2\">") == Encoding.Iso8859_2
+    assert sniff("text/html", b"<meta content=\"text/html; charset=windows-1251\" http-equiv=\"content-type\">") == Encoding.Windows1251
+    assert sniff("text/html", b"<meta content=\"text/html; charset=windows-1251\">") == Encoding.Windows1252
+    assert sniff("text/html", b"<meta http-equiv=\"content-type\" content=\"text/html; charset=windows-1251\" charset=\"utf-8\">") == Encoding.Utf8
+    assert sniff("text/html", b"<meta charset=\"utf-8\" charset=\"windows-1251\">") == Encoding.Utf8
+    assert sniff("text/html", b"<meta charset=\"utf-16\">") == Encoding.Utf8
+    assert sniff("text/html", b"<meta charset=\"utf-16le\">") == Encoding.Utf8
+    assert sniff("text/html", b"<meta charset=\"x-user-defined\">") == Encoding.Windows1252
+    assert sniff("text/html", b"<meta charset=\"iso-8859-1\">") == Encoding.Windows1252
+    assert sniff("text/html", b"<meta charset=\"replacement\">") == Encoding.Replacement
+    assert sniff("text/html", b"<meta charset=\"bogus\" content=\"text/html; charset=utf-8\" http-equiv=\"content-type\">") == Encoding.Windows1252
+    assert sniff("text/html", b"<div title=\"<meta charset=utf-8>\"><meta charset=windows-1251>") == Encoding.Windows1251
+    assert sniff("text/html", b"<meta name=\"x\" charset=\"koi8-u\">") == Encoding.Koi8U
+    assert sniff("text/html", b"<meta charset=koi8-u/>") == Encoding.Windows1252
+    // declarations after the first 1024 bytes are ignored
+    let pad = std.bytes.Bytes.new()
+    for i in 0..1024 { pad.push_byte('a') }
+    pad.push_str("<meta charset=\"utf-8\">")
+    assert sniff("text/html", pad.view_of()) == Encoding.Windows1252
+    let pad2 = std.bytes.Bytes.new()
+    for i in 0..1000 { pad2.push_byte('a') }
+    pad2.push_str("<meta charset=\"utf-8\">")
+    assert sniff("text/html", pad2.view_of()) == Encoding.Utf8
+}
+
+test "sniff xml declaration fallback" {
+    assert sniff("text/html", b"<?xml version=\"1.0\" encoding=\"windows-1251\"?><html></html>") == Encoding.Windows1251
+    assert sniff("text/html", b"<?xml version=\"1.0\" encoding=\"utf-16\"?><html></html>") == Encoding.Utf8
+    assert sniff("text/html", b"<?xml version=\"1.0\"?><html></html>") == Encoding.Windows1252
+    assert sniff("text/html", b"\x3c\x00\x3f\x00\x78\x00") == Encoding.Utf16Le
+    assert sniff("text/html", b"\x00\x3c\x00\x3f\x00\x78") == Encoding.Utf16Be
+    assert (xml_encoding(b"<?xml version='1.0' encoding='shift_jis'?>") ?? Encoding.Ascii) == Encoding.ShiftJis
+    assert xml_encoding(b"<html>").is_none()
+    assert (extract_charset_from_meta("text/html; charset=windows-1251") ?? Encoding.Ascii) == Encoding.Windows1251
+    assert (extract_charset_from_meta("text/html;charset = 'utf-8'") ?? Encoding.Ascii) == Encoding.Utf8
+    assert extract_charset_from_meta("text/html").is_none()
+    assert extract_charset_from_meta("text/html; charset=").is_none()
+}
+
+test "encode utf-8 and windows-1252" {
+    assert bytes_eq(encode("hello", Encoding.Utf8), b"hello")
+    assert bytes_eq(encode("café €", Encoding.Utf8), std.bytes.of_str("café €"))
+    assert bytes_eq(encode("café €", Encoding.Windows1252), b"caf\xe9 \x80")
+    assert bytes_eq(encode("€", Encoding.Windows1252), b"\x80")
+    assert bytes_eq(encode("😀", Encoding.Windows1252), b"&#128512;")
+    assert bytes_eq(encode("\u{81}", Encoding.Windows1252), b"\x81")
+    assert bytes_eq(encode("\u{100}", Encoding.Windows1252), b"&#256;")
+    assert bytes_eq(encode("é", Encoding.Latin1), b"\xe9")
+    assert bytes_eq(encode("😀", Encoding.Latin1), b"&#128512;")
+    assert bytes_eq(encode("é", Encoding.Ascii), b"&#233;")
+    assert bytes_eq(encode("é", Encoding.Windows1251), std.bytes.of_str("é"))
+    let round = encode("Grüße €", Encoding.Windows1252)
+    assert decode(round.view_of(), Encoding.Windows1252) == "Grüße €"
+}
+test "single-byte full high-byte tables" {
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Ibm866) == "\u{410}\u{411}\u{412}\u{413}\u{414}\u{415}\u{416}\u{417}\u{418}\u{419}\u{41A}\u{41B}\u{41C}\u{41D}\u{41E}\u{41F}\u{420}\u{421}\u{422}\u{423}\u{424}\u{425}\u{426}\u{427}\u{428}\u{429}\u{42A}\u{42B}\u{42C}\u{42D}\u{42E}\u{42F}\u{430}\u{431}\u{432}\u{433}\u{434}\u{435}\u{436}\u{437}\u{438}\u{439}\u{43A}\u{43B}\u{43C}\u{43D}\u{43E}\u{43F}\u{2591}\u{2592}\u{2593}\u{2502}\u{2524}\u{2561}\u{2562}\u{2556}\u{2555}\u{2563}\u{2551}\u{2557}\u{255D}\u{255C}\u{255B}\u{2510}\u{2514}\u{2534}\u{252C}\u{251C}\u{2500}\u{253C}\u{255E}\u{255F}\u{255A}\u{2554}\u{2569}\u{2566}\u{2560}\u{2550}\u{256C}\u{2567}\u{2568}\u{2564}\u{2565}\u{2559}\u{2558}\u{2552}\u{2553}\u{256B}\u{256A}\u{2518}\u{250C}\u{2588}\u{2584}\u{258C}\u{2590}\u{2580}\u{440}\u{441}\u{442}\u{443}\u{444}\u{445}\u{446}\u{447}\u{448}\u{449}\u{44A}\u{44B}\u{44C}\u{44D}\u{44E}\u{44F}\u{401}\u{451}\u{404}\u{454}\u{407}\u{457}\u{40E}\u{45E}\u{B0}\u{2219}\u{B7}\u{221A}\u{2116}\u{A4}\u{25A0}\u{A0}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Iso8859_2) == "\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{104}\u{2D8}\u{141}\u{A4}\u{13D}\u{15A}\u{A7}\u{A8}\u{160}\u{15E}\u{164}\u{179}\u{AD}\u{17D}\u{17B}\u{B0}\u{105}\u{2DB}\u{142}\u{B4}\u{13E}\u{15B}\u{2C7}\u{B8}\u{161}\u{15F}\u{165}\u{17A}\u{2DD}\u{17E}\u{17C}\u{154}\u{C1}\u{C2}\u{102}\u{C4}\u{139}\u{106}\u{C7}\u{10C}\u{C9}\u{118}\u{CB}\u{11A}\u{CD}\u{CE}\u{10E}\u{110}\u{143}\u{147}\u{D3}\u{D4}\u{150}\u{D6}\u{D7}\u{158}\u{16E}\u{DA}\u{170}\u{DC}\u{DD}\u{162}\u{DF}\u{155}\u{E1}\u{E2}\u{103}\u{E4}\u{13A}\u{107}\u{E7}\u{10D}\u{E9}\u{119}\u{EB}\u{11B}\u{ED}\u{EE}\u{10F}\u{111}\u{144}\u{148}\u{F3}\u{F4}\u{151}\u{F6}\u{F7}\u{159}\u{16F}\u{FA}\u{171}\u{FC}\u{FD}\u{163}\u{2D9}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Iso8859_3) == "\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{126}\u{2D8}\u{A3}\u{A4}\u{FFFD}\u{124}\u{A7}\u{A8}\u{130}\u{15E}\u{11E}\u{134}\u{AD}\u{FFFD}\u{17B}\u{B0}\u{127}\u{B2}\u{B3}\u{B4}\u{B5}\u{125}\u{B7}\u{B8}\u{131}\u{15F}\u{11F}\u{135}\u{BD}\u{FFFD}\u{17C}\u{C0}\u{C1}\u{C2}\u{FFFD}\u{C4}\u{10A}\u{108}\u{C7}\u{C8}\u{C9}\u{CA}\u{CB}\u{CC}\u{CD}\u{CE}\u{CF}\u{FFFD}\u{D1}\u{D2}\u{D3}\u{D4}\u{120}\u{D6}\u{D7}\u{11C}\u{D9}\u{DA}\u{DB}\u{DC}\u{16C}\u{15C}\u{DF}\u{E0}\u{E1}\u{E2}\u{FFFD}\u{E4}\u{10B}\u{109}\u{E7}\u{E8}\u{E9}\u{EA}\u{EB}\u{EC}\u{ED}\u{EE}\u{EF}\u{FFFD}\u{F1}\u{F2}\u{F3}\u{F4}\u{121}\u{F6}\u{F7}\u{11D}\u{F9}\u{FA}\u{FB}\u{FC}\u{16D}\u{15D}\u{2D9}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Iso8859_4) == "\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{104}\u{138}\u{156}\u{A4}\u{128}\u{13B}\u{A7}\u{A8}\u{160}\u{112}\u{122}\u{166}\u{AD}\u{17D}\u{AF}\u{B0}\u{105}\u{2DB}\u{157}\u{B4}\u{129}\u{13C}\u{2C7}\u{B8}\u{161}\u{113}\u{123}\u{167}\u{14A}\u{17E}\u{14B}\u{100}\u{C1}\u{C2}\u{C3}\u{C4}\u{C5}\u{C6}\u{12E}\u{10C}\u{C9}\u{118}\u{CB}\u{116}\u{CD}\u{CE}\u{12A}\u{110}\u{145}\u{14C}\u{136}\u{D4}\u{D5}\u{D6}\u{D7}\u{D8}\u{172}\u{DA}\u{DB}\u{DC}\u{168}\u{16A}\u{DF}\u{101}\u{E1}\u{E2}\u{E3}\u{E4}\u{E5}\u{E6}\u{12F}\u{10D}\u{E9}\u{119}\u{EB}\u{117}\u{ED}\u{EE}\u{12B}\u{111}\u{146}\u{14D}\u{137}\u{F4}\u{F5}\u{F6}\u{F7}\u{F8}\u{173}\u{FA}\u{FB}\u{FC}\u{169}\u{16B}\u{2D9}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Iso8859_5) == "\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{401}\u{402}\u{403}\u{404}\u{405}\u{406}\u{407}\u{408}\u{409}\u{40A}\u{40B}\u{40C}\u{AD}\u{40E}\u{40F}\u{410}\u{411}\u{412}\u{413}\u{414}\u{415}\u{416}\u{417}\u{418}\u{419}\u{41A}\u{41B}\u{41C}\u{41D}\u{41E}\u{41F}\u{420}\u{421}\u{422}\u{423}\u{424}\u{425}\u{426}\u{427}\u{428}\u{429}\u{42A}\u{42B}\u{42C}\u{42D}\u{42E}\u{42F}\u{430}\u{431}\u{432}\u{433}\u{434}\u{435}\u{436}\u{437}\u{438}\u{439}\u{43A}\u{43B}\u{43C}\u{43D}\u{43E}\u{43F}\u{440}\u{441}\u{442}\u{443}\u{444}\u{445}\u{446}\u{447}\u{448}\u{449}\u{44A}\u{44B}\u{44C}\u{44D}\u{44E}\u{44F}\u{2116}\u{451}\u{452}\u{453}\u{454}\u{455}\u{456}\u{457}\u{458}\u{459}\u{45A}\u{45B}\u{45C}\u{A7}\u{45E}\u{45F}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Iso8859_6) == "\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{FFFD}\u{FFFD}\u{FFFD}\u{A4}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{60C}\u{AD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{61B}\u{FFFD}\u{FFFD}\u{FFFD}\u{61F}\u{FFFD}\u{621}\u{622}\u{623}\u{624}\u{625}\u{626}\u{627}\u{628}\u{629}\u{62A}\u{62B}\u{62C}\u{62D}\u{62E}\u{62F}\u{630}\u{631}\u{632}\u{633}\u{634}\u{635}\u{636}\u{637}\u{638}\u{639}\u{63A}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{640}\u{641}\u{642}\u{643}\u{644}\u{645}\u{646}\u{647}\u{648}\u{649}\u{64A}\u{64B}\u{64C}\u{64D}\u{64E}\u{64F}\u{650}\u{651}\u{652}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Iso8859_7) == "\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{2018}\u{2019}\u{A3}\u{20AC}\u{20AF}\u{A6}\u{A7}\u{A8}\u{A9}\u{37A}\u{AB}\u{AC}\u{AD}\u{FFFD}\u{2015}\u{B0}\u{B1}\u{B2}\u{B3}\u{384}\u{385}\u{386}\u{B7}\u{388}\u{389}\u{38A}\u{BB}\u{38C}\u{BD}\u{38E}\u{38F}\u{390}\u{391}\u{392}\u{393}\u{394}\u{395}\u{396}\u{397}\u{398}\u{399}\u{39A}\u{39B}\u{39C}\u{39D}\u{39E}\u{39F}\u{3A0}\u{3A1}\u{FFFD}\u{3A3}\u{3A4}\u{3A5}\u{3A6}\u{3A7}\u{3A8}\u{3A9}\u{3AA}\u{3AB}\u{3AC}\u{3AD}\u{3AE}\u{3AF}\u{3B0}\u{3B1}\u{3B2}\u{3B3}\u{3B4}\u{3B5}\u{3B6}\u{3B7}\u{3B8}\u{3B9}\u{3BA}\u{3BB}\u{3BC}\u{3BD}\u{3BE}\u{3BF}\u{3C0}\u{3C1}\u{3C2}\u{3C3}\u{3C4}\u{3C5}\u{3C6}\u{3C7}\u{3C8}\u{3C9}\u{3CA}\u{3CB}\u{3CC}\u{3CD}\u{3CE}\u{FFFD}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Iso8859_8) == "\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{FFFD}\u{A2}\u{A3}\u{A4}\u{A5}\u{A6}\u{A7}\u{A8}\u{A9}\u{D7}\u{AB}\u{AC}\u{AD}\u{AE}\u{AF}\u{B0}\u{B1}\u{B2}\u{B3}\u{B4}\u{B5}\u{B6}\u{B7}\u{B8}\u{B9}\u{F7}\u{BB}\u{BC}\u{BD}\u{BE}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{2017}\u{5D0}\u{5D1}\u{5D2}\u{5D3}\u{5D4}\u{5D5}\u{5D6}\u{5D7}\u{5D8}\u{5D9}\u{5DA}\u{5DB}\u{5DC}\u{5DD}\u{5DE}\u{5DF}\u{5E0}\u{5E1}\u{5E2}\u{5E3}\u{5E4}\u{5E5}\u{5E6}\u{5E7}\u{5E8}\u{5E9}\u{5EA}\u{FFFD}\u{FFFD}\u{200E}\u{200F}\u{FFFD}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Iso8859_10) == "\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{104}\u{112}\u{122}\u{12A}\u{128}\u{136}\u{A7}\u{13B}\u{110}\u{160}\u{166}\u{17D}\u{AD}\u{16A}\u{14A}\u{B0}\u{105}\u{113}\u{123}\u{12B}\u{129}\u{137}\u{B7}\u{13C}\u{111}\u{161}\u{167}\u{17E}\u{2015}\u{16B}\u{14B}\u{100}\u{C1}\u{C2}\u{C3}\u{C4}\u{C5}\u{C6}\u{12E}\u{10C}\u{C9}\u{118}\u{CB}\u{116}\u{CD}\u{CE}\u{CF}\u{D0}\u{145}\u{14C}\u{D3}\u{D4}\u{D5}\u{D6}\u{168}\u{D8}\u{172}\u{DA}\u{DB}\u{DC}\u{DD}\u{DE}\u{DF}\u{101}\u{E1}\u{E2}\u{E3}\u{E4}\u{E5}\u{E6}\u{12F}\u{10D}\u{E9}\u{119}\u{EB}\u{117}\u{ED}\u{EE}\u{EF}\u{F0}\u{146}\u{14D}\u{F3}\u{F4}\u{F5}\u{F6}\u{169}\u{F8}\u{173}\u{FA}\u{FB}\u{FC}\u{FD}\u{FE}\u{138}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Iso8859_13) == "\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{201D}\u{A2}\u{A3}\u{A4}\u{201E}\u{A6}\u{A7}\u{D8}\u{A9}\u{156}\u{AB}\u{AC}\u{AD}\u{AE}\u{C6}\u{B0}\u{B1}\u{B2}\u{B3}\u{201C}\u{B5}\u{B6}\u{B7}\u{F8}\u{B9}\u{157}\u{BB}\u{BC}\u{BD}\u{BE}\u{E6}\u{104}\u{12E}\u{100}\u{106}\u{C4}\u{C5}\u{118}\u{112}\u{10C}\u{C9}\u{179}\u{116}\u{122}\u{136}\u{12A}\u{13B}\u{160}\u{143}\u{145}\u{D3}\u{14C}\u{D5}\u{D6}\u{D7}\u{172}\u{141}\u{15A}\u{16A}\u{DC}\u{17B}\u{17D}\u{DF}\u{105}\u{12F}\u{101}\u{107}\u{E4}\u{E5}\u{119}\u{113}\u{10D}\u{E9}\u{17A}\u{117}\u{123}\u{137}\u{12B}\u{13C}\u{161}\u{144}\u{146}\u{F3}\u{14D}\u{F5}\u{F6}\u{F7}\u{173}\u{142}\u{15B}\u{16B}\u{FC}\u{17C}\u{17E}\u{2019}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Iso8859_14) == "\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{1E02}\u{1E03}\u{A3}\u{10A}\u{10B}\u{1E0A}\u{A7}\u{1E80}\u{A9}\u{1E82}\u{1E0B}\u{1EF2}\u{AD}\u{AE}\u{178}\u{1E1E}\u{1E1F}\u{120}\u{121}\u{1E40}\u{1E41}\u{B6}\u{1E56}\u{1E81}\u{1E57}\u{1E83}\u{1E60}\u{1EF3}\u{1E84}\u{1E85}\u{1E61}\u{C0}\u{C1}\u{C2}\u{C3}\u{C4}\u{C5}\u{C6}\u{C7}\u{C8}\u{C9}\u{CA}\u{CB}\u{CC}\u{CD}\u{CE}\u{CF}\u{174}\u{D1}\u{D2}\u{D3}\u{D4}\u{D5}\u{D6}\u{1E6A}\u{D8}\u{D9}\u{DA}\u{DB}\u{DC}\u{DD}\u{176}\u{DF}\u{E0}\u{E1}\u{E2}\u{E3}\u{E4}\u{E5}\u{E6}\u{E7}\u{E8}\u{E9}\u{EA}\u{EB}\u{EC}\u{ED}\u{EE}\u{EF}\u{175}\u{F1}\u{F2}\u{F3}\u{F4}\u{F5}\u{F6}\u{1E6B}\u{F8}\u{F9}\u{FA}\u{FB}\u{FC}\u{FD}\u{177}\u{FF}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Iso8859_15) == "\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{A1}\u{A2}\u{A3}\u{20AC}\u{A5}\u{160}\u{A7}\u{161}\u{A9}\u{AA}\u{AB}\u{AC}\u{AD}\u{AE}\u{AF}\u{B0}\u{B1}\u{B2}\u{B3}\u{17D}\u{B5}\u{B6}\u{B7}\u{17E}\u{B9}\u{BA}\u{BB}\u{152}\u{153}\u{178}\u{BF}\u{C0}\u{C1}\u{C2}\u{C3}\u{C4}\u{C5}\u{C6}\u{C7}\u{C8}\u{C9}\u{CA}\u{CB}\u{CC}\u{CD}\u{CE}\u{CF}\u{D0}\u{D1}\u{D2}\u{D3}\u{D4}\u{D5}\u{D6}\u{D7}\u{D8}\u{D9}\u{DA}\u{DB}\u{DC}\u{DD}\u{DE}\u{DF}\u{E0}\u{E1}\u{E2}\u{E3}\u{E4}\u{E5}\u{E6}\u{E7}\u{E8}\u{E9}\u{EA}\u{EB}\u{EC}\u{ED}\u{EE}\u{EF}\u{F0}\u{F1}\u{F2}\u{F3}\u{F4}\u{F5}\u{F6}\u{F7}\u{F8}\u{F9}\u{FA}\u{FB}\u{FC}\u{FD}\u{FE}\u{FF}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Iso8859_16) == "\u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{104}\u{105}\u{141}\u{20AC}\u{201E}\u{160}\u{A7}\u{161}\u{A9}\u{218}\u{AB}\u{179}\u{AD}\u{17A}\u{17B}\u{B0}\u{B1}\u{10C}\u{142}\u{17D}\u{201D}\u{B6}\u{B7}\u{17E}\u{10D}\u{219}\u{BB}\u{152}\u{153}\u{178}\u{17C}\u{C0}\u{C1}\u{C2}\u{102}\u{C4}\u{106}\u{C6}\u{C7}\u{C8}\u{C9}\u{CA}\u{CB}\u{CC}\u{CD}\u{CE}\u{CF}\u{110}\u{143}\u{D2}\u{D3}\u{D4}\u{150}\u{D6}\u{15A}\u{170}\u{D9}\u{DA}\u{DB}\u{DC}\u{118}\u{21A}\u{DF}\u{E0}\u{E1}\u{E2}\u{103}\u{E4}\u{107}\u{E6}\u{E7}\u{E8}\u{E9}\u{EA}\u{EB}\u{EC}\u{ED}\u{EE}\u{EF}\u{111}\u{144}\u{F2}\u{F3}\u{F4}\u{151}\u{F6}\u{15B}\u{171}\u{F9}\u{FA}\u{FB}\u{FC}\u{119}\u{21B}\u{FF}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Koi8R) == "\u{2500}\u{2502}\u{250C}\u{2510}\u{2514}\u{2518}\u{251C}\u{2524}\u{252C}\u{2534}\u{253C}\u{2580}\u{2584}\u{2588}\u{258C}\u{2590}\u{2591}\u{2592}\u{2593}\u{2320}\u{25A0}\u{2219}\u{221A}\u{2248}\u{2264}\u{2265}\u{A0}\u{2321}\u{B0}\u{B2}\u{B7}\u{F7}\u{2550}\u{2551}\u{2552}\u{451}\u{2553}\u{2554}\u{2555}\u{2556}\u{2557}\u{2558}\u{2559}\u{255A}\u{255B}\u{255C}\u{255D}\u{255E}\u{255F}\u{2560}\u{2561}\u{401}\u{2562}\u{2563}\u{2564}\u{2565}\u{2566}\u{2567}\u{2568}\u{2569}\u{256A}\u{256B}\u{256C}\u{A9}\u{44E}\u{430}\u{431}\u{446}\u{434}\u{435}\u{444}\u{433}\u{445}\u{438}\u{439}\u{43A}\u{43B}\u{43C}\u{43D}\u{43E}\u{43F}\u{44F}\u{440}\u{441}\u{442}\u{443}\u{436}\u{432}\u{44C}\u{44B}\u{437}\u{448}\u{44D}\u{449}\u{447}\u{44A}\u{42E}\u{410}\u{411}\u{426}\u{414}\u{415}\u{424}\u{413}\u{425}\u{418}\u{419}\u{41A}\u{41B}\u{41C}\u{41D}\u{41E}\u{41F}\u{42F}\u{420}\u{421}\u{422}\u{423}\u{416}\u{412}\u{42C}\u{42B}\u{417}\u{428}\u{42D}\u{429}\u{427}\u{42A}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Koi8U) == "\u{2500}\u{2502}\u{250C}\u{2510}\u{2514}\u{2518}\u{251C}\u{2524}\u{252C}\u{2534}\u{253C}\u{2580}\u{2584}\u{2588}\u{258C}\u{2590}\u{2591}\u{2592}\u{2593}\u{2320}\u{25A0}\u{2219}\u{221A}\u{2248}\u{2264}\u{2265}\u{A0}\u{2321}\u{B0}\u{B2}\u{B7}\u{F7}\u{2550}\u{2551}\u{2552}\u{451}\u{454}\u{2554}\u{456}\u{457}\u{2557}\u{2558}\u{2559}\u{255A}\u{255B}\u{491}\u{45E}\u{255E}\u{255F}\u{2560}\u{2561}\u{401}\u{404}\u{2563}\u{406}\u{407}\u{2566}\u{2567}\u{2568}\u{2569}\u{256A}\u{490}\u{40E}\u{A9}\u{44E}\u{430}\u{431}\u{446}\u{434}\u{435}\u{444}\u{433}\u{445}\u{438}\u{439}\u{43A}\u{43B}\u{43C}\u{43D}\u{43E}\u{43F}\u{44F}\u{440}\u{441}\u{442}\u{443}\u{436}\u{432}\u{44C}\u{44B}\u{437}\u{448}\u{44D}\u{449}\u{447}\u{44A}\u{42E}\u{410}\u{411}\u{426}\u{414}\u{415}\u{424}\u{413}\u{425}\u{418}\u{419}\u{41A}\u{41B}\u{41C}\u{41D}\u{41E}\u{41F}\u{42F}\u{420}\u{421}\u{422}\u{423}\u{416}\u{412}\u{42C}\u{42B}\u{417}\u{428}\u{42D}\u{429}\u{427}\u{42A}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Macintosh) == "\u{C4}\u{C5}\u{C7}\u{C9}\u{D1}\u{D6}\u{DC}\u{E1}\u{E0}\u{E2}\u{E4}\u{E3}\u{E5}\u{E7}\u{E9}\u{E8}\u{EA}\u{EB}\u{ED}\u{EC}\u{EE}\u{EF}\u{F1}\u{F3}\u{F2}\u{F4}\u{F6}\u{F5}\u{FA}\u{F9}\u{FB}\u{FC}\u{2020}\u{B0}\u{A2}\u{A3}\u{A7}\u{2022}\u{B6}\u{DF}\u{AE}\u{A9}\u{2122}\u{B4}\u{A8}\u{2260}\u{C6}\u{D8}\u{221E}\u{B1}\u{2264}\u{2265}\u{A5}\u{B5}\u{2202}\u{2211}\u{220F}\u{3C0}\u{222B}\u{AA}\u{BA}\u{3A9}\u{E6}\u{F8}\u{BF}\u{A1}\u{AC}\u{221A}\u{192}\u{2248}\u{2206}\u{AB}\u{BB}\u{2026}\u{A0}\u{C0}\u{C3}\u{D5}\u{152}\u{153}\u{2013}\u{2014}\u{201C}\u{201D}\u{2018}\u{2019}\u{F7}\u{25CA}\u{FF}\u{178}\u{2044}\u{20AC}\u{2039}\u{203A}\u{FB01}\u{FB02}\u{2021}\u{B7}\u{201A}\u{201E}\u{2030}\u{C2}\u{CA}\u{C1}\u{CB}\u{C8}\u{CD}\u{CE}\u{CF}\u{CC}\u{D3}\u{D4}\u{F8FF}\u{D2}\u{DA}\u{DB}\u{D9}\u{131}\u{2C6}\u{2DC}\u{AF}\u{2D8}\u{2D9}\u{2DA}\u{B8}\u{2DD}\u{2DB}\u{2C7}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Windows874) == "\u{20AC}\u{81}\u{82}\u{83}\u{84}\u{2026}\u{86}\u{87}\u{88}\u{89}\u{8A}\u{8B}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2013}\u{2014}\u{98}\u{99}\u{9A}\u{9B}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{E01}\u{E02}\u{E03}\u{E04}\u{E05}\u{E06}\u{E07}\u{E08}\u{E09}\u{E0A}\u{E0B}\u{E0C}\u{E0D}\u{E0E}\u{E0F}\u{E10}\u{E11}\u{E12}\u{E13}\u{E14}\u{E15}\u{E16}\u{E17}\u{E18}\u{E19}\u{E1A}\u{E1B}\u{E1C}\u{E1D}\u{E1E}\u{E1F}\u{E20}\u{E21}\u{E22}\u{E23}\u{E24}\u{E25}\u{E26}\u{E27}\u{E28}\u{E29}\u{E2A}\u{E2B}\u{E2C}\u{E2D}\u{E2E}\u{E2F}\u{E30}\u{E31}\u{E32}\u{E33}\u{E34}\u{E35}\u{E36}\u{E37}\u{E38}\u{E39}\u{E3A}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{E3F}\u{E40}\u{E41}\u{E42}\u{E43}\u{E44}\u{E45}\u{E46}\u{E47}\u{E48}\u{E49}\u{E4A}\u{E4B}\u{E4C}\u{E4D}\u{E4E}\u{E4F}\u{E50}\u{E51}\u{E52}\u{E53}\u{E54}\u{E55}\u{E56}\u{E57}\u{E58}\u{E59}\u{E5A}\u{E5B}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Windows1250) == "\u{20AC}\u{81}\u{201A}\u{83}\u{201E}\u{2026}\u{2020}\u{2021}\u{88}\u{2030}\u{160}\u{2039}\u{15A}\u{164}\u{17D}\u{179}\u{90}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2013}\u{2014}\u{98}\u{2122}\u{161}\u{203A}\u{15B}\u{165}\u{17E}\u{17A}\u{A0}\u{2C7}\u{2D8}\u{141}\u{A4}\u{104}\u{A6}\u{A7}\u{A8}\u{A9}\u{15E}\u{AB}\u{AC}\u{AD}\u{AE}\u{17B}\u{B0}\u{B1}\u{2DB}\u{142}\u{B4}\u{B5}\u{B6}\u{B7}\u{B8}\u{105}\u{15F}\u{BB}\u{13D}\u{2DD}\u{13E}\u{17C}\u{154}\u{C1}\u{C2}\u{102}\u{C4}\u{139}\u{106}\u{C7}\u{10C}\u{C9}\u{118}\u{CB}\u{11A}\u{CD}\u{CE}\u{10E}\u{110}\u{143}\u{147}\u{D3}\u{D4}\u{150}\u{D6}\u{D7}\u{158}\u{16E}\u{DA}\u{170}\u{DC}\u{DD}\u{162}\u{DF}\u{155}\u{E1}\u{E2}\u{103}\u{E4}\u{13A}\u{107}\u{E7}\u{10D}\u{E9}\u{119}\u{EB}\u{11B}\u{ED}\u{EE}\u{10F}\u{111}\u{144}\u{148}\u{F3}\u{F4}\u{151}\u{F6}\u{F7}\u{159}\u{16F}\u{FA}\u{171}\u{FC}\u{FD}\u{163}\u{2D9}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Windows1251) == "\u{402}\u{403}\u{201A}\u{453}\u{201E}\u{2026}\u{2020}\u{2021}\u{20AC}\u{2030}\u{409}\u{2039}\u{40A}\u{40C}\u{40B}\u{40F}\u{452}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2013}\u{2014}\u{98}\u{2122}\u{459}\u{203A}\u{45A}\u{45C}\u{45B}\u{45F}\u{A0}\u{40E}\u{45E}\u{408}\u{A4}\u{490}\u{A6}\u{A7}\u{401}\u{A9}\u{404}\u{AB}\u{AC}\u{AD}\u{AE}\u{407}\u{B0}\u{B1}\u{406}\u{456}\u{491}\u{B5}\u{B6}\u{B7}\u{451}\u{2116}\u{454}\u{BB}\u{458}\u{405}\u{455}\u{457}\u{410}\u{411}\u{412}\u{413}\u{414}\u{415}\u{416}\u{417}\u{418}\u{419}\u{41A}\u{41B}\u{41C}\u{41D}\u{41E}\u{41F}\u{420}\u{421}\u{422}\u{423}\u{424}\u{425}\u{426}\u{427}\u{428}\u{429}\u{42A}\u{42B}\u{42C}\u{42D}\u{42E}\u{42F}\u{430}\u{431}\u{432}\u{433}\u{434}\u{435}\u{436}\u{437}\u{438}\u{439}\u{43A}\u{43B}\u{43C}\u{43D}\u{43E}\u{43F}\u{440}\u{441}\u{442}\u{443}\u{444}\u{445}\u{446}\u{447}\u{448}\u{449}\u{44A}\u{44B}\u{44C}\u{44D}\u{44E}\u{44F}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Windows1252) == "\u{20AC}\u{81}\u{201A}\u{192}\u{201E}\u{2026}\u{2020}\u{2021}\u{2C6}\u{2030}\u{160}\u{2039}\u{152}\u{8D}\u{17D}\u{8F}\u{90}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2013}\u{2014}\u{2DC}\u{2122}\u{161}\u{203A}\u{153}\u{9D}\u{17E}\u{178}\u{A0}\u{A1}\u{A2}\u{A3}\u{A4}\u{A5}\u{A6}\u{A7}\u{A8}\u{A9}\u{AA}\u{AB}\u{AC}\u{AD}\u{AE}\u{AF}\u{B0}\u{B1}\u{B2}\u{B3}\u{B4}\u{B5}\u{B6}\u{B7}\u{B8}\u{B9}\u{BA}\u{BB}\u{BC}\u{BD}\u{BE}\u{BF}\u{C0}\u{C1}\u{C2}\u{C3}\u{C4}\u{C5}\u{C6}\u{C7}\u{C8}\u{C9}\u{CA}\u{CB}\u{CC}\u{CD}\u{CE}\u{CF}\u{D0}\u{D1}\u{D2}\u{D3}\u{D4}\u{D5}\u{D6}\u{D7}\u{D8}\u{D9}\u{DA}\u{DB}\u{DC}\u{DD}\u{DE}\u{DF}\u{E0}\u{E1}\u{E2}\u{E3}\u{E4}\u{E5}\u{E6}\u{E7}\u{E8}\u{E9}\u{EA}\u{EB}\u{EC}\u{ED}\u{EE}\u{EF}\u{F0}\u{F1}\u{F2}\u{F3}\u{F4}\u{F5}\u{F6}\u{F7}\u{F8}\u{F9}\u{FA}\u{FB}\u{FC}\u{FD}\u{FE}\u{FF}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Windows1253) == "\u{20AC}\u{81}\u{201A}\u{192}\u{201E}\u{2026}\u{2020}\u{2021}\u{88}\u{2030}\u{8A}\u{2039}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2013}\u{2014}\u{98}\u{2122}\u{9A}\u{203A}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{385}\u{386}\u{A3}\u{A4}\u{A5}\u{A6}\u{A7}\u{A8}\u{A9}\u{FFFD}\u{AB}\u{AC}\u{AD}\u{AE}\u{2015}\u{B0}\u{B1}\u{B2}\u{B3}\u{384}\u{B5}\u{B6}\u{B7}\u{388}\u{389}\u{38A}\u{BB}\u{38C}\u{BD}\u{38E}\u{38F}\u{390}\u{391}\u{392}\u{393}\u{394}\u{395}\u{396}\u{397}\u{398}\u{399}\u{39A}\u{39B}\u{39C}\u{39D}\u{39E}\u{39F}\u{3A0}\u{3A1}\u{FFFD}\u{3A3}\u{3A4}\u{3A5}\u{3A6}\u{3A7}\u{3A8}\u{3A9}\u{3AA}\u{3AB}\u{3AC}\u{3AD}\u{3AE}\u{3AF}\u{3B0}\u{3B1}\u{3B2}\u{3B3}\u{3B4}\u{3B5}\u{3B6}\u{3B7}\u{3B8}\u{3B9}\u{3BA}\u{3BB}\u{3BC}\u{3BD}\u{3BE}\u{3BF}\u{3C0}\u{3C1}\u{3C2}\u{3C3}\u{3C4}\u{3C5}\u{3C6}\u{3C7}\u{3C8}\u{3C9}\u{3CA}\u{3CB}\u{3CC}\u{3CD}\u{3CE}\u{FFFD}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Windows1254) == "\u{20AC}\u{81}\u{201A}\u{192}\u{201E}\u{2026}\u{2020}\u{2021}\u{2C6}\u{2030}\u{160}\u{2039}\u{152}\u{8D}\u{8E}\u{8F}\u{90}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2013}\u{2014}\u{2DC}\u{2122}\u{161}\u{203A}\u{153}\u{9D}\u{9E}\u{178}\u{A0}\u{A1}\u{A2}\u{A3}\u{A4}\u{A5}\u{A6}\u{A7}\u{A8}\u{A9}\u{AA}\u{AB}\u{AC}\u{AD}\u{AE}\u{AF}\u{B0}\u{B1}\u{B2}\u{B3}\u{B4}\u{B5}\u{B6}\u{B7}\u{B8}\u{B9}\u{BA}\u{BB}\u{BC}\u{BD}\u{BE}\u{BF}\u{C0}\u{C1}\u{C2}\u{C3}\u{C4}\u{C5}\u{C6}\u{C7}\u{C8}\u{C9}\u{CA}\u{CB}\u{CC}\u{CD}\u{CE}\u{CF}\u{11E}\u{D1}\u{D2}\u{D3}\u{D4}\u{D5}\u{D6}\u{D7}\u{D8}\u{D9}\u{DA}\u{DB}\u{DC}\u{130}\u{15E}\u{DF}\u{E0}\u{E1}\u{E2}\u{E3}\u{E4}\u{E5}\u{E6}\u{E7}\u{E8}\u{E9}\u{EA}\u{EB}\u{EC}\u{ED}\u{EE}\u{EF}\u{11F}\u{F1}\u{F2}\u{F3}\u{F4}\u{F5}\u{F6}\u{F7}\u{F8}\u{F9}\u{FA}\u{FB}\u{FC}\u{131}\u{15F}\u{FF}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Windows1255) == "\u{20AC}\u{81}\u{201A}\u{192}\u{201E}\u{2026}\u{2020}\u{2021}\u{2C6}\u{2030}\u{8A}\u{2039}\u{8C}\u{8D}\u{8E}\u{8F}\u{90}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2013}\u{2014}\u{2DC}\u{2122}\u{9A}\u{203A}\u{9C}\u{9D}\u{9E}\u{9F}\u{A0}\u{A1}\u{A2}\u{A3}\u{20AA}\u{A5}\u{A6}\u{A7}\u{A8}\u{A9}\u{D7}\u{AB}\u{AC}\u{AD}\u{AE}\u{AF}\u{B0}\u{B1}\u{B2}\u{B3}\u{B4}\u{B5}\u{B6}\u{B7}\u{B8}\u{B9}\u{F7}\u{BB}\u{BC}\u{BD}\u{BE}\u{BF}\u{5B0}\u{5B1}\u{5B2}\u{5B3}\u{5B4}\u{5B5}\u{5B6}\u{5B7}\u{5B8}\u{5B9}\u{5BA}\u{5BB}\u{5BC}\u{5BD}\u{5BE}\u{5BF}\u{5C0}\u{5C1}\u{5C2}\u{5C3}\u{5F0}\u{5F1}\u{5F2}\u{5F3}\u{5F4}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{5D0}\u{5D1}\u{5D2}\u{5D3}\u{5D4}\u{5D5}\u{5D6}\u{5D7}\u{5D8}\u{5D9}\u{5DA}\u{5DB}\u{5DC}\u{5DD}\u{5DE}\u{5DF}\u{5E0}\u{5E1}\u{5E2}\u{5E3}\u{5E4}\u{5E5}\u{5E6}\u{5E7}\u{5E8}\u{5E9}\u{5EA}\u{FFFD}\u{FFFD}\u{200E}\u{200F}\u{FFFD}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Windows1256) == "\u{20AC}\u{67E}\u{201A}\u{192}\u{201E}\u{2026}\u{2020}\u{2021}\u{2C6}\u{2030}\u{679}\u{2039}\u{152}\u{686}\u{698}\u{688}\u{6AF}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2013}\u{2014}\u{6A9}\u{2122}\u{691}\u{203A}\u{153}\u{200C}\u{200D}\u{6BA}\u{A0}\u{60C}\u{A2}\u{A3}\u{A4}\u{A5}\u{A6}\u{A7}\u{A8}\u{A9}\u{6BE}\u{AB}\u{AC}\u{AD}\u{AE}\u{AF}\u{B0}\u{B1}\u{B2}\u{B3}\u{B4}\u{B5}\u{B6}\u{B7}\u{B8}\u{B9}\u{61B}\u{BB}\u{BC}\u{BD}\u{BE}\u{61F}\u{6C1}\u{621}\u{622}\u{623}\u{624}\u{625}\u{626}\u{627}\u{628}\u{629}\u{62A}\u{62B}\u{62C}\u{62D}\u{62E}\u{62F}\u{630}\u{631}\u{632}\u{633}\u{634}\u{635}\u{636}\u{D7}\u{637}\u{638}\u{639}\u{63A}\u{640}\u{641}\u{642}\u{643}\u{E0}\u{644}\u{E2}\u{645}\u{646}\u{647}\u{648}\u{E7}\u{E8}\u{E9}\u{EA}\u{EB}\u{649}\u{64A}\u{EE}\u{EF}\u{64B}\u{64C}\u{64D}\u{64E}\u{F4}\u{64F}\u{650}\u{F7}\u{651}\u{F9}\u{652}\u{FB}\u{FC}\u{200E}\u{200F}\u{6D2}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Windows1257) == "\u{20AC}\u{81}\u{201A}\u{83}\u{201E}\u{2026}\u{2020}\u{2021}\u{88}\u{2030}\u{8A}\u{2039}\u{8C}\u{A8}\u{2C7}\u{B8}\u{90}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2013}\u{2014}\u{98}\u{2122}\u{9A}\u{203A}\u{9C}\u{AF}\u{2DB}\u{9F}\u{A0}\u{FFFD}\u{A2}\u{A3}\u{A4}\u{FFFD}\u{A6}\u{A7}\u{D8}\u{A9}\u{156}\u{AB}\u{AC}\u{AD}\u{AE}\u{C6}\u{B0}\u{B1}\u{B2}\u{B3}\u{B4}\u{B5}\u{B6}\u{B7}\u{F8}\u{B9}\u{157}\u{BB}\u{BC}\u{BD}\u{BE}\u{E6}\u{104}\u{12E}\u{100}\u{106}\u{C4}\u{C5}\u{118}\u{112}\u{10C}\u{C9}\u{179}\u{116}\u{122}\u{136}\u{12A}\u{13B}\u{160}\u{143}\u{145}\u{D3}\u{14C}\u{D5}\u{D6}\u{D7}\u{172}\u{141}\u{15A}\u{16A}\u{DC}\u{17B}\u{17D}\u{DF}\u{105}\u{12F}\u{101}\u{107}\u{E4}\u{E5}\u{119}\u{113}\u{10D}\u{E9}\u{17A}\u{117}\u{123}\u{137}\u{12B}\u{13C}\u{161}\u{144}\u{146}\u{F3}\u{14D}\u{F5}\u{F6}\u{F7}\u{173}\u{142}\u{15B}\u{16B}\u{FC}\u{17C}\u{17E}\u{2D9}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.Windows1258) == "\u{20AC}\u{81}\u{201A}\u{192}\u{201E}\u{2026}\u{2020}\u{2021}\u{2C6}\u{2030}\u{8A}\u{2039}\u{152}\u{8D}\u{8E}\u{8F}\u{90}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2013}\u{2014}\u{2DC}\u{2122}\u{9A}\u{203A}\u{153}\u{9D}\u{9E}\u{178}\u{A0}\u{A1}\u{A2}\u{A3}\u{A4}\u{A5}\u{A6}\u{A7}\u{A8}\u{A9}\u{AA}\u{AB}\u{AC}\u{AD}\u{AE}\u{AF}\u{B0}\u{B1}\u{B2}\u{B3}\u{B4}\u{B5}\u{B6}\u{B7}\u{B8}\u{B9}\u{BA}\u{BB}\u{BC}\u{BD}\u{BE}\u{BF}\u{C0}\u{C1}\u{C2}\u{102}\u{C4}\u{C5}\u{C6}\u{C7}\u{C8}\u{C9}\u{CA}\u{CB}\u{300}\u{CD}\u{CE}\u{CF}\u{110}\u{D1}\u{309}\u{D3}\u{D4}\u{1A0}\u{D6}\u{D7}\u{D8}\u{D9}\u{DA}\u{DB}\u{DC}\u{1AF}\u{303}\u{DF}\u{E0}\u{E1}\u{E2}\u{103}\u{E4}\u{E5}\u{E6}\u{E7}\u{E8}\u{E9}\u{EA}\u{EB}\u{301}\u{ED}\u{EE}\u{EF}\u{111}\u{F1}\u{323}\u{F3}\u{F4}\u{1A1}\u{F6}\u{F7}\u{F8}\u{F9}\u{FA}\u{FB}\u{FC}\u{1B0}\u{20AB}\u{FF}"
+    assert decode(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", Encoding.XMacCyrillic) == "\u{410}\u{411}\u{412}\u{413}\u{414}\u{415}\u{416}\u{417}\u{418}\u{419}\u{41A}\u{41B}\u{41C}\u{41D}\u{41E}\u{41F}\u{420}\u{421}\u{422}\u{423}\u{424}\u{425}\u{426}\u{427}\u{428}\u{429}\u{42A}\u{42B}\u{42C}\u{42D}\u{42E}\u{42F}\u{2020}\u{B0}\u{490}\u{A3}\u{A7}\u{2022}\u{B6}\u{406}\u{AE}\u{A9}\u{2122}\u{402}\u{452}\u{2260}\u{403}\u{453}\u{221E}\u{B1}\u{2264}\u{2265}\u{456}\u{B5}\u{491}\u{408}\u{404}\u{454}\u{407}\u{457}\u{409}\u{459}\u{40A}\u{45A}\u{458}\u{405}\u{AC}\u{221A}\u{192}\u{2248}\u{2206}\u{AB}\u{BB}\u{2026}\u{A0}\u{40B}\u{45B}\u{40C}\u{45C}\u{455}\u{2013}\u{2014}\u{201C}\u{201D}\u{2018}\u{2019}\u{F7}\u{201E}\u{40E}\u{45E}\u{40F}\u{45F}\u{2116}\u{401}\u{451}\u{44F}\u{430}\u{431}\u{432}\u{433}\u{434}\u{435}\u{436}\u{437}\u{438}\u{439}\u{43A}\u{43B}\u{43C}\u{43D}\u{43E}\u{43F}\u{440}\u{441}\u{442}\u{443}\u{444}\u{445}\u{446}\u{447}\u{448}\u{449}\u{44A}\u{44B}\u{44C}\u{44D}\u{44E}\u{20AC}"
+}
+
+test "cjk randomized vectors" {
+    assert decode(b"\xf8\xc5\xf2\x37\xc7\x33", Encoding.Gbk) == "\u{E258}\u{FFFD}"
+    assert decode(b"\xaa\xcd\x37\xae\x34\xb8\x34\xd6\x37\xb7\x35\xae\x33\x34", Encoding.Gbk) == "\u{E02C}7\u{6DA6A}\u{E99E5}\u{FFFD}34"
+    assert decode(b"\x8e\x38\xa5\x31\xa4\xb8\x76", Encoding.Gbk) == "\u{FFFD}\u{3058}v"
+    assert decode(b"\xbd\x38\xa1\x30\x80\xf6\x34\xb9\x32\x8a\x36\x81\x34\xaa\x36\xed\x39", Encoding.Gbk) == "\u{9CF78}\u{20AC}\u{FFFD}\u{FFFD}\u{62179}"
+    assert decode(b"\xb0\x39\xe7\x34\xb5\x38\xab\x39\x5c\xa0\x31\x9e\x38", Encoding.Gbk) == "\u{7574C}\u{84625}\u{5C}\u{41996}"
+    assert decode(b"\x34\xf6\x9d\xa6\xd1\x92\xd1\xd2\x39\xfb\x31", Encoding.Gbk) == "4\u{9C38}\u{3C1}\u{636C}\u{DE181}"
+    assert decode(b"\x97\x33\x8e\x33", Encoding.Gbk) == "\u{267D1}"
+    assert decode(b"\xf4\x30\xaa\x38\xfb\x78", Encoding.Gbk) == "\u{FFFD}\u{9E78}"
+    assert decode(b"\xba\x92\xa9\x34\xae\x39\x24\xc7", Encoding.Gbk) == "\u{7C30}\u{5E3F3}$\u{FFFD}"
+    assert decode(b"\x86\x32\xd5\x34\xc6\xa4", Encoding.Gbk) == "\u{FFFD}\u{76AE}"
+    assert decode(b"\xa0\x9a\xfd\x9a\xf0\xac\x7e\xb7\x33\xe9\x35", Encoding.Gbk) == "\u{7243}\u{9FA4}\u{74DE}~\u{89261}"
+    assert decode(b"\x89\x8d", Encoding.Gbk) == "\u{58A0}"
+    assert decode(b"\x89\x30\xbc\x31\x7e\xd7\x77", Encoding.Gbk) == "\u{FFFD}~\u{8B7F}"
+    assert decode(b"\x99\xad\x85\x79\xd8\xd2\xab\x9b", Encoding.Gbk) == "\u{6AD7}\u{5383}\u{533E}\u{73F1}"
+    assert decode(b"\xdc\x39\x92\x34\xc5\x87\x99\xcd", Encoding.Gbk) == "\u{FC99A}\u{824A}\u{6AF7}"
+    assert decode(b"\xc4\x34\xf1\x36", Encoding.Gbk) == "\u{B1776}"
+    assert decode(b"\xda\xc3\xe2\xab\xb7\x34\xf9\x36\x91\x8e\xd9\x39\xef\x36", Encoding.Gbk) == "\u{8BFF}\u{7325}\u{897EE}\u{61A5}\u{F3996}"
+    assert decode(b"\xb5\xe7\x88\x7c", Encoding.Gbk) == "\u{7535}\u{577E}"
+    assert decode(b"\xa1\xea\x30\xfa\x36\xa1\xb2\xf7\x35\x81\x38", Encoding.Gbk) == "\u{FFE1}0\u{FFFD}6\u{3014}\u{FFFD}"
+    assert decode(b"\xab\xe7\xd5\x38\xa0\x32\xc0\xd1\xaf\x8b\xb6\x8a", Encoding.Gbk) == "\u{E0A4}\u{E6CB0}\u{59E5}\u{761A}\u{79FA}"
+    assert decode(b"\xd0\xaa\xc9\x35\xeb\x37\xb4\x58", Encoding.Gbk) == "\u{6B47}\u{C123F}\u{78AD}"
+    assert decode(b"\xd3\x7a\xd9\x37\xa1\x39\xe4", Encoding.Gbk) == "\u{89F6}\u{F2CB5}\u{FFFD}"
+    assert decode(b"\x71\xa5\x80\x46\x84\x32\xbb\x33\xa9", Encoding.Gbk) == "q\u{E685}F\u{FFFD}\u{FFFD}"
+    assert decode(b"\x9b\x32\xed\x38", Encoding.Gbk) == "\u{32B80}"
+    assert decode(b"\xa1\xa8\x35\xbf\x36\xdf\x56\xa0\x30\xd3\x32\xa3\x36\xf3\x34", Encoding.Gbk) == "\u{3003}5\u{FFFD}6\u{9043}\u{416B6}\u{4C928}"
+    assert decode(b"\x74\x8a\xbf\xdc\x39\x90\x32", Encoding.Gb18030) == "t\u{5A0D}\u{FC984}"
+    assert decode(b"\xad\xe1\x99\x9b\x81\x31\xc1\x32\x92\x52", Encoding.Gb18030) == "\u{E15A}\u{6AC5}\u{88C}\u{6272}"
+    assert decode(b"\xb5\xa7\xfe\xa3\x38\xef\x39", Encoding.Gb18030) == "\u{63B8}\u{E46A}8\u{FFFD}"
+    assert decode(b"\x4c\xe1\xf8\xb0\xdf\x95\x37\xf8\x34", Encoding.Gb18030) == "L\u{72F2}\u{6591}\u{21D36}"
+    assert decode(b"\x84\x38\xb0\x39\x8f", Encoding.Gb18030) == "\u{FFFD}\u{FFFD}"
+    assert decode(b"\xf3\xaa", Encoding.Gb18030) == "\u{87B5}"
+    assert decode(b"\xde\x34\xa8\x39\xe5\x98\xfc\x30\x8f\x31", Encoding.Gb18030) == "\u{10144F}\u{9362}\u{FFFD}"
+    assert decode(b"\xdd\xd8\xbf\x50\x33\x9a\x34\x8c\x36", Encoding.Gb18030) == "\u{845A}\u{7E0B}3\u{30054}"
+    assert decode(b"\x87\x38\xb9\x31", Encoding.Gb18030) == "\u{FFFD}"
+    assert decode(b"\xab\x35\xbe\x39\xba\x51\xd4\xe0\xa6", Encoding.Gb18030) == "\u{64BEF}\u{7BDE}\u{810F}\u{FFFD}"
+    assert decode(b"\xc4\x71\xc8\xcd\x91\x56", Encoding.Big5) == "\u{7926}\u{FFE2}\u{9A58}"
+    assert decode(b"\x89\xae\xb9\x5e", Encoding.Big5) == "\u{80BC}\u{924B}"
+    assert decode(b"\x80\x9a\xa1\x8b\xc1", Encoding.Big5) == "\u{FFFD}\u{9EFE}\u{5902}"
+    assert decode(b"\x96\xcc\xf5\xb7", Encoding.Big5) == "\u{8420}\u{9EE6}"
+    assert decode(b"\xde\x44\xbd\xc2\xb2\xa5", Encoding.Big5) == "\u{6ED6}\u{8753}\u{7566}"
+    assert decode(b"\xc6\x5f", Encoding.Big5) == "\u{9470}"
+    assert decode(b"\xea\x4d\xea\x58", Encoding.Big5) == "\u{71C1}\u{71DB}"
+    assert decode(b"\x97\xbd\x8e\xbc\xc8\x9a\x41", Encoding.Big5) == "\u{28A81}\u{7F40}\u{FFFD}A"
+    assert decode(b"\x96\xb9", Encoding.Big5) == "\u{4CAE}"
+    assert decode(b"\x88\x65\xd5\xe1\xb6\xad\xc0\xa7", Encoding.Big5) == "\u{1EC0}\u{6DAB}\u{96C1}\u{5B2A}"
+    assert decode(b"\x95\xe2\xda\xa7\xc3\x7b", Encoding.Big5) == "\u{28C1D}\u{741D}\u{720D}"
+    assert decode(b"\x9e\xa6\x36\xe9\xb4", Encoding.Big5) == "\u{29D7C}6\u{66BE}"
+    assert decode(b"\xac\x51", Encoding.Big5) == "\u{6628}"
+    assert decode(b"\x8e\x8e\xfb\xd5\x44", Encoding.Big5) == "\u{FFFD}\u{21B44}D"
+    assert decode(b"\x9e\xa4\xf0\x66\x96\xc6", Encoding.Big5) == "\u{48F3}\u{7C2D}\u{26B82}"
+    assert decode(b"\x95\xaa", Encoding.Big5) == "\u{27785}"
+    assert decode(b"\xc0\xc2\xde\x5e\x8f", Encoding.Big5) == "\u{64E2}\u{6E99}\u{FFFD}"
+    assert decode(b"\xbc\xc4\xca\xae\xfc\x55\x41", Encoding.Big5) == "\u{6575}\u{574B}\u{9340}A"
+    assert decode(b"\xf4\x50\xe6\xc0\xfd\x6b", Encoding.Big5) == "\u{66E8}\u{78CD}\u{21958}"
+    assert decode(b"\xdf\x68\x99\xd6\x5c\x95\xf3\xf5\x55", Encoding.Big5) == "\u{7F6B}\u{8A29}\u{5C}\u{28EE7}\u{994E}"
+    assert decode(b"\xe4\xaa\xf5\xc3\x8b\x61\xf0", Encoding.Big5) == "\u{9282}\u{5297}\u{535F}\u{FFFD}"
+    assert decode(b"\xe3\x78\x8d\xea\xfe\x76\xf0\xf8\xef\x46", Encoding.Big5) == "\u{7DA1}\u{6F34}\u{83B9}\u{8E62}\u{9844}"
+    assert decode(b"\xf0\xac\x66", Encoding.Big5) == "\u{85C7}f"
+    assert decode(b"\xcb\x4d", Encoding.Big5) == "\u{6C6B}"
+    assert decode(b"\x00", Encoding.Big5) == "\u{0}"
+    assert decode(b"\xbf\xd5\xbe\xa5\xc9\xc9", Encoding.EucJp) == "\u{814E}\u{54E8}\u{9C2D}"
+    assert decode(b"\xe0\xa4\xc6\xc9\xf6\xe0", Encoding.EucJp) == "\u{7210}\u{8AAD}\u{FFFD}"
+    assert decode(b"\xe4\xee\xa4\xca", Encoding.EucJp) == "\u{7CAE}\u{306A}"
+    assert decode(b"\xef\xf5\x8f\xae\xe0\xf4\xda", Encoding.EucJp) == "\u{9628}\u{FFFD}\u{FFFD}"
+    assert decode(b"\xb9", Encoding.EucJp) == "\u{FFFD}"
+    assert decode(b"\xfe", Encoding.EucJp) == "\u{FFFD}"
+    assert decode(b"\x8f\xce\xb2\xc4\xd5\x11\xb3\xe9", Encoding.EucJp) == "\u{766F}\u{8526}\u{11}\u{6E07}"
+    assert decode(b"\x8f\xea\xe1\x7f\xc7\xd6\x8f\xbc\xc4", Encoding.EucJp) == "\u{9BA6}\u{7F}\u{76C3}\u{5E8E}"
+    assert decode(b"\x8e\xd8\x8e\xcd", Encoding.EucJp) == "\u{FF98}\u{FF8D}"
+    assert decode(b"\x29\x8f\xae\xf6\xdc\xd1", Encoding.EucJp) == ")\u{FFFD}\u{69C3}"
+    assert decode(b"\xc4\xc7\xa6\xe3\x8e\xc7", Encoding.EucJp) == "\u{690E}\u{FFFD}\u{FF87}"
+    assert decode(b"\x8e\xa4\xa7\xe4\xcf\xe8", Encoding.EucJp) == "\u{FF64}\u{442}\u{FFFD}"
+    assert decode(b"\x8f\xcd\xd1\x8e\xbb\xae\xf2\xd1\xe6", Encoding.EucJp) == "\u{75C1}\u{FF7B}\u{FFFD}\u{520E}"
+    assert decode(b"\xf8\xd2\xf5\xc8", Encoding.EucJp) == "\u{FFFD}\u{FFFD}"
+    assert decode(b"\x8e\xbd\x8f\xde\xc6\xfe\xec\xd4", Encoding.EucJp) == "\u{FF7D}\u{8B44}\u{FFFD}\u{FFFD}"
+    assert decode(b"\x8f\xb6\xb1\xb8\xa2", Encoding.EucJp) == "\u{5611}\u{6A29}"
+    assert decode(b"\x22\xfc\xe3\x8f\xb8\xc5\xdf\xba", Encoding.EucJp) == "\u{22}\u{9ADC}\u{5894}\u{6FAA}"
+    assert decode(b"\xcd\x8f\xe8\xd1", Encoding.EucJp) == "\u{FFFD}\u{8506}"
+    assert decode(b"\x8f\xa7\xf1\xa9\xdb\x92", Encoding.EucJp) == "\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert decode(b"\xfc\xb5", Encoding.EucJp) == "\u{92E7}"
+    assert decode(b"\xd2\xcd\xb1\xee", Encoding.EucJp) == "\u{5396}\u{733F}"
+    assert decode(b"\x8e\xd1\xbe\x8e\xd5\xc4\xe9", Encoding.EucJp) == "\u{FF91}\u{FFFD}\u{5AE9}\u{FFFD}"
+    assert decode(b"\x39", Encoding.EucJp) == "9"
+    assert decode(b"\x8e\xa9\xf2\xbd\x8f\xd7\xde\x8e\xd8", Encoding.EucJp) == "\u{FF69}\u{9B9F}\u{8301}\u{FF98}"
+    assert decode(b"\x8e\xca\xb4\xe2\xbf\xae\x8f", Encoding.EucJp) == "\u{FF8A}\u{764C}\u{4FE1}\u{FFFD}"
+    assert decode(b"\x1b\x24\x42\x4b\x25\x1b\x24\x42\x32\x44\x24\x1b\x24\x42\x35\x5a\x4a", Encoding.Iso2022Jp) == "\u{7E2B}\u{53EF}\u{FFFD}\u{53CA}\u{FFFD}"
+    assert decode(b"\x1b\x28\x42\xb1\x1b\x28\x4a\x41\x1b\x28\x4a\x5c", Encoding.Iso2022Jp) == "\u{FFFD}A\u{A5}"
+    assert decode(b"\x1b\xff\x1b\x28\x4a\x5c", Encoding.Iso2022Jp) == "\u{FFFD}\u{FFFD}\u{A5}"
+    assert decode(b"\x1b\x24\x42\x40\x35\x1b\x28\x42\x1b\x28\x4a\x41\x1a", Encoding.Iso2022Jp) == "\u{6B63}\u{FFFD}A\u{1A}"
+    assert decode(b"\x1b\x28\x49\x36", Encoding.Iso2022Jp) == "\u{FF76}"
+    assert decode(b"\x1b\x28\x4a\x5c\x41", Encoding.Iso2022Jp) == "\u{A5}A"
+    assert decode(b"\x1b\x28\x42", Encoding.Iso2022Jp) == ""
+    assert decode(b"\x1b\x28\x42\x1b\x28\x49\x4c\x1b\x28\x42", Encoding.Iso2022Jp) == "\u{FFFD}\u{FF8C}"
+    assert decode(b"\x1b\x24\x42\x74\x3f\x39", Encoding.Iso2022Jp) == "\u{FFFD}\u{FFFD}"
+    assert decode(b"\x1b\x28\x40", Encoding.Iso2022Jp) == "\u{FFFD}(@"
+    assert decode(b"\x1b\x24\x42\x5e\x65\x1b\x24\x42\x29\x65\x1b\x24\x42\x2a\x5b\x1b\x28\x4a\x80\x1b\x28\x42", Encoding.Iso2022Jp) == "\u{6E98}\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert decode(b"\x1b\x28\x42\x1b\x28\x42", Encoding.Iso2022Jp) == "\u{FFFD}"
+    assert decode(b"\x8b\x1b\x28\x4a\x7e", Encoding.Iso2022Jp) == "\u{FFFD}\u{203E}"
+    assert decode(b"\xa8\x1b\x24\x42\x4d\x57\x1b\x28\x4a\x1b\x28\x42", Encoding.Iso2022Jp) == "\u{FFFD}\u{8981}\u{FFFD}"
+    assert decode(b"\x1b\x24\x42\x35\x34\x1b\x24\x42\x4b\x48", Encoding.Iso2022Jp) == "\u{9B3C}\u{927E}"
+    assert decode(b"\x1b\x28\x49\x58", Encoding.Iso2022Jp) == "\u{FF98}"
+    assert decode(b"\x81\x0e\x0e\x1b\x24\x42\x22\x5d\x5a", Encoding.Iso2022Jp) == "\u{FFFD}\u{FFFD}\u{FFFD}\u{22A5}\u{FFFD}"
+    assert decode(b"\x1b\x28\x49\x49\x41", Encoding.Iso2022Jp) == "\u{FF89}\u{FF81}"
+    assert decode(b"\x3d\x91\x80\x1b", Encoding.Iso2022Jp) == "=\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert decode(b"\x1b\x28\x41\x1b\x24\x42\x64\x43\x1b\x28\x42\x1b\x28\x4a\x41", Encoding.Iso2022Jp) == "\u{FFFD}(A\u{7C14}\u{FFFD}A"
+    assert decode(b"\x1b\x28\x4a\x5c", Encoding.Iso2022Jp) == "\u{A5}"
+    assert decode(b"\x1b\x28\x42\x0e\x1b\x24\x42\x28\x67\x1b\x28\x42\x1b\x24\x42\x7c\x79", Encoding.Iso2022Jp) == "\u{FFFD}\u{FFFD}\u{FFFD}\u{2178}"
+    assert decode(b"\x1b\x24\x42\x63\x30\x71\x1b\x28\x40\x1b\x24\x42\x4f\x3e", Encoding.Iso2022Jp) == "\u{7955}\u{FFFD}\u{FFFD}\u{2542}\u{808B}"
+    assert decode(b"\x1b\x28\x49\x53\xbf\x1b\x24\x42\x5b\x63\x1b\x24\x42\x65\x30\x1b\x24\x42\x21\x62", Encoding.Iso2022Jp) == "\u{FF93}\u{FFFD}\u{6863}\u{7D68}\u{2260}"
+    assert decode(b"\x1b\x28\x4a\x0e\x1b\x1b\x28\x41", Encoding.Iso2022Jp) == "\u{FFFD}\u{FFFD}\u{FFFD}(A"
+    assert decode(b"\xf3\x8e\x94\x94\x6f\x8a\xc8\xf3\xd5", Encoding.ShiftJis) == "\u{E281}\u{7C95}o\u{7C21}\u{E2C8}"
+    assert decode(b"\x96\x76\xf5\x97", Encoding.ShiftJis) == "\u{6CA1}\u{E402}"
+    assert decode(b"\x00\xf0\xc5", Encoding.ShiftJis) == "\u{0}\u{E084}"
+    assert decode(b"\xe4\xad\x9c\x87\x0a", Encoding.ShiftJis) == "\u{839A}\u{602B}\u{A}"
+    assert decode(b"\x88\x54", Encoding.ShiftJis) == "\u{FFFD}T"
+    assert decode(b"\x82\xd1\xec\xd5\xdc\xe8\x6f\x9d\x68", Encoding.ShiftJis) == "\u{3073}\u{FFFD}\u{FF9C}\u{9470}\u{62EE}"
+    assert decode(b"\x91\x8d\x93\x97", Encoding.ShiftJis) == "\u{7DCF}\u{75D8}"
+    assert decode(b"\xc3\xb2\xf9\x79", Encoding.ShiftJis) == "\u{FF83}\u{FF72}\u{E6D5}"
+    assert decode(b"\x94\x4f\xa4\x82\x60", Encoding.ShiftJis) == "\u{5FF5}\u{FF64}\u{FF21}"
+    assert decode(b"\x8e\xb1\xf0\x5d\xa1\x86\xcc", Encoding.ShiftJis) == "\u{7AFA}\u{E01D}\u{FF61}\u{FFFD}"
+    assert decode(b"\x8a\xa6\xe0", Encoding.ShiftJis) == "\u{5BD2}\u{FFFD}"
+    assert decode(b"\x9b\xbb\xbd\xe9\x6a\xb4", Encoding.ShiftJis) == "\u{5D15}\u{FF7D}\u{99DB}\u{FF74}"
+    assert decode(b"\x99\x97", Encoding.ShiftJis) == "\u{527D}"
+    assert decode(b"\x91\x79\xe2\xc3\x49\x99\xa9\xc2", Encoding.ShiftJis) == "\u{60E3}\u{7BE5}I\u{52E6}\u{FF82}"
+    assert decode(b"\x09\x9b\x67", Encoding.ShiftJis) == "\u{9}\u{5B0C}"
+    assert decode(b"\xdf\x5c\x95\x56\xe6\xaf", Encoding.ShiftJis) == "\u{FF9F}\u{5C}\u{5F6A}\u{8C48}"
+    assert decode(b"\xf6\xcb\x41", Encoding.ShiftJis) == "\u{E4F2}A"
+    assert decode(b"\x84\x5b", Encoding.ShiftJis) == "\u{42A}"
+    assert decode(b"\x8f\xde\xa0\xea\x9d\x91\x78", Encoding.ShiftJis) == "\u{9266}\u{FFFD}\u{9F9C}\u{531D}"
+    assert decode(b"\xf6\x53\xef\xfb\x84\x6f\x81\x5f", Encoding.ShiftJis) == "\u{E47B}\u{FFFD}\u{FFFD}o\u{FF3C}"
+    assert decode(b"\x99\xbc\x92\xe8\xd7", Encoding.ShiftJis) == "\u{5338}\u{5B9A}\u{FF97}"
+    assert decode(b"\x8f\xc4\xa0\x7e\x92\x69", Encoding.ShiftJis) == "\u{713C}\u{FFFD}~\u{6BB5}"
+    assert decode(b"\xd0", Encoding.ShiftJis) == "\u{FF90}"
+    assert decode(b"\xd8\x37\xe7\xb5\xf0\x81\xad", Encoding.ShiftJis) == "\u{FF98}7\u{90A8}\u{E040}\u{FF6D}"
+    assert decode(b"\xa0\x8e\xee\xa2", Encoding.ShiftJis) == "\u{FFFD}\u{816B}\u{FF62}"
+    assert decode(b"\xb7\x91\x00\xa4\x91\x92\x78", Encoding.EucKr) == "\u{D1BF}\u{0}\u{CA37}\u{BB6F}"
+    assert decode(b"\xa5\xc4\xa1", Encoding.EucKr) == "\u{394}\u{FFFD}"
+    assert decode(b"\x86\xf6", Encoding.EucKr) == "\u{B190}"
+    assert decode(b"\xfc\xdb\xc0\x74", Encoding.EucKr) == "\u{968D}\u{D531}"
+    assert decode(b"\xb0\xa6\xd6\xa2\xc6\xa0\xf1\xb6", Encoding.EucKr) == "\u{AC09}\u{7489}\u{FFFD}\u{5DDE}"
+    assert decode(b"\xfa", Encoding.EucKr) == "\u{FFFD}"
+    assert decode(b"\x98\x67\xab\xb9", Encoding.EucKr) == "\u{C064}\u{30B9}"
+    assert decode(b"\x8d\xa9\x89\xfc\xd4\xdc", Encoding.EucKr) == "\u{B726}\u{B442}\u{80F4}"
+    assert decode(b"\xd5\xac\x8d\x6c\xdb\xde", Encoding.EucKr) == "\u{916A}\u{B6E9}\u{9B44}"
+    assert decode(b"\xf5\xc0\xbe\xe1\xdc\xdf", Encoding.EucKr) == "\u{585A}\u{C580}\u{8F3B}"
+    assert decode(b"\xca\xcb\x8e\x87\xf8\xf4\xff", Encoding.EucKr) == "\u{58BE}\u{B7E4}\u{6153}\u{FFFD}"
+    assert decode(b"\xb7\xf4\x5c\xe8\xee", Encoding.EucKr) == "\u{B940}\u{5C}\u{59DA}"
+    assert decode(b"\x41", Encoding.EucKr) == "A"
+    assert decode(b"\xd1\xad\xa3\x94\x83\xcd\x96\x85\x7e", Encoding.EucKr) == "\u{7426}\u{C9C5}\u{AEA7}\u{BEFA}~"
+    assert decode(b"\xb8\x68\xc4\x79\xb9\xbd", Encoding.EucKr) == "\u{D1F2}\u{D6EC}\u{BB63}"
+    assert decode(b"\xb7\xf9", Encoding.EucKr) == "\u{B958}"
+    assert decode(b"\xab\xa7\xe8\xd3\x9f\xb8", Encoding.EucKr) == "\u{30A7}\u{8155}\u{C741}"
+    assert decode(b"\xdc\xff\xd7\xc2", Encoding.EucKr) == "\u{FFFD}\u{4F96}"
+    assert decode(b"\xf8\xd4\x83\x6c\x8d\xe6\xc8\x9d\xc4", Encoding.EucKr) == "\u{54FA}\u{AE28}\u{B777}\u{FFFD}\u{FFFD}"
+    assert decode(b"\xdd\xc3", Encoding.EucKr) == "\u{5429}"
+    assert decode(b"\x41", Encoding.EucKr) == "A"
+    assert decode(b"\xc3\x6d\xd3\xeb\x9b\x48", Encoding.EucKr) == "\u{D672}\u{5B85}\u{C31B}"
+    assert decode(b"\x82\x82", Encoding.EucKr) == "\u{AD5A}"
+    assert decode(b"\xf2\xba", Encoding.EucKr) == "\u{82B7}"
+    assert decode(b"\xd0\xa3\x95\xc3\x95\x44", Encoding.EucKr) == "\u{53EB}\u{BE69}\u{BDD7}"
 }

@@ -4,6 +4,7 @@ namespace crypto
 pub enum Error {
     Unsupported { what: str },
     Invalid { what: str },
+    Authentication,
 }
 
 const DIGITS: str = "0123456789abcdef"
@@ -15,6 +16,45 @@ pub fn hex(bytes: [u8]) -> str {
         out.push_byte(DIGITS.byte((b & 15).to_u64()))
     }
     out.to_str() ?? ""
+}
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' {
+        return c - '0'
+    }
+    if c >= 'a' && c <= 'f' {
+        return c - 'a' + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return c - 'A' + 10
+    }
+    255
+}
+
+/// Decodes a hexadecimal string (ignoring whitespace, `_` and `:` separators).
+pub fn unhex(s: str) -> Vec<u8> fails { Error } {
+    let nibbles = Vec.new<u8>()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let skip = c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == ':' || c == '_'
+        if !skip {
+            let v = hex_nibble(c)
+            if v == 255 {
+                fail .Invalid { what: "invalid hex digit" }
+            }
+            nibbles.push(v)
+        }
+    }
+    if nibbles.len() % 2 != 0 {
+        fail .Invalid { what: "odd-length hex string" }
+    }
+    let out = Vec.with_capacity<u8>(nibbles.len() / 2)
+    let i: u64 = 0
+    while i < nibbles.len() {
+        out.push((nibbles[i] << 4) | nibbles[i + 1])
+        i += 2
+    }
+    out
 }
 
 pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
@@ -142,4 +182,467 @@ pub fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> {
     }
     outer.push_bytes(inner_hash)
     sha256(outer.view_of())
+}
+
+/// Hash algorithms supported by the crypto seam. SHA-1 is legacy-only (certificates and
+/// legacy protocols); SHA-3 is the Keccak sponge with FIPS 202 padding.
+@derive(Copy, Eq, Show)
+pub enum HashAlg {
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+    Sha3_224,
+    Sha3_256,
+    Sha3_384,
+    Sha3_512,
+}
+
+pub fn hash_len(alg: HashAlg) -> u64 {
+    match alg {
+        .Sha1 => 20,
+        .Sha256 => 32,
+        .Sha384 => 48,
+        .Sha512 => 64,
+        .Sha3_224 => 28,
+        .Sha3_256 => 32,
+        .Sha3_384 => 48,
+        .Sha3_512 => 64,
+    }
+}
+
+/// Legacy SHA-1 (FIPS 180-4), kept for older certificate signatures and protocols.
+pub fn sha1(data: [u8]) -> Vec<u8> {
+    std.slice.to_vec(std.crypto.sha1(data))
+}
+
+/// SHA-384 (FIPS 180-4).
+pub fn sha384(data: [u8]) -> Vec<u8> {
+    std.slice.to_vec(std.crypto.sha384(data))
+}
+
+/// SHA-512 (FIPS 180-4).
+pub fn sha512(data: [u8]) -> Vec<u8> {
+    std.slice.to_vec(std.crypto.sha512(data))
+}
+
+pub fn sha3_224(data: [u8]) -> Vec<u8> {
+    std.slice.to_vec(std.crypto.sha3_224(data))
+}
+
+pub fn sha3_256(data: [u8]) -> Vec<u8> {
+    std.slice.to_vec(std.crypto.sha3_256(data))
+}
+
+pub fn sha3_384(data: [u8]) -> Vec<u8> {
+    std.slice.to_vec(std.crypto.sha3_384(data))
+}
+
+pub fn sha3_512(data: [u8]) -> Vec<u8> {
+    std.slice.to_vec(std.crypto.sha3_512(data))
+}
+
+pub fn shake128(data: [u8], out_len: u64) -> Vec<u8> {
+    std.crypto.shake128(data, out_len)
+}
+
+pub fn shake256(data: [u8], out_len: u64) -> Vec<u8> {
+    std.crypto.shake256(data, out_len)
+}
+
+pub fn hash(alg: HashAlg, data: [u8]) -> Vec<u8> {
+    match alg {
+        .Sha1 => sha1(data),
+        .Sha256 => sha256(data),
+        .Sha384 => sha384(data),
+        .Sha512 => sha512(data),
+        .Sha3_224 => sha3_224(data),
+        .Sha3_256 => sha3_256(data),
+        .Sha3_384 => sha3_384(data),
+        .Sha3_512 => sha3_512(data),
+    }
+}
+
+fn hmac_with(block_len: u64, alg: HashAlg, key: [u8], data: [u8]) -> Vec<u8> {
+    let block = Vec.filled<u8>(block_len, 0)
+    if key.len() > block_len {
+        let hashed = hash(alg, key)
+        for i in 0..hashed.len() {
+            block[i] = hashed[i]
+        }
+    } else {
+        for i in 0..key.len() {
+            block[i] = key[i]
+        }
+    }
+    let inner = std.bytes.Bytes.new()
+    for i in 0..block_len {
+        inner.push_byte(block[i] ^ 0x36)
+    }
+    inner.push_bytes(data)
+    let inner_hash = hash(alg, inner.view_of())
+    let outer = std.bytes.Bytes.new()
+    for i in 0..block_len {
+        outer.push_byte(block[i] ^ 0x5c)
+    }
+    outer.push_bytes(inner_hash)
+    hash(alg, outer.view_of())
+}
+
+/// HMAC-SHA1 (RFC 2104, legacy).
+pub fn hmac_sha1(key: [u8], data: [u8]) -> Vec<u8> {
+    hmac_with(64, .Sha1, key, data)
+}
+
+/// HMAC-SHA384 (RFC 2104, 128-byte block).
+pub fn hmac_sha384(key: [u8], data: [u8]) -> Vec<u8> {
+    hmac_with(128, .Sha384, key, data)
+}
+
+/// HMAC-SHA512 (RFC 2104, 128-byte block).
+pub fn hmac_sha512(key: [u8], data: [u8]) -> Vec<u8> {
+    hmac_with(128, .Sha512, key, data)
+}
+
+pub fn hmac(alg: HashAlg, key: [u8], data: [u8]) -> Vec<u8> {
+    match alg {
+        .Sha1 => hmac_sha1(key, data),
+        .Sha256 => hmac_sha256(key, data),
+        .Sha384 => hmac_sha384(key, data),
+        .Sha512 => hmac_sha512(key, data),
+        .Sha3_224 => hmac_with(144, alg, key, data),
+        .Sha3_256 => hmac_with(136, alg, key, data),
+        .Sha3_384 => hmac_with(104, alg, key, data),
+        .Sha3_512 => hmac_with(72, alg, key, data),
+    }
+}
+
+/// HKDF-Extract (RFC 5869) with SHA-256 and an empty salt treated as HashLen zero bytes.
+pub fn hkdf_extract(salt: [u8], ikm: [u8]) -> Vec<u8> {
+    hkdf_extract_alg(.Sha256, salt, ikm)
+}
+
+pub fn hkdf_extract_alg(alg: HashAlg, salt: [u8], ikm: [u8]) -> Vec<u8> {
+    if salt.len() == 0 {
+        let zeros = Vec.filled<u8>(hash_len(alg), 0)
+        return hmac(alg, zeros, ikm)
+    }
+    hmac(alg, salt, ikm)
+}
+
+/// HKDF-Expand (RFC 5869) with SHA-256; fails when len > 255 * HashLen.
+pub fn hkdf_expand(prk: [u8], info: [u8], len: u64) -> Vec<u8> fails { Error } {
+    hkdf_expand_alg(.Sha256, prk, info, len)?
+}
+
+pub fn hkdf_expand_alg(alg: HashAlg, prk: [u8], info: [u8], len: u64) -> Vec<u8> fails { Error } {
+    let hlen = hash_len(alg)
+    if len > 255 * hlen {
+        fail .Invalid { what: "hkdf output length exceeds 255 * HashLen" }
+    }
+    let okm = std.bytes.Bytes.new()
+    let t = std.bytes.Bytes.new()
+    let counter: u64 = 1
+    while okm.len() < len {
+        let input = std.bytes.Bytes.new()
+        input.push_bytes(t.view_of())
+        input.push_bytes(info)
+        input.push_byte(counter.to_u8())
+        let block = hmac(alg, prk, input.view_of())
+        t.clear()
+        t.push_bytes(block)
+        okm.push_bytes(block)
+        counter += 1
+    }
+    let all = okm.into_vec()
+    if all.len() == len {
+        return all
+    }
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(all[i])
+    }
+    out
+}
+
+pub fn hkdf_sha256_extract(salt: [u8], ikm: [u8]) -> Vec<u8> {
+    hkdf_extract_alg(.Sha256, salt, ikm)
+}
+
+pub fn hkdf_sha256_expand(prk: [u8], info: [u8], len: u64) -> Vec<u8> fails { Error } {
+    hkdf_expand_alg(.Sha256, prk, info, len)?
+}
+
+pub fn hkdf_sha384_extract(salt: [u8], ikm: [u8]) -> Vec<u8> {
+    hkdf_extract_alg(.Sha384, salt, ikm)
+}
+
+pub fn hkdf_sha384_expand(prk: [u8], info: [u8], len: u64) -> Vec<u8> fails { Error } {
+    hkdf_expand_alg(.Sha384, prk, info, len)?
+}
+
+pub fn hkdf_sha512_extract(salt: [u8], ikm: [u8]) -> Vec<u8> {
+    hkdf_extract_alg(.Sha512, salt, ikm)
+}
+
+pub fn hkdf_sha512_expand(prk: [u8], info: [u8], len: u64) -> Vec<u8> fails { Error } {
+    hkdf_expand_alg(.Sha512, prk, info, len)?
+}
+
+/// AEAD algorithms with 12-byte nonces and 16-byte tags.
+@derive(Copy, Eq, Show)
+pub enum AeadAlg {
+    Aes128Gcm,
+    Aes256Gcm,
+    ChaCha20Poly1305,
+}
+
+/// Seals `plaintext` under `alg`, returning ciphertext followed by the 16-byte tag.
+pub fn aead_seal(alg: AeadAlg, key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { Error } {
+    match alg {
+        .Aes128Gcm => {
+            if key.len() != 16 {
+                fail .Invalid { what: "AES-128-GCM key must be 16 bytes" }
+            }
+            aes_gcm_seal(key, nonce, aad, plaintext)?
+        },
+        .Aes256Gcm => {
+            if key.len() != 32 {
+                fail .Invalid { what: "AES-256-GCM key must be 32 bytes" }
+            }
+            aes_gcm_seal(key, nonce, aad, plaintext)?
+        },
+        .ChaCha20Poly1305 => chacha20_poly1305_seal(key, nonce, aad, plaintext)?,
+    }
+}
+
+/// Opens `sealed` (ciphertext followed by the 16-byte tag); fails `.Authentication` when
+/// the tag does not verify.
+pub fn aead_open(alg: AeadAlg, key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    match alg {
+        .Aes128Gcm => {
+            if key.len() != 16 {
+                fail .Invalid { what: "AES-128-GCM key must be 16 bytes" }
+            }
+            aes_gcm_open(key, nonce, aad, sealed)?
+        },
+        .Aes256Gcm => {
+            if key.len() != 32 {
+                fail .Invalid { what: "AES-256-GCM key must be 32 bytes" }
+            }
+            aes_gcm_open(key, nonce, aad, sealed)?
+        },
+        .ChaCha20Poly1305 => chacha20_poly1305_open(key, nonce, aad, sealed)?,
+    }
+}
+
+/// AES-128-GCM or AES-256-GCM seal (NIST SP 800-38D); returns ciphertext || tag.
+pub fn aes_gcm_seal(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { Error } {
+    if key.len() != 16 && key.len() != 32 {
+        fail .Invalid { what: "AES-GCM key must be 16 or 32 bytes" }
+    }
+    if nonce.len() != 12 {
+        fail .Invalid { what: "AES-GCM nonce must be 12 bytes" }
+    }
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        std.crypto.aes_gcm_seal(key, nonce, aad, plaintext, mut out)?
+        true
+    } catch {
+        std.crypto.AeadError.BadTag => false,
+        std.crypto.AeadError.InvalidKeyLength => fail .Invalid { what: "AES-GCM key length" },
+        std.crypto.AeadError.InvalidNonceLength => fail .Invalid { what: "AES-GCM nonce length" },
+        std.crypto.AeadError.InputTooLong => fail .Invalid { what: "AES-GCM input too long" },
+    }
+    let _ = ok
+    out.into_vec()
+}
+
+/// AES-128-GCM or AES-256-GCM open; `sealed` is ciphertext || tag.
+pub fn aes_gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    if key.len() != 16 && key.len() != 32 {
+        fail .Invalid { what: "AES-GCM key must be 16 or 32 bytes" }
+    }
+    if nonce.len() != 12 {
+        fail .Invalid { what: "AES-GCM nonce must be 12 bytes" }
+    }
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out)?
+        true
+    } catch {
+        std.crypto.AeadError.BadTag => fail .Authentication,
+        std.crypto.AeadError.InvalidKeyLength => fail .Invalid { what: "AES-GCM key length" },
+        std.crypto.AeadError.InvalidNonceLength => fail .Invalid { what: "AES-GCM nonce length" },
+        std.crypto.AeadError.InputTooLong => fail .Invalid { what: "AES-GCM input too long" },
+    }
+    let _ = ok
+    out.into_vec()
+}
+
+/// ChaCha20-Poly1305 seal (RFC 8439); returns ciphertext || tag.
+pub fn chacha20_poly1305_seal(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { Error } {
+    if key.len() != 32 {
+        fail .Invalid { what: "ChaCha20-Poly1305 key must be 32 bytes" }
+    }
+    if nonce.len() != 12 {
+        fail .Invalid { what: "ChaCha20-Poly1305 nonce must be 12 bytes" }
+    }
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        k[i] = key[i]
+    }
+    let n: [u8; 12] = [0; 12]
+    for i in 0..12 {
+        n[i] = nonce[i]
+    }
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        std.crypto.chacha20_poly1305_seal(k, n, aad, plaintext, mut out)?
+        true
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => fail .Invalid { what: "ChaCha20-Poly1305 input too long" },
+    }
+    let _ = ok
+    out.into_vec()
+}
+
+/// ChaCha20-Poly1305 open (RFC 8439); `sealed` is ciphertext || tag.
+pub fn chacha20_poly1305_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    if key.len() != 32 {
+        fail .Invalid { what: "ChaCha20-Poly1305 key must be 32 bytes" }
+    }
+    if nonce.len() != 12 {
+        fail .Invalid { what: "ChaCha20-Poly1305 nonce must be 12 bytes" }
+    }
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        k[i] = key[i]
+    }
+    let n: [u8; 12] = [0; 12]
+    for i in 0..12 {
+        n[i] = nonce[i]
+    }
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        std.crypto.chacha20_poly1305_open(k, n, aad, sealed, mut out)?
+        true
+    } catch {
+        std.crypto.AeadOpenError.BadTag => fail .Authentication,
+        std.crypto.AeadOpenError.InputTooLong => fail .Invalid { what: "ChaCha20-Poly1305 input too long" },
+    }
+    let _ = ok
+    out.into_vec()
+}
+
+/// X25519 scalar multiplication (RFC 7748) of a 32-byte scalar by a 32-byte u-coordinate.
+pub fn x25519(scalar: [u8], u: [u8]) -> Vec<u8> fails { Error } {
+    if scalar.len() != 32 {
+        fail .Invalid { what: "x25519 scalar must be 32 bytes" }
+    }
+    if u.len() != 32 {
+        fail .Invalid { what: "x25519 u-coordinate must be 32 bytes" }
+    }
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        k[i] = scalar[i]
+    }
+    let uu: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        uu[i] = u[i]
+    }
+    std.slice.to_vec(std.crypto.x25519(k, uu))
+}
+
+/// X25519 public key: X25519(secret, 9).
+pub fn x25519_public(secret: [u8]) -> Vec<u8> fails { Error } {
+    if secret.len() != 32 {
+        fail .Invalid { what: "x25519 secret must be 32 bytes" }
+    }
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        k[i] = secret[i]
+    }
+    std.slice.to_vec(std.crypto.x25519_public(k))
+}
+
+/// X25519 shared secret; fails `.Invalid` on low-order peer points (all-zero output).
+pub fn x25519_shared(secret: [u8], peer_public: [u8]) -> Vec<u8> fails { Error } {
+    if secret.len() != 32 {
+        fail .Invalid { what: "x25519 secret must be 32 bytes" }
+    }
+    if peer_public.len() != 32 {
+        fail .Invalid { what: "x25519 peer public key must be 32 bytes" }
+    }
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        k[i] = secret[i]
+    }
+    let peer: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        peer[i] = peer_public[i]
+    }
+    let out: [u8; 32] = [0; 32]
+    let ok = try {
+        let s = std.crypto.x25519_shared(k, peer)?
+        for i in 0..32 {
+            out[i] = s[i]
+        }
+        true
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .Invalid { what: "x25519 low-order point" },
+    }
+    let _ = ok
+    std.slice.to_vec(out)
+}
+
+/// RFC 8032 Ed25519 signature verification (strict, non-malleable).
+pub fn ed25519_verify(public_key: [u8], message: [u8], signature: [u8]) -> bool {
+    if public_key.len() != 32 || signature.len() != 64 {
+        return false
+    }
+    let pk: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        pk[i] = public_key[i]
+    }
+    let res = std.crypto.ed25519_verify_bytes(pk, message, signature)
+    match res {
+        .Valid => true,
+        .Invalid => false,
+    }
+}
+
+/// RFC 8032 Ed25519 public key derivation from a 32-byte seed.
+pub fn ed25519_public(seed: [u8]) -> Vec<u8> fails { Error } {
+    if seed.len() != 32 {
+        fail .Invalid { what: "ed25519 seed must be 32 bytes" }
+    }
+    let s: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        s[i] = seed[i]
+    }
+    std.slice.to_vec(std.crypto.ed25519_public(s))
+}
+
+/// RFC 8032 Ed25519 deterministic signature from a 32-byte seed (64-byte signature).
+pub fn ed25519_sign(seed: [u8], message: [u8]) -> Vec<u8> fails { Error } {
+    if seed.len() != 32 {
+        fail .Invalid { what: "ed25519 seed must be 32 bytes" }
+    }
+    let s: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        s[i] = seed[i]
+    }
+    let msg = std.slice.to_vec(message)
+    std.crypto.ed25519_sign(s, msg)
+}
+
+/// Fills `n` bytes from the OS CSPRNG (std.sys.Random).
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let out = try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        _ => fail .Unsupported { what: "OS random source unavailable" },
+    }
+    out
 }

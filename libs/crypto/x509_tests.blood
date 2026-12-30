@@ -1,0 +1,308 @@
+namespace crypto
+
+const TEST_NOW: u64 = 1893456000
+
+priv fn load_one(pem: str) -> Certificate fails { Error } {
+    let v = x509_parse_pem(pem)?
+    v[0].clone()
+}
+
+priv fn chain1(a: Certificate) -> Vec<Certificate> {
+    let v = Vec.new<Certificate>()
+    v.push(a.clone())
+    v
+}
+
+priv fn chain2(a: Certificate, b: Certificate) -> Vec<Certificate> {
+    let v = Vec.new<Certificate>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+priv fn chain3(a: Certificate, b: Certificate, c: Certificate) -> Vec<Certificate> {
+    let v = Vec.new<Certificate>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    v
+}
+
+priv fn roots1(a: Certificate) -> Vec<Certificate> {
+    let v = Vec.new<Certificate>()
+    v.push(a.clone())
+    v
+}
+
+priv fn chain_ok(r: Result<u64, VerifyError>, idx: u64) -> bool {
+    match r {
+        .Ok(i) => i == idx,
+        .Err(_) => false,
+    }
+}
+
+priv fn chain_err(r: Result<u64, VerifyError>, want: VerifyError) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+test "x509 parses generated P-256 leaf certificate" {
+    let leaf = load_one(pem_leaf_p256())?
+    assert leaf.version == 3
+    assert x509_is_self_issued(leaf) == false
+    assert leaf.serial_hex() == "2001"
+    assert leaf.signature_algorithm == "1.2.840.10045.4.3.2"
+    assert leaf.signature_algorithm_name == "ecdsa-with-SHA256"
+    assert leaf.signature_hash == "sha256"
+    assert leaf.pss_salt_len == -1
+    assert leaf.issuer == "C=US, O=Redfox, CN=Redfox Test Intermediate CA"
+    assert leaf.subject == "C=US, O=Redfox, CN=leaf.example.test"
+    assert leaf.subject_cn == "leaf.example.test"
+    assert leaf.not_before == 1798641558
+    assert leaf.not_after == 2317041558
+    assert leaf.public_key_algorithm == "1.2.840.10045.2.1"
+    assert leaf.public_key_algorithm_name == "id-ecPublicKey"
+    assert leaf.ec_curve == "1.2.840.10045.3.1.7"
+    assert leaf.ec_curve_name == "prime256v1"
+    assert leaf.public_key.len() == 65
+    assert leaf.public_key[0] == 0x04
+    assert leaf.san_dns.len() == 2
+    assert leaf.san_dns[0] == "leaf.example.test"
+    assert leaf.san_dns[1] == "*.wild.example.test"
+    assert leaf.san_ip.len() == 1
+    assert hex(leaf.san_ip[0]) == "7f000001"
+    assert leaf.san_uri.len() == 0
+    assert !leaf.is_ca
+    assert leaf.path_len == -1
+    assert leaf.key_usage == 1
+    assert leaf.ext_key_usage.len() == 1
+    assert leaf.ext_key_usage[0] == "1.3.6.1.5.5.7.3.1"
+    assert leaf.subject_key_id.len() == 20
+    assert leaf.authority_key_id.len() == 20
+    assert leaf.signature_value.len() > 60
+    assert leaf.tbs_der.len() > 300
+    assert leaf.der.len() > leaf.tbs_der.len()
+}
+
+test "x509 parses CA, RSA, P-384, Ed25519 and RSA-PSS certificates" {
+    let root = load_one(pem_root())?
+    assert x509_is_self_issued(root)
+    assert root.serial_hex() == "47eaef69ddb4e6cb8506f6c5463c40fe7246ae26"
+    assert root.is_ca
+    assert root.path_len == -1
+    assert root.key_usage == 96
+    assert root.signature_algorithm_name == "sha256WithRSAEncryption"
+    assert root.public_key_algorithm_name == "rsaEncryption"
+    assert root.public_key[0] == 0x30
+    assert root.subject_cn == "Redfox Test Root CA"
+    assert root.issuer == root.subject
+
+    let inter = load_one(pem_inter())?
+    assert inter.is_ca
+    assert inter.path_len == 0
+    assert inter.key_usage == 96
+    assert inter.ec_curve_name == "prime256v1"
+    assert inter.serial_hex() == "1001"
+
+    let rsa_leaf = load_one(pem_leaf_rsa())?
+    assert rsa_leaf.public_key_algorithm_name == "rsaEncryption"
+    assert rsa_leaf.key_usage == 5
+    assert rsa_leaf.signature_algorithm_name == "sha256WithRSAEncryption"
+    assert rsa_leaf.san_dns[0] == "rsa.example.test"
+
+    let p384_leaf = load_one(pem_leaf_p384())?
+    assert p384_leaf.ec_curve_name == "secp384r1"
+    assert p384_leaf.signature_algorithm_name == "ecdsa-with-SHA384"
+    assert p384_leaf.signature_hash == "sha384"
+    assert p384_leaf.public_key.len() == 97
+
+    let ed_leaf = load_one(pem_leaf_ed25519())?
+    assert ed_leaf.public_key_algorithm == "1.3.101.112"
+    assert ed_leaf.public_key_algorithm_name == "Ed25519"
+    assert ed_leaf.public_key.len() == 32
+
+    let pss_leaf = load_one(pem_leaf_pss())?
+    assert pss_leaf.signature_algorithm == "1.2.840.113549.1.1.10"
+    assert pss_leaf.signature_algorithm_name == "RSASSA-PSS"
+    assert pss_leaf.signature_hash == "sha256"
+    assert pss_leaf.pss_salt_len == 32
+
+    let expired = load_one(pem_leaf_expired())?
+    assert expired.not_before == 1577836800
+    assert expired.not_after == 1609459200
+
+    let edca = load_one(pem_leaf_edca())?
+    assert edca.signature_algorithm_name == "Ed25519"
+    assert edca.signature_hash == ""
+    assert edca.issuer == "CN=Redfox Ed25519 Root CA"
+}
+
+test "x509 verifies signatures and valid chains" {
+    let root = load_one(pem_root())?
+    let inter = load_one(pem_inter())?
+    let leaf = load_one(pem_leaf_p256())?
+    let rsa_leaf = load_one(pem_leaf_rsa())?
+    let p384_leaf = load_one(pem_leaf_p384())?
+    let ed_leaf = load_one(pem_leaf_ed25519())?
+    let pss_leaf = load_one(pem_leaf_pss())?
+    let root_ed = load_one(pem_root_ed())?
+    let edca = load_one(pem_leaf_edca())?
+
+    assert x509_verify_signature(leaf, inter)
+    assert x509_verify_signature(inter, root)
+    assert x509_verify_signature(rsa_leaf, root)
+    assert x509_verify_signature(p384_leaf, inter)
+    assert x509_verify_signature(ed_leaf, inter)
+    assert x509_verify_signature(pss_leaf, root)
+    assert x509_verify_signature(edca, root_ed)
+    assert !x509_verify_signature(leaf, root)
+
+    assert chain_ok(x509_verify_chain(chain2(leaf, inter), "leaf.example.test", roots1(root), TEST_NOW), 0)
+    assert chain_ok(x509_verify_chain(chain2(leaf, inter), "a.wild.example.test", roots1(root), TEST_NOW), 0)
+    assert chain_ok(x509_verify_chain(chain2(leaf, inter), "127.0.0.1", roots1(root), TEST_NOW), 0)
+    assert chain_ok(x509_verify_chain(chain1(rsa_leaf), "rsa.example.test", roots1(root), TEST_NOW), 0)
+    assert chain_ok(x509_verify_chain(chain2(p384_leaf, inter), "p384.example.test", roots1(root), TEST_NOW), 0)
+    assert chain_ok(x509_verify_chain(chain2(ed_leaf, inter), "ed25519.example.test", roots1(root), TEST_NOW), 0)
+    assert chain_ok(x509_verify_chain(chain1(pss_leaf), "pss.example.test", roots1(root), TEST_NOW), 0)
+    assert chain_ok(x509_verify_chain(chain1(edca), "edca.example.test", roots1(root_ed), TEST_NOW), 0)
+
+    let roots2 = Vec.new<Certificate>()
+    roots2.push(root_ed.clone())
+    roots2.push(root.clone())
+    assert chain_ok(x509_verify_chain(chain1(rsa_leaf), "rsa.example.test", roots2, TEST_NOW), 1)
+}
+
+test "x509 verifies the real example.com chain" {
+    let leaf = load_one(pem_example_0())?
+    let inter1 = load_one(pem_example_1())?
+    let inter2 = load_one(pem_example_2())?
+    let root = load_one(pem_example_3())?
+    assert leaf.subject_cn == "example.com"
+    assert leaf.san_dns.len() == 2
+    assert leaf.san_dns[0] == "example.com"
+    assert leaf.ec_curve_name == "prime256v1"
+    assert inter2.ec_curve_name == "secp384r1"
+    assert x509_verify_signature(leaf, inter1)
+    assert x509_verify_signature(inter1, inter2)
+    assert x509_verify_signature(inter2, root)
+    let now: u64 = 1798675200
+    assert chain_ok(x509_verify_chain(chain3(leaf, inter1, inter2), "example.com", roots1(root), now), 0)
+    assert chain_ok(x509_verify_chain(chain3(leaf, inter1, inter2), "www.example.com", roots1(root), now), 0)
+    assert chain_err(x509_verify_chain(chain3(leaf, inter1, inter2), "evil.example", roots1(root), now), VerifyError.HostnameMismatch)
+    let expired_now: u64 = 1900000000
+    assert chain_err(x509_verify_chain(chain3(leaf, inter1, inter2), "example.com", roots1(root), expired_now), VerifyError.Expired { index: 0 })
+}
+
+test "x509 rejects expired, mismatched, untrusted and tampered chains" {
+    let root = load_one(pem_root())?
+    let inter = load_one(pem_inter())?
+    let leaf = load_one(pem_leaf_p256())?
+    let expired = load_one(pem_leaf_expired())?
+    let self_signed = load_one(pem_leaf_self())?
+
+    assert chain_err(x509_verify_chain(chain2(expired, inter), "expired.example.test", roots1(root), TEST_NOW), VerifyError.Expired { index: 0 })
+    assert chain_err(x509_verify_chain(chain2(leaf, inter), "leaf.example.test", roots1(root), 1700000000), VerifyError.NotYetValid { index: 0 })
+    assert chain_err(x509_verify_chain(chain2(leaf, inter), "other.example.test", roots1(root), TEST_NOW), VerifyError.HostnameMismatch)
+    assert chain_err(x509_verify_chain(chain2(leaf, inter), "a.b.wild.example.test", roots1(root), TEST_NOW), VerifyError.HostnameMismatch)
+    assert chain_err(x509_verify_chain(chain2(leaf, inter), "wild.example.test", roots1(root), TEST_NOW), VerifyError.HostnameMismatch)
+    assert chain_err(x509_verify_chain(chain2(leaf, inter), "leaf.example.test", roots1(self_signed), TEST_NOW), VerifyError.UntrustedRoot)
+    let no_roots = Vec.new<Certificate>()
+    assert chain_err(x509_verify_chain(chain2(leaf, inter), "leaf.example.test", no_roots, TEST_NOW), VerifyError.UntrustedRoot)
+    assert chain_err(x509_verify_chain(chain1(leaf), "leaf.example.test", roots1(root), TEST_NOW), VerifyError.UntrustedRoot)
+    assert chain_ok(x509_verify_chain(chain1(self_signed), "selfsigned.example.test", roots1(self_signed), TEST_NOW), 0)
+    let empty_chain = Vec.new<Certificate>()
+    assert chain_err(x509_verify_chain(empty_chain, "leaf.example.test", roots1(root), TEST_NOW), VerifyError.EmptyChain)
+
+    let bad_sig = leaf.clone()
+    bad_sig.signature_value[0] = bad_sig.signature_value[0] ^ 1
+    assert chain_err(x509_verify_chain(chain2(bad_sig, inter), "leaf.example.test", roots1(root), TEST_NOW), VerifyError.BadSignature { index: 0 })
+
+    let bad_inter = inter.clone()
+    bad_inter.signature_value[0] = bad_inter.signature_value[0] ^ 1
+    assert chain_err(x509_verify_chain(chain2(leaf, bad_inter), "leaf.example.test", roots1(root), TEST_NOW), VerifyError.BadSignature { index: 1 })
+
+    let non_ca = inter.clone()
+    non_ca.is_ca = false
+    assert chain_err(x509_verify_chain(chain2(leaf, non_ca), "leaf.example.test", roots1(root), TEST_NOW), VerifyError.NotACa { index: 1 })
+
+    let limited_root = root.clone()
+    limited_root.path_len = 0
+    assert chain_err(x509_verify_chain(chain2(leaf, inter), "leaf.example.test", roots1(limited_root), TEST_NOW), VerifyError.PathLenExceeded { index: 2 })
+
+    let bad_usage = leaf.clone()
+    bad_usage.key_usage = 64
+    assert chain_err(x509_verify_chain(chain2(bad_usage, inter), "leaf.example.test", roots1(root), TEST_NOW), VerifyError.KeyUsageMissing { index: 0 })
+
+    let bad_eku = leaf.clone()
+    let client_auth = Vec.new<str>()
+    client_auth.push("1.3.6.1.5.5.7.3.2")
+    bad_eku.ext_key_usage = client_auth
+    assert chain_err(x509_verify_chain(chain2(bad_eku, inter), "leaf.example.test", roots1(root), TEST_NOW), VerifyError.KeyUsageMissing { index: 0 })
+}
+
+test "x509_verify_chain_now uses the wall clock" {
+    let root = load_one(pem_root())?
+    let inter = load_one(pem_inter())?
+    let leaf = load_one(pem_leaf_p256())?
+    provide { std.sys.Clock.Fixed } {
+        let r = x509_verify_chain_now(chain2(leaf, inter), "leaf.example.test", roots1(root))
+        assert chain_err(r, VerifyError.NotYetValid { index: 0 })
+    }
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1893456000))
+        let r = x509_verify_chain_now(chain2(leaf, inter), "leaf.example.test", roots1(root))
+        assert chain_ok(r, 0)
+    }
+}
+
+test "hostname matching helper" {
+    assert hostname_matches("example.com", "example.com")
+    assert hostname_matches("example.com", "EXAMPLE.COM")
+    assert hostname_matches("example.com.", "example.com")
+    assert hostname_matches("*.example.com", "a.example.com")
+    assert hostname_matches("*.example.com", "A.EXAMPLE.COM")
+    assert !hostname_matches("*.example.com", "example.com")
+    assert !hostname_matches("*.example.com", "a.b.example.com")
+    assert !hostname_matches("example.com", "www.example.com")
+    assert !hostname_matches("a.*.example.com", "a.b.example.com")
+    assert !hostname_matches("", "example.com")
+    assert !hostname_matches("*", "example.com")
+    assert !hostname_matches("*.com", ".com")
+}
+
+test "hostname matching for IPv6 SANs and CN fallback" {
+    let leaf = load_one(pem_leaf_p256())?
+    let v6 = leaf.clone()
+    let ips = Vec.new<Vec<u8>>()
+    ips.push(unhex("20010db8000000000000000000000001")?)
+    ips.push(unhex("00000000000000000000000000000001")?)
+    v6.san_ip = ips
+    assert x509_hostname_matches(v6, "2001:db8::1")
+    assert x509_hostname_matches(v6, "2001:0DB8:0:0:0:0:0:1")
+    assert x509_hostname_matches(v6, "::1")
+    assert !x509_hostname_matches(v6, "2001:db8::2")
+    assert !x509_hostname_matches(v6, "127.0.0.1")
+    assert !x509_hostname_matches(v6, "::zz")
+
+    let root_ed = load_one(pem_root_ed())?
+    assert x509_hostname_matches(root_ed, "redfox ed25519 root ca")
+    assert !x509_hostname_matches(root_ed, "redfox ed25519 root ca.example")
+}
+
+test "x509 parse pem bundle and malformed input" {
+    let bundle = pem_root()
+    bundle.push("\n")
+    bundle.push(pem_inter())
+    bundle.push("\n")
+    bundle.push(pem_leaf_p256())
+    let certs = x509_parse_pem(bundle)?
+    assert certs.len() == 3
+    assert certs[0].is_ca && certs[1].is_ca && !certs[2].is_ca
+
+    let bad = try { let _ = x509_parse(unhex("3003020101")?)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert bad
+    let garbage = try { let _ = x509_parse(unhex("deadbeef")?)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert garbage
+}

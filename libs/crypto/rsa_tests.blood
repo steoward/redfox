@@ -1,0 +1,79 @@
+namespace crypto
+
+priv fn flip_byte(v: Vec<u8>, index: u64) -> Vec<u8> {
+    let out = v.clone()
+    out[index] = out[index] ^ 1
+    out
+}
+
+test "rsa pkcs1 v1.5 verification SHA-1/256/384/512" {
+    let n = unhex(vec_rsa2048_n())?
+    let e = unhex(vec_rsa2048_e())?
+    assert rsa_pkcs1_verify(n, e, .Sha1, unhex(vec_rsa2048_pkcs1_sha1_msg())?, unhex(vec_rsa2048_pkcs1_sha1_sig())?)
+    assert rsa_pkcs1_verify(n, e, .Sha256, unhex(vec_rsa2048_pkcs1_sha256_msg())?, unhex(vec_rsa2048_pkcs1_sha256_sig())?)
+    assert rsa_pkcs1_verify(n, e, .Sha384, unhex(vec_rsa2048_pkcs1_sha384_msg())?, unhex(vec_rsa2048_pkcs1_sha384_sig())?)
+    assert rsa_pkcs1_verify(n, e, .Sha512, unhex(vec_rsa2048_pkcs1_sha512_msg())?, unhex(vec_rsa2048_pkcs1_sha512_sig())?)
+
+    let msg = unhex(vec_rsa2048_pkcs1_sha256_msg())?
+    let sig = unhex(vec_rsa2048_pkcs1_sha256_sig())?
+    assert !rsa_pkcs1_verify(n, e, .Sha256, b"tampered", sig)
+    assert !rsa_pkcs1_verify(n, e, .Sha256, msg, flip_byte(sig, 5))
+    assert !rsa_pkcs1_verify(n, e, .Sha384, msg, sig)
+
+    let n1 = unhex(vec_rsa1024_n())?
+    let e1 = unhex(vec_rsa1024_e())?
+    assert rsa_pkcs1_verify(n1, e1, .Sha256, unhex(vec_rsa1024_msg())?, unhex(vec_rsa1024_pkcs1_sha256())?)
+    assert !rsa_pkcs1_verify(n1, e1, .Sha256, b"tampered", unhex(vec_rsa1024_pkcs1_sha256())?)
+}
+
+test "rsa pss verification SHA-256/384/512 and salt recovery" {
+    let n = unhex(vec_rsa2048_n())?
+    let e = unhex(vec_rsa2048_e())?
+
+    let m256 = unhex(vec_rsa2048_pss_sha256_msg())?
+    let s256 = unhex(vec_rsa2048_pss_sha256_sig())?
+    assert rsa_pss_verify(n, e, .Sha256, m256, s256, 32)
+    assert rsa_pss_verify(n, e, .Sha256, m256, s256, 0)
+    assert !rsa_pss_verify(n, e, .Sha256, m256, s256, 20)
+    assert !rsa_pss_verify(n, e, .Sha256, b"tampered", s256, 32)
+    assert !rsa_pss_verify(n, e, .Sha256, m256, flip_byte(s256, 10), 32)
+    assert !rsa_pss_verify(n, e, .Sha384, m256, s256, 32)
+
+    let m384 = unhex(vec_rsa2048_pss_sha384_msg())?
+    let s384 = unhex(vec_rsa2048_pss_sha384_sig())?
+    assert rsa_pss_verify(n, e, .Sha384, m384, s384, 48)
+    assert rsa_pss_verify(n, e, .Sha384, m384, s384, 0)
+    assert !rsa_pss_verify(n, e, .Sha384, m384, s384, 32)
+
+    let m512 = unhex(vec_rsa2048_pss_sha512_msg())?
+    let s512 = unhex(vec_rsa2048_pss_sha512_sig())?
+    assert rsa_pss_verify(n, e, .Sha512, m512, s512, 64)
+    assert rsa_pss_verify(n, e, .Sha512, m512, s512, 0)
+    assert !rsa_pss_verify(n, e, .Sha512, m512, s512, 20)
+
+    let n1 = unhex(vec_rsa1024_n())?
+    let e1 = unhex(vec_rsa1024_e())?
+    let m1 = unhex(vec_rsa1024_msg())?
+    let s1 = unhex(vec_rsa1024_pss_sha256())?
+    assert rsa_pss_verify(n1, e1, .Sha256, m1, s1, 32)
+    assert rsa_pss_verify(n1, e1, .Sha256, m1, s1, 0)
+    assert !rsa_pss_verify(n1, e1, .Sha256, b"tampered", s1, 32)
+}
+
+test "rsa rejects malformed keys and signatures" {
+    let n = unhex(vec_rsa2048_n())?
+    let e = unhex(vec_rsa2048_e())?
+    let msg = unhex(vec_rsa2048_pkcs1_sha256_msg())?
+    let sig = unhex(vec_rsa2048_pkcs1_sha256_sig())?
+    assert !rsa_pkcs1_verify(n, e, .Sha256, msg, unhex("001122")?)
+    assert !rsa_pkcs1_verify(n, e, .Sha256, msg, Vec.filled<u8>(256, 0xFF))
+    assert !rsa_pkcs1_verify(n, e, .Sha256, msg, Vec.filled<u8>(256, 0))
+    assert !rsa_pkcs1_verify(n, e, .Sha3_256, msg, sig)
+    let even_n = flip_byte(n, 255)
+    assert !rsa_pkcs1_verify(even_n, e, .Sha256, msg, sig)
+    let zero_e = Vec.filled<u8>(3, 0)
+    assert !rsa_pkcs1_verify(n, zero_e, .Sha256, msg, sig)
+    assert !rsa_pss_verify(n, e, .Sha256, msg, unhex("001122")?, 32)
+    assert !rsa_pss_verify(n, e, .Sha256, msg, Vec.filled<u8>(256, 0xFF), 0)
+    assert !rsa_pss_verify(n, e, .Sha3_256, msg, sig, 32)
+}

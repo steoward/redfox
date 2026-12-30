@@ -1,0 +1,74 @@
+namespace crypto
+
+test "ecdsa P-256 RFC 6979 deterministic vector" {
+    let pubkey = unhex("0460FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB67903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299")?
+    let msg = b"sample"
+    let sig = unhex("3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")?
+    assert ecdsa_p256_verify(pubkey, .Sha256, msg, sig)
+    assert !ecdsa_p256_verify(pubkey, .Sha256, b"samplf", sig)
+    assert !ecdsa_p256_verify(pubkey, .Sha256, msg, unhex("3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda9")?)
+    assert !ecdsa_p256_verify(pubkey, .Sha384, msg, sig)
+}
+
+test "ecdsa P-384 RFC 6979 deterministic vector" {
+    let pubkey = unhex("04EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64DEF8F0EA9055866064A254515480BC138015D9B72D7D57244EA8EF9AC0C621896708A59367F9DFB9F54CA84B3F1C9DB1288B231C3AE0D4FE7344FD2533264720")?
+    let msg = b"sample"
+    let sig = unhex("306602310094edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4602310099ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8")?
+    assert ecdsa_p384_verify(pubkey, .Sha384, msg, sig)
+    assert !ecdsa_p384_verify(pubkey, .Sha384, b"samplf", sig)
+    assert !ecdsa_p384_verify(pubkey, .Sha256, msg, sig)
+}
+
+test "ecdsa fresh P-256 SHA-256 and SHA-512 signatures" {
+    let pubkey = unhex(vec_ecdsa_p256_fresh_sha256_pub())?
+    let msg = unhex(vec_ecdsa_p256_fresh_sha256_msg())?
+    let sig = unhex(vec_ecdsa_p256_fresh_sha256_sig())?
+    assert ecdsa_p256_verify(pubkey, .Sha256, msg, sig)
+    assert ecdsa_verify(.P256, pubkey, .Sha256, msg, sig)
+    assert !ecdsa_p256_verify(pubkey, .Sha256, b"redfox ecdsa p256 sha256!", sig)
+
+    let pub2 = unhex(vec_ecdsa_p256_fresh_sha512_pub())?
+    let msg2 = unhex(vec_ecdsa_p256_fresh_sha512_msg())?
+    let sig2 = unhex(vec_ecdsa_p256_fresh_sha512_sig())?
+    assert ecdsa_p256_verify(pub2, .Sha512, msg2, sig2)
+    assert !ecdsa_p256_verify(pub2, .Sha256, msg2, sig2)
+
+    // compressed SEC1 public key for the same point
+    let compressed = Vec.with_capacity<u8>(33)
+    compressed.push(if (pubkey[64] & 1) == 1 { 0x03 } else { 0x02 })
+    for i in 1..33 {
+        compressed.push(pubkey[i])
+    }
+    assert ec_parse_public_key(.P256, compressed).is_some()
+    assert ecdsa_p256_verify(compressed, .Sha256, msg, sig)
+}
+
+test "ecdsa fresh P-384 SHA-384 signature" {
+    let pubkey = unhex(vec_ecdsa_p384_fresh_sha384_pub())?
+    let msg = unhex(vec_ecdsa_p384_fresh_sha384_msg())?
+    let sig = unhex(vec_ecdsa_p384_fresh_sha384_sig())?
+    assert ecdsa_p384_verify(pubkey, .Sha384, msg, sig)
+    assert !ecdsa_p384_verify(pubkey, .Sha384, b"tampered", sig)
+}
+
+test "ecdsa rejects invalid public keys and signatures" {
+    let pubkey = unhex(vec_ecdsa_p256_fresh_sha256_pub())?
+    let msg = unhex(vec_ecdsa_p256_fresh_sha256_msg())?
+    let sig = unhex(vec_ecdsa_p256_fresh_sha256_sig())?
+
+    let bad_point = pubkey.clone()
+    bad_point[10] = bad_point[10] ^ 1
+    assert ec_parse_public_key(.P256, bad_point).is_none()
+    assert !ecdsa_p256_verify(bad_point, .Sha256, msg, sig)
+
+    assert ec_parse_public_key(.P256, unhex("04")?).is_none()
+    assert !ecdsa_p256_verify(pubkey, .Sha256, msg, unhex("3000")?)
+    assert !ecdsa_p256_verify(pubkey, .Sha256, msg, unhex("deadbeef")?)
+
+    // r = 0 and s = 0 must be rejected
+    let zero_sig = unhex("3006020100020100")?
+    assert !ecdsa_p256_verify(pubkey, .Sha256, msg, zero_sig)
+    // r = n is rejected
+    let n_sig = unhex("3026022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551020101")?
+    assert !ecdsa_p256_verify(pubkey, .Sha256, msg, n_sig)
+}

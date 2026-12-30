@@ -1,0 +1,218 @@
+namespace crypto
+
+priv fn digest_info_prefix(alg: HashAlg) -> Option<Vec<u8>> {
+    match alg {
+        .Sha1 => {
+            let p: Vec<u8> = unhex("3021300906052b0e03021a05000414") ?? []
+            .Some(p)
+        },
+        .Sha256 => {
+            let p: Vec<u8> = unhex("3031300d060960864801650304020105000420") ?? []
+            .Some(p)
+        },
+        .Sha384 => {
+            let p: Vec<u8> = unhex("3041300d060960864801650304020205000430") ?? []
+            .Some(p)
+        },
+        .Sha512 => {
+            let p: Vec<u8> = unhex("3051300d060960864801650304020305000440") ?? []
+            .Some(p)
+        },
+        _ => .None,
+    }
+}
+
+/// RSASSA-PKCS1-v1_5 verification (RFC 8017 §8.2.2) over SHA-1/SHA-256/SHA-384/SHA-512.
+/// `n` and `e` are big-endian unsigned bytes of the RSA public key, `signature` is k bytes.
+pub fn rsa_pkcs1_verify(n: [u8], e: [u8], hash_alg: HashAlg, message: [u8], signature: [u8]) -> bool {
+    let n_big = big_from_be(n)
+    if big_is_zero(n_big) || (n_big.limbs[0] & 1) == 0 {
+        return false
+    }
+    let e_big = big_from_be(e)
+    if big_is_zero(e_big) {
+        return false
+    }
+    let k = (big_bit_len(n_big) + 7) / 8
+    if signature.len() != k {
+        return false
+    }
+    let s = big_from_be(signature)
+    if big_cmp(s, n_big) >= 0 {
+        return false
+    }
+    let prefix = match digest_info_prefix(hash_alg) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let digest = hash(hash_alg, message)
+    let t_len = prefix.len() + digest.len()
+    if k < t_len + 11 {
+        return false
+    }
+    let ps_len = k - 3 - t_len
+    let expected = Vec.with_capacity<u8>(k)
+    expected.push(0x00)
+    expected.push(0x01)
+    for _i in 0..ps_len {
+        expected.push(0xFF)
+    }
+    expected.push(0x00)
+    for b in prefix {
+        expected.push(b)
+    }
+    for b in digest {
+        expected.push(b)
+    }
+    let m = big_modpow(s, e_big, n_big)
+    let em = try {
+        big_to_be(m, k)?
+    } catch {
+        Error.Invalid { .. } => return false,
+        Error.Unsupported { .. } => return false,
+        Error.Authentication => return false,
+    }
+    constant_time_eq(em, expected)
+}
+
+/// MGF1 mask generation function (RFC 8017 §B.2.1).
+pub fn mgf1(hash_alg: HashAlg, seed: [u8], len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let counter: u64 = 0
+    while out.len() < len {
+        let input = std.bytes.Bytes.new()
+        input.push_bytes(seed)
+        input.push_u32_be(counter.to_u32())
+        let h = hash(hash_alg, input.view_of())
+        out.push_bytes(h)
+        counter += 1
+    }
+    let all = out.into_vec()
+    if all.len() == len {
+        return all
+    }
+    let res = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        res.push(all[i])
+    }
+    res
+}
+
+/// RSASSA-PSS verification (RFC 8017 §8.1.2, §9.1.2) over SHA-1/SHA-256/SHA-384/SHA-512.
+/// `salt_len` is the expected salt length in bytes; pass 0 to recover and accept any valid
+/// salt length from the encoded message.
+pub fn rsa_pss_verify(n: [u8], e: [u8], hash_alg: HashAlg, message: [u8], signature: [u8], salt_len: u64) -> bool {
+    let n_big = big_from_be(n)
+    if big_is_zero(n_big) || (n_big.limbs[0] & 1) == 0 {
+        return false
+    }
+    let e_big = big_from_be(e)
+    if big_is_zero(e_big) {
+        return false
+    }
+    let mod_bits = big_bit_len(n_big)
+    if mod_bits < 8 {
+        return false
+    }
+    let k = (mod_bits + 7) / 8
+    if signature.len() != k {
+        return false
+    }
+    let em_bits = mod_bits - 1
+    let em_len = (em_bits + 7) / 8
+    let s = big_from_be(signature)
+    if big_cmp(s, n_big) >= 0 {
+        return false
+    }
+    let m = big_modpow(s, e_big, n_big)
+    let em = try {
+        big_to_be(m, em_len)?
+    } catch {
+        Error.Invalid { .. } => return false,
+        Error.Unsupported { .. } => return false,
+        Error.Authentication => return false,
+    }
+    let h_len = hash_len(hash_alg)
+    let auto = salt_len == 0
+    let min_len = if auto { h_len + 2 } else { h_len + salt_len + 2 }
+    if em_len < min_len {
+        return false
+    }
+    if em[em_len - 1] != 0xBC {
+        return false
+    }
+    let db_len = em_len - h_len - 1
+    let masked_db = Vec.with_capacity<u8>(db_len)
+    for i in 0..db_len {
+        masked_db.push(em[i])
+    }
+    let h = Vec.with_capacity<u8>(h_len)
+    for i in 0..h_len {
+        h.push(em[db_len + i])
+    }
+    let top_bits = 8 * em_len - em_bits
+    let mask: u8 = if top_bits > 0 {
+        (0xFFu8) >> top_bits.to_u8()
+    } else {
+        0xFFu8
+    }
+    if top_bits > 0 {
+        if (masked_db[0] & ~mask) != 0 {
+            return false
+        }
+    }
+    let db_mask = mgf1(hash_alg, h, db_len)
+    let db = Vec.with_capacity<u8>(db_len)
+    for i in 0..db_len {
+        db.push(masked_db[i] ^ db_mask[i])
+    }
+    if top_bits > 0 {
+        db[0] = db[0] & mask
+    }
+    let salt_start: u64 = 0
+    if auto {
+        let found = false
+        let i: u64 = 0
+        while i < db_len {
+            if db[i] != 0 {
+                if db[i] != 0x01 {
+                    return false
+                }
+                salt_start = i + 1
+                found = true
+                // stop scanning
+                i = db_len
+            } else {
+                i += 1
+            }
+        }
+        if !found {
+            return false
+        }
+    } else {
+        if db_len < salt_len + 1 {
+            return false
+        }
+        let ps_len = db_len - salt_len - 1
+        for i in 0..ps_len {
+            if db[i] != 0 {
+                return false
+            }
+        }
+        if db[ps_len] != 0x01 {
+            return false
+        }
+        salt_start = ps_len + 1
+    }
+    let m_hash = hash(hash_alg, message)
+    let mprime = std.bytes.Bytes.new()
+    for _i in 0..8 {
+        mprime.push_byte(0)
+    }
+    mprime.push_bytes(m_hash)
+    for i in salt_start..db_len {
+        mprime.push_byte(db[i])
+    }
+    let h_prime = hash(hash_alg, mprime.view_of())
+    constant_time_eq(h, h_prime)
+}

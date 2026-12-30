@@ -1,0 +1,376 @@
+namespace crypto
+
+/// NIST prime curves supported for ECDSA verification.
+@derive(Copy, Eq, Show)
+pub enum EcCurve {
+    P256,
+    P384,
+}
+
+/// Affine point on a short Weierstrass curve (x, y in standard form, both < p).
+@derive(Eq, Show)
+pub struct EcPoint {
+    pub x: Big,
+    pub y: Big,
+}
+
+priv struct CurveParams {
+    p: Big,
+    n: Big,
+    b: Big,
+    gx: Big,
+    gy: Big,
+    field: Mont,
+    order: Mont,
+    field_bytes: u64,
+    n_bits: u64,
+}
+
+priv fn curve_params(curve: EcCurve) -> CurveParams {
+    match curve {
+        .P256 => {
+            let p = big_from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+            let n = big_from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+            let b = big_from_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b")
+            let gx = big_from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")
+            let gy = big_from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+            let field = mont_new(p)
+            let order = mont_new(n)
+            CurveParams { p, n, b, gx, gy, field, order, field_bytes: 32, n_bits: 256 }
+        },
+        .P384 => {
+            let p = big_from_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff")
+            let n = big_from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+            let b = big_from_hex("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef")
+            let gx = big_from_hex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7")
+            let gy = big_from_hex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+            let field = mont_new(p)
+            let order = mont_new(n)
+            CurveParams { p, n, b, gx, gy, field, order, field_bytes: 48, n_bits: 384 }
+        },
+    }
+}
+
+priv fn f_add(a: Big, b: Big, cp: CurveParams) -> Big {
+    let s = big_add(a, b)
+    if big_cmp(s, cp.p) >= 0 {
+        big_sub(s, cp.p)
+    } else {
+        s
+    }
+}
+
+priv fn f_sub(a: Big, b: Big, cp: CurveParams) -> Big {
+    if big_cmp(a, b) >= 0 {
+        big_sub(a, b)
+    } else {
+        big_sub(big_add(a, cp.p), b)
+    }
+}
+
+priv fn f_mul(a: Big, b: Big, cp: CurveParams) -> Big {
+    mont_mul(a, b, cp.field)
+}
+
+priv fn f_sqr(a: Big, cp: CurveParams) -> Big {
+    mont_mul(a, a, cp.field)
+}
+
+priv fn f_inv(a: Big, cp: CurveParams) -> Big {
+    let pm2 = big_sub(cp.p, big_from_u32(2))
+    mont_pow_mont(cp.field, a, pm2)
+}
+
+/// Jacobian point (X, Y, Z) with x = X/Z^2, y = Y/Z^3; `inf` marks the point at infinity.
+priv struct JacPoint {
+    x: Big,
+    y: Big,
+    z: Big,
+    inf: bool,
+}
+
+priv fn jac_inf() -> JacPoint {
+    JacPoint { x: big_zero(), y: big_zero(), z: big_zero(), inf: true }
+}
+
+/// Point doubling for curves with a = -3 (EFD dbl-2001-b); coordinates are in Montgomery form.
+priv fn jac_double(pt: JacPoint, cp: CurveParams) -> JacPoint {
+    if pt.inf {
+        return jac_inf()
+    }
+    if big_is_zero(pt.y) {
+        return jac_inf()
+    }
+    let delta = f_sqr(pt.z, cp)
+    let gamma = f_sqr(pt.y, cp)
+    let beta = f_mul(pt.x, gamma, cp)
+    let t1 = f_sub(pt.x, delta, cp)
+    let t2 = f_add(pt.x, delta, cp)
+    let m = f_mul(t1, t2, cp)
+    let alpha = f_add(f_add(m, m, cp), m, cp)
+    let beta2 = f_add(beta, beta, cp)
+    let beta4 = f_add(beta2, beta2, cp)
+    let beta8 = f_add(beta4, beta4, cp)
+    let x3 = f_sub(f_sqr(alpha, cp), beta8, cp)
+    let yz = f_add(pt.y, pt.z, cp)
+    let z3 = f_sub(f_sub(f_sqr(yz, cp), gamma, cp), delta, cp)
+    let gamma2 = f_sqr(gamma, cp)
+    let g2 = f_add(gamma2, gamma2, cp)
+    let g4 = f_add(g2, g2, cp)
+    let g8 = f_add(g4, g4, cp)
+    let y3 = f_sub(f_mul(alpha, f_sub(beta4, x3, cp), cp), g8, cp)
+    JacPoint { x: x3, y: y3, z: z3, inf: false }
+}
+
+/// Point addition in Jacobian coordinates (EFD add-2007-bl); coordinates are in Montgomery form.
+priv fn jac_add(p1: JacPoint, p2: JacPoint, cp: CurveParams) -> JacPoint {
+    if p1.inf {
+        return p2.clone()
+    }
+    if p2.inf {
+        return p1.clone()
+    }
+    let z1z1 = f_sqr(p1.z, cp)
+    let z2z2 = f_sqr(p2.z, cp)
+    let u1 = f_mul(p1.x, z2z2, cp)
+    let u2 = f_mul(p2.x, z1z1, cp)
+    let z2z2z2 = f_mul(p2.z, z2z2, cp)
+    let z1z1z1 = f_mul(p1.z, z1z1, cp)
+    let s1 = f_mul(p1.y, z2z2z2, cp)
+    let s2 = f_mul(p2.y, z1z1z1, cp)
+    if big_cmp(u1, u2) == 0 {
+        if big_cmp(s1, s2) == 0 {
+            return jac_double(p1, cp)
+        }
+        return jac_inf()
+    }
+    let h = f_sub(u2, u1, cp)
+    let two_h = f_add(h, h, cp)
+    let i = f_sqr(two_h, cp)
+    let j = f_mul(h, i, cp)
+    let sdiff = f_sub(s2, s1, cp)
+    let r = f_add(sdiff, sdiff, cp)
+    let v = f_mul(u1, i, cp)
+    let two_v = f_add(v, v, cp)
+    let x3 = f_sub(f_sub(f_sqr(r, cp), j, cp), two_v, cp)
+    let s1_2 = f_add(s1, s1, cp)
+    let y3 = f_sub(f_mul(r, f_sub(v, x3, cp), cp), f_mul(s1_2, j, cp), cp)
+    let zsum = f_add(p1.z, p2.z, cp)
+    let z3 = f_mul(f_sub(f_sub(f_sqr(zsum, cp), z1z1, cp), z2z2, cp), h, cp)
+    JacPoint { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn jac_mul(scalar: Big, pt: JacPoint, cp: CurveParams) -> JacPoint {
+    let acc = jac_inf()
+    let i = big_bit_len(scalar)
+    while i > 0 {
+        i -= 1
+        acc = jac_double(acc, cp)
+        if big_get_bit(scalar, i) == 1 {
+            acc = jac_add(acc, pt, cp)
+        }
+    }
+    acc
+}
+
+priv fn jac_to_affine(pt: JacPoint, cp: CurveParams) -> Option<EcPoint> {
+    if pt.inf {
+        return .None
+    }
+    if big_is_zero(pt.z) {
+        return .None
+    }
+    let zinv = f_inv(pt.z, cp)
+    let zinv2 = f_mul(zinv, zinv, cp)
+    let zinv3 = f_mul(zinv2, zinv, cp)
+    let xm = f_mul(pt.x, zinv2, cp)
+    let ym = f_mul(pt.y, zinv3, cp)
+    let x = mont_from_mont(xm, cp.field)
+    let y = mont_from_mont(ym, cp.field)
+    .Some(EcPoint { x, y })
+}
+
+priv fn ec_on_curve(x: Big, y: Big, cp: CurveParams) -> bool {
+    if big_cmp(x, cp.p) >= 0 || big_cmp(y, cp.p) >= 0 {
+        return false
+    }
+    let xm = mont_to_mont(x, cp.field)
+    let ym = mont_to_mont(y, cp.field)
+    let lhs = f_sqr(ym, cp)
+    let x2 = f_sqr(xm, cp)
+    let x3 = f_mul(x2, xm, cp)
+    let two_x = f_add(xm, xm, cp)
+    let three_x = f_add(two_x, xm, cp)
+    let bm = mont_to_mont(cp.b, cp.field)
+    let rhs = f_add(f_sub(x3, three_x, cp), bm, cp)
+    big_cmp(lhs, rhs) == 0
+}
+
+/// Square root modulo p (both P-256 and P-384 have p = 3 mod 4); input/output in Montgomery form.
+priv fn f_sqrt(rhs: Big, cp: CurveParams) -> Option<Big> {
+    let exp = big_shr(big_add(cp.p, big_from_u32(1)), 2)
+    let r = mont_pow_mont(cp.field, rhs, exp)
+    if big_cmp(f_sqr(r, cp), rhs) == 0 {
+        .Some(r)
+    } else {
+        .None
+    }
+}
+
+/// Parses a SEC1 encoded public key: uncompressed (0x04 || X || Y) or compressed (0x02/0x03 || X).
+pub fn ec_parse_public_key(curve: EcCurve, key: [u8]) -> Option<EcPoint> {
+    let cp = curve_params(curve)
+    let fb = cp.field_bytes
+    if key.len() == 1 + 2 * fb && key[0] == 0x04 {
+        let x = big_from_be(key[1..1 + fb])
+        let y = big_from_be(key[1 + fb..1 + 2 * fb])
+        if !ec_on_curve(x, y, cp) {
+            return .None
+        }
+        return .Some(EcPoint { x, y })
+    }
+    if key.len() == 1 + fb && (key[0] == 0x02 || key[0] == 0x03) {
+        let x = big_from_be(key[1..1 + fb])
+        if big_cmp(x, cp.p) >= 0 {
+            return .None
+        }
+        let xm = mont_to_mont(x, cp.field)
+        let x2 = f_sqr(xm, cp)
+        let x3 = f_mul(x2, xm, cp)
+        let two_x = f_add(xm, xm, cp)
+        let three_x = f_add(two_x, xm, cp)
+        let bm = mont_to_mont(cp.b, cp.field)
+        let rhs = f_add(f_sub(x3, three_x, cp), bm, cp)
+        let root = match f_sqrt(rhs, cp) {
+            .Some(r) => r,
+            .None => return .None,
+        }
+        let y0 = mont_from_mont(root, cp.field)
+        let odd = if y0.limbs.len() == 0 {
+            false
+        } else {
+            (y0.limbs[0] & 1) == 1
+        }
+        let want_odd = key[0] == 0x03
+        let y = if odd == want_odd {
+            y0
+        } else {
+            big_sub(cp.p, y0)
+        }
+        if !ec_on_curve(x, y, cp) {
+            return .None
+        }
+        return .Some(EcPoint { x, y })
+    }
+    .None
+}
+
+priv fn ec_parse_sig_der(sig: [u8]) -> Option<(Big, Big)> {
+    let root = try {
+        der_parse(sig)?
+    } catch {
+        Error.Invalid { .. } => return .None,
+        Error.Unsupported { .. } => return .None,
+        Error.Authentication => return .None,
+    }
+    if root.class != 0 || (root.tag & 0x1F) != 16 || !root.constructed {
+        return .None
+    }
+    if root.children.len() != 2 {
+        return .None
+    }
+    let r = try {
+        der_integer_bytes(root.children[0])?
+    } catch {
+        Error.Invalid { .. } => return .None,
+        Error.Unsupported { .. } => return .None,
+        Error.Authentication => return .None,
+    }
+    let s = try {
+        der_integer_bytes(root.children[1])?
+    } catch {
+        Error.Invalid { .. } => return .None,
+        Error.Unsupported { .. } => return .None,
+        Error.Authentication => return .None,
+    }
+    .Some((big_from_be(r), big_from_be(s)))
+}
+
+/// ECDSA verification (FIPS 186-5) over P-256/P-384. `public_key` is a SEC1 point,
+/// `signature_der` is a DER ECDSA-Sig-Value; the message is hashed with `hash_alg` here.
+pub fn ecdsa_verify(curve: EcCurve, public_key: [u8], hash_alg: HashAlg, message: [u8], signature_der: [u8]) -> bool {
+    let cp = curve_params(curve)
+    let q = match ec_parse_public_key(curve, public_key) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let rs = match ec_parse_sig_der(signature_der) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let (r, s) = rs
+    if big_is_zero(r) || big_cmp(r, cp.n) >= 0 {
+        return false
+    }
+    if big_is_zero(s) || big_cmp(s, cp.n) >= 0 {
+        return false
+    }
+    let digest = hash(hash_alg, message)
+    let hbits = digest.len() * 8
+    let z0 = big_from_be(digest)
+    let z1 = if hbits > cp.n_bits {
+        big_shr(z0, hbits - cp.n_bits)
+    } else {
+        z0
+    }
+    let z = if big_cmp(z1, cp.n) >= 0 {
+        big_sub(z1, cp.n)
+    } else {
+        z1
+    }
+    let nminus2 = big_sub(cp.n, big_from_u32(2))
+    let s_mont = mont_to_mont(s, cp.order)
+    let w_mont = mont_pow_mont(cp.order, s_mont, nminus2)
+    let z_mont = mont_to_mont(z, cp.order)
+    let r_mont = mont_to_mont(r, cp.order)
+    let u1_mont = mont_mul(w_mont, z_mont, cp.order)
+    let u2_mont = mont_mul(w_mont, r_mont, cp.order)
+    let u1 = mont_from_mont(u1_mont, cp.order)
+    let u2 = mont_from_mont(u2_mont, cp.order)
+    let one_field = mont_to_mont(big_from_u32(1), cp.field)
+    let g = JacPoint {
+        x: mont_to_mont(cp.gx, cp.field),
+        y: mont_to_mont(cp.gy, cp.field),
+        z: one_field.clone(),
+        inf: false,
+    }
+    let qp = JacPoint {
+        x: mont_to_mont(q.x, cp.field),
+        y: mont_to_mont(q.y, cp.field),
+        z: one_field,
+        inf: false,
+    }
+    let p1 = jac_mul(u1, g, cp)
+    let p2 = jac_mul(u2, qp, cp)
+    let sum = jac_add(p1, p2, cp)
+    let aff = match jac_to_affine(sum, cp) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let x_mod_n = if big_cmp(aff.x, cp.n) >= 0 {
+        big_sub(aff.x, cp.n)
+    } else {
+        aff.x.clone()
+    }
+    big_cmp(x_mod_n, r) == 0
+}
+
+/// ECDSA P-256 verification.
+pub fn ecdsa_p256_verify(public_key: [u8], hash_alg: HashAlg, message: [u8], signature_der: [u8]) -> bool {
+    ecdsa_verify(.P256, public_key, hash_alg, message, signature_der)
+}
+
+/// ECDSA P-384 verification.
+pub fn ecdsa_p384_verify(public_key: [u8], hash_alg: HashAlg, message: [u8], signature_der: [u8]) -> bool {
+    ecdsa_verify(.P384, public_key, hash_alg, message, signature_der)
+}

@@ -1,0 +1,940 @@
+namespace crypto
+
+const OID_RSA_ENCRYPTION: str = "1.2.840.113549.1.1.1"
+const OID_SHA1_WITH_RSA: str = "1.2.840.113549.1.1.5"
+const OID_RSASSA_PSS: str = "1.2.840.113549.1.1.10"
+const OID_SHA256_WITH_RSA: str = "1.2.840.113549.1.1.11"
+const OID_SHA384_WITH_RSA: str = "1.2.840.113549.1.1.12"
+const OID_SHA512_WITH_RSA: str = "1.2.840.113549.1.1.13"
+const OID_PSS_MGF1: str = "1.2.840.113549.1.1.8"
+const OID_EC_PUBLIC_KEY: str = "1.2.840.10045.2.1"
+const OID_PRIME256V1: str = "1.2.840.10045.3.1.7"
+const OID_SECP384R1: str = "1.3.132.0.34"
+const OID_ECDSA_SHA1: str = "1.2.840.10045.4.1"
+const OID_ECDSA_SHA256: str = "1.2.840.10045.4.3.2"
+const OID_ECDSA_SHA384: str = "1.2.840.10045.4.3.3"
+const OID_ECDSA_SHA512: str = "1.2.840.10045.4.3.4"
+const OID_ED25519: str = "1.3.101.112"
+const OID_X25519: str = "1.3.101.110"
+const OID_SAN: str = "2.5.29.17"
+const OID_BASIC_CONSTRAINTS: str = "2.5.29.19"
+const OID_KEY_USAGE: str = "2.5.29.15"
+const OID_EXT_KEY_USAGE: str = "2.5.29.37"
+const OID_SKI: str = "2.5.29.14"
+const OID_AKI: str = "2.5.29.35"
+const OID_EKU_SERVER_AUTH: str = "1.3.6.1.5.5.7.3.1"
+
+/// Parsed X.509 v3 certificate (RFC 5280) with the fields needed by TLS validation.
+@derive(Eq, Show)
+pub struct Certificate {
+    pub der: Vec<u8>,
+    pub tbs_der: Vec<u8>,
+    pub version: u8,
+    pub serial: Vec<u8>,
+    pub signature_algorithm: str,
+    pub signature_algorithm_name: str,
+    pub signature_hash: str,
+    pub pss_salt_len: i64,
+    pub issuer: str,
+    pub issuer_raw: Vec<u8>,
+    pub subject: str,
+    pub subject_raw: Vec<u8>,
+    pub subject_cn: str,
+    pub not_before: u64,
+    pub not_after: u64,
+    pub public_key_algorithm: str,
+    pub public_key_algorithm_name: str,
+    pub public_key: Vec<u8>,
+    pub ec_curve: str,
+    pub ec_curve_name: str,
+    pub san_dns: Vec<str>,
+    pub san_ip: Vec<Vec<u8>>,
+    pub san_uri: Vec<str>,
+    pub is_ca: bool,
+    pub path_len: i64,
+    pub key_usage: u32,
+    pub ext_key_usage: Vec<str>,
+    pub subject_key_id: Vec<u8>,
+    pub authority_key_id: Vec<u8>,
+    pub signature_value: Vec<u8>,
+}
+
+/// Certificate chain validation failure.
+@derive(Copy, Eq, Show)
+pub enum VerifyError {
+    EmptyChain,
+    Expired { index: u64 },
+    NotYetValid { index: u64 },
+    HostnameMismatch,
+    UntrustedRoot,
+    BadSignature { index: u64 },
+    NotACa { index: u64 },
+    PathLenExceeded { index: u64 },
+    KeyUsageMissing { index: u64 },
+    UnsupportedAlgorithm,
+    Malformed,
+}
+
+priv fn copy_vec(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn slice_vec(der: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(end - start)
+    for i in start..end {
+        out.push(der[i])
+    }
+    out
+}
+
+pub fn x509_attr_name(oid: str) -> str {
+    match oid {
+        "2.5.4.3" => "CN",
+        "2.5.4.6" => "C",
+        "2.5.4.7" => "L",
+        "2.5.4.8" => "ST",
+        "2.5.4.10" => "O",
+        "2.5.4.11" => "OU",
+        "2.5.4.5" => "serialNumber",
+        "2.5.4.15" => "businessCategory",
+        "1.2.840.113549.1.9.1" => "emailAddress",
+        "0.9.2342.19200300.100.1.25" => "DC",
+        _ => oid.clone(),
+    }
+}
+
+pub fn x509_sig_alg_name(oid: str) -> str {
+    match oid {
+        "1.2.840.113549.1.1.5" => "sha1WithRSAEncryption",
+        "1.2.840.113549.1.1.10" => "RSASSA-PSS",
+        "1.2.840.113549.1.1.11" => "sha256WithRSAEncryption",
+        "1.2.840.113549.1.1.12" => "sha384WithRSAEncryption",
+        "1.2.840.113549.1.1.13" => "sha512WithRSAEncryption",
+        "1.2.840.10045.4.1" => "ecdsa-with-SHA1",
+        "1.2.840.10045.4.3.2" => "ecdsa-with-SHA256",
+        "1.2.840.10045.4.3.3" => "ecdsa-with-SHA384",
+        "1.2.840.10045.4.3.4" => "ecdsa-with-SHA512",
+        "1.3.101.112" => "Ed25519",
+        _ => oid.clone(),
+    }
+}
+
+pub fn x509_pubkey_alg_name(oid: str) -> str {
+    match oid {
+        "1.2.840.113549.1.1.1" => "rsaEncryption",
+        "1.2.840.113549.1.1.10" => "RSASSA-PSS",
+        "1.2.840.10045.2.1" => "id-ecPublicKey",
+        "1.3.101.110" => "X25519",
+        "1.3.101.112" => "Ed25519",
+        _ => oid.clone(),
+    }
+}
+
+pub fn x509_curve_name(oid: str) -> str {
+    match oid {
+        "1.2.840.10045.3.1.7" => "prime256v1",
+        "1.3.132.0.34" => "secp384r1",
+        _ => oid.clone(),
+    }
+}
+
+priv fn x509_hash_name_from_oid(oid: str) -> str {
+    match oid {
+        "1.3.14.3.2.26" => "sha1",
+        "2.16.840.1.101.3.4.2.1" => "sha256",
+        "2.16.840.1.101.3.4.2.2" => "sha384",
+        "2.16.840.1.101.3.4.2.3" => "sha512",
+        _ => "",
+    }
+}
+
+priv fn x509_sig_hash_name(oid: str) -> str {
+    match oid {
+        "1.2.840.113549.1.1.5" => "sha1",
+        "1.2.840.113549.1.1.11" => "sha256",
+        "1.2.840.113549.1.1.12" => "sha384",
+        "1.2.840.113549.1.1.13" => "sha512",
+        "1.2.840.10045.4.1" => "sha1",
+        "1.2.840.10045.4.3.2" => "sha256",
+        "1.2.840.10045.4.3.3" => "sha384",
+        "1.2.840.10045.4.3.4" => "sha512",
+        "1.3.101.112" => "",
+        _ => "",
+    }
+}
+
+priv fn x509_hash_alg_from_name(name: str) -> Option<HashAlg> {
+    match name {
+        "sha1" => .Some(.Sha1),
+        "sha256" => .Some(.Sha256),
+        "sha384" => .Some(.Sha384),
+        "sha512" => .Some(.Sha512),
+        _ => .None,
+    }
+}
+
+priv fn x509_is_tag(node: DerNode, class: u8, number: u8) -> bool {
+    node.class == class && (node.tag & 0x1F) == number
+}
+
+priv struct SigAlgInfo {
+    oid: str,
+    hash_name: str,
+    pss_salt_len: i64,
+}
+
+priv fn x509_parse_sig_alg(node: DerNode) -> SigAlgInfo fails { Error } {
+    if !x509_is_tag(node, 0, 16) || !node.constructed || node.children.len() < 1 {
+        fail .Invalid { what: "x509: bad signature AlgorithmIdentifier" }
+    }
+    let oid = der_oid(node.children[0])?
+    let hash_name = x509_sig_hash_name(oid)
+    let pss_salt_len: i64 = -1
+    if oid == OID_RSASSA_PSS {
+        hash_name = "sha1"
+        pss_salt_len = 20
+        if node.children.len() >= 2 && x509_is_tag(node.children[1], 0, 16) {
+            for c in node.children[1].children {
+                if c.class == 2 && (c.tag & 0x1F) == 0 {
+                    if c.children.len() == 1 && c.children[0].children.len() >= 1 {
+                        let ho = der_oid(c.children[0].children[0])?
+                        let hn = x509_hash_name_from_oid(ho)
+                        if hn.len() == 0 {
+                            fail .Unsupported { what: "x509: unsupported RSASSA-PSS hash" }
+                        }
+                        hash_name = hn
+                    }
+                } else if c.class == 2 && (c.tag & 0x1F) == 1 {
+                    if c.children.len() == 1 && c.children[0].children.len() >= 1 {
+                        let mo = der_oid(c.children[0].children[0])?
+                        if mo != OID_PSS_MGF1 {
+                            fail .Unsupported { what: "x509: unsupported RSASSA-PSS mask" }
+                        }
+                    }
+                } else if c.class == 2 && (c.tag & 0x1F) == 2 {
+                    if c.children.len() == 1 {
+                        let sl = der_integer_u64(c.children[0])?
+                        pss_salt_len = sl.to_i64()
+                    }
+                }
+            }
+        }
+    }
+    SigAlgInfo { oid, hash_name, pss_salt_len }
+}
+
+priv struct SpkiAlgInfo {
+    oid: str,
+    curve_oid: str,
+}
+
+priv fn x509_parse_spki_alg(node: DerNode) -> SpkiAlgInfo fails { Error } {
+    if !x509_is_tag(node, 0, 16) || !node.constructed || node.children.len() < 1 {
+        fail .Invalid { what: "x509: bad SubjectPublicKeyInfo algorithm" }
+    }
+    let oid = der_oid(node.children[0])?
+    let curve_oid = ""
+    if oid == OID_EC_PUBLIC_KEY {
+        if node.children.len() < 2 {
+            fail .Invalid { what: "x509: EC key missing curve parameters" }
+        }
+        curve_oid = der_oid(node.children[1])?
+    }
+    SpkiAlgInfo { oid, curve_oid }
+}
+
+priv struct NameInfo {
+    formatted: str,
+    cn: str,
+    raw: Vec<u8>,
+}
+
+priv fn x509_parse_name(der: [u8], node: DerNode) -> NameInfo fails { Error } {
+    if !x509_is_tag(node, 0, 16) || !node.constructed {
+        fail .Invalid { what: "x509: Name must be a SEQUENCE" }
+    }
+    let out = ""
+    let cn = ""
+    for rdn in node.children {
+        if !x509_is_tag(rdn, 0, 17) || !rdn.constructed {
+            fail .Invalid { what: "x509: RDN must be a SET" }
+        }
+        for ava in rdn.children {
+            if !x509_is_tag(ava, 0, 16) || !ava.constructed || ava.children.len() != 2 {
+                fail .Invalid { what: "x509: AttributeTypeAndValue must be a SEQUENCE of 2" }
+            }
+            let oid = der_oid(ava.children[0])?
+            let val = der_string(ava.children[1])?
+            let short = x509_attr_name(oid)
+            if out.len() > 0 {
+                out.push(", ")
+            }
+            out.push(short)
+            out.push("=")
+            out.push(val)
+            if short == "CN" && cn.len() == 0 {
+                cn = val
+            }
+        }
+    }
+    let raw = slice_vec(der, node.start, node.end)
+    NameInfo { formatted: out, cn, raw }
+}
+
+priv struct Extensions {
+    san_dns: Vec<str>,
+    san_ip: Vec<Vec<u8>>,
+    san_uri: Vec<str>,
+    is_ca: bool,
+    path_len: i64,
+    key_usage: u32,
+    ext_key_usage: Vec<str>,
+    ski: Vec<u8>,
+    aki: Vec<u8>,
+}
+
+priv fn x509_empty_extensions() -> Extensions {
+    Extensions {
+        san_dns: [],
+        san_ip: [],
+        san_uri: [],
+        is_ca: false,
+        path_len: -1,
+        key_usage: 0,
+        ext_key_usage: [],
+        ski: [],
+        aki: [],
+    }
+}
+
+priv fn x509_parse_extensions(node: DerNode) -> Extensions fails { Error } {
+    let ext = x509_empty_extensions()
+    if node.children.len() != 1 || !x509_is_tag(node.children[0], 0, 16) {
+        fail .Invalid { what: "x509: bad Extensions wrapper" }
+    }
+    for e in node.children[0].children {
+        if !x509_is_tag(e, 0, 16) || e.children.len() < 2 {
+            fail .Invalid { what: "x509: bad Extension" }
+        }
+        let oid = der_oid(e.children[0])?
+        let val = der_octet_string(e.children[e.children.len() - 1])?
+        if oid == OID_SAN {
+            let inner = der_parse(val)?
+            if !x509_is_tag(inner, 0, 16) {
+                fail .Invalid { what: "x509: bad subjectAltName" }
+            }
+            for gn in inner.children {
+                if gn.class == 2 {
+                    let number = gn.tag & 0x1F
+                    if number == 2 {
+                        let s = try {
+                            std.text.from_utf8_slice(gn.content)?
+                        } catch {
+                            _ => fail .Invalid { what: "x509: bad dNSName" },
+                        }
+                        ext.san_dns.push(s)
+                    } else if number == 7 {
+                        ext.san_ip.push(copy_vec(gn.content))
+                    } else if number == 6 {
+                        let s = try {
+                            std.text.from_utf8_slice(gn.content)?
+                        } catch {
+                            _ => fail .Invalid { what: "x509: bad URI" },
+                        }
+                        ext.san_uri.push(s)
+                    }
+                }
+            }
+        } else if oid == OID_BASIC_CONSTRAINTS {
+            let inner = der_parse(val)?
+            if !x509_is_tag(inner, 0, 16) {
+                fail .Invalid { what: "x509: bad basicConstraints" }
+            }
+            for c in inner.children {
+                if x509_is_tag(c, 0, 1) {
+                    ext.is_ca = der_boolean(c)?
+                } else if x509_is_tag(c, 0, 2) {
+                    ext.path_len = der_integer_u64(c)?.to_i64()
+                }
+            }
+        } else if oid == OID_KEY_USAGE {
+            let inner = der_parse(val)?
+            if inner.class != 0 || (inner.tag & 0x1F) != 3 || inner.constructed || inner.content.len() == 0 {
+                fail .Invalid { what: "x509: bad keyUsage" }
+            }
+            let nbytes = inner.content.len() - 1
+            let total_bits = nbytes * 8
+            let maxb = if total_bits > 9 { 9 } else { total_bits }
+            let ku: u32 = 0
+            for i in 0..maxb {
+                let byte = inner.content[1 + i / 8]
+                let bit = (byte >> (7 - (i % 8)).to_u8()) & 1
+                if bit == 1 {
+                    ku = ku | (1u32 << i.to_u32())
+                }
+            }
+            ext.key_usage = ku
+        } else if oid == OID_EXT_KEY_USAGE {
+            let inner = der_parse(val)?
+            if x509_is_tag(inner, 0, 16) {
+                for c in inner.children {
+                    let o = der_oid(c)?
+                    ext.ext_key_usage.push(o)
+                }
+            }
+        } else if oid == OID_SKI {
+            let inner = der_parse(val)?
+            ext.ski = der_octet_string(inner)?
+        } else if oid == OID_AKI {
+            let inner = der_parse(val)?
+            if x509_is_tag(inner, 0, 16) {
+                for c in inner.children {
+                    if c.class == 2 && (c.tag & 0x1F) == 0 {
+                        ext.aki = copy_vec(c.content)
+                    }
+                }
+            }
+        }
+    }
+    ext
+}
+
+/// Parses one DER-encoded X.509 certificate.
+pub fn x509_parse(der: [u8]) -> Certificate fails { Error } {
+    let root = der_parse(der)?
+    if !x509_is_tag(root, 0, 16) || !root.constructed || root.children.len() != 3 {
+        fail .Invalid { what: "x509: certificate must be a SEQUENCE of 3" }
+    }
+    let tbs = root.children[0]
+    if !x509_is_tag(tbs, 0, 16) || !tbs.constructed {
+        fail .Invalid { what: "x509: tbsCertificate must be a SEQUENCE" }
+    }
+    let tbs_der = slice_vec(der, tbs.start, tbs.end)
+    let sig_alg = x509_parse_sig_alg(root.children[1])?
+    let signature_value = der_bit_string(root.children[2])?
+    let idx: u64 = 0
+    let version: u8 = 1
+    if idx < tbs.children.len() && x509_is_tag(tbs.children[idx], 2, 0) {
+        if !tbs.children[idx].constructed || tbs.children[idx].children.len() != 1 {
+            fail .Invalid { what: "x509: bad version wrapper" }
+        }
+        let v = der_integer_u64(tbs.children[idx].children[0])?
+        if v > 2 {
+            fail .Invalid { what: "x509: unsupported certificate version" }
+        }
+        version = (v + 1).to_u8()
+        idx += 1
+    }
+    if idx >= tbs.children.len() {
+        fail .Invalid { what: "x509: missing serialNumber" }
+    }
+    let serial = der_integer_bytes(tbs.children[idx])?
+    idx += 1
+    if idx >= tbs.children.len() {
+        fail .Invalid { what: "x509: missing tbs signature algorithm" }
+    }
+    let inner_sig = x509_parse_sig_alg(tbs.children[idx])?
+    let _ = inner_sig
+    idx += 1
+    if idx >= tbs.children.len() {
+        fail .Invalid { what: "x509: missing issuer" }
+    }
+    let issuer_info = x509_parse_name(der, tbs.children[idx])?
+    idx += 1
+    if idx >= tbs.children.len() {
+        fail .Invalid { what: "x509: missing validity" }
+    }
+    if !x509_is_tag(tbs.children[idx], 0, 16) || tbs.children[idx].children.len() != 2 {
+        fail .Invalid { what: "x509: bad validity" }
+    }
+    let not_before = der_time_unix(tbs.children[idx].children[0])?
+    let not_after = der_time_unix(tbs.children[idx].children[1])?
+    idx += 1
+    if idx >= tbs.children.len() {
+        fail .Invalid { what: "x509: missing subject" }
+    }
+    let subject_info = x509_parse_name(der, tbs.children[idx])?
+    idx += 1
+    if idx >= tbs.children.len() {
+        fail .Invalid { what: "x509: missing subjectPublicKeyInfo" }
+    }
+    if !x509_is_tag(tbs.children[idx], 0, 16) || tbs.children[idx].children.len() != 2 {
+        fail .Invalid { what: "x509: bad SubjectPublicKeyInfo" }
+    }
+    let spki_alg = x509_parse_spki_alg(tbs.children[idx].children[0])?
+    let public_key = der_bit_string(tbs.children[idx].children[1])?
+    idx += 1
+    let ext = x509_empty_extensions()
+    while idx < tbs.children.len() {
+        if x509_is_tag(tbs.children[idx], 2, 3) {
+            ext = x509_parse_extensions(tbs.children[idx])?
+        }
+        idx += 1
+    }
+    let der_copy = copy_vec(der)
+    Certificate {
+        der: der_copy,
+        tbs_der,
+        version,
+        serial,
+        signature_algorithm: sig_alg.oid,
+        signature_algorithm_name: x509_sig_alg_name(sig_alg.oid),
+        signature_hash: sig_alg.hash_name,
+        pss_salt_len: sig_alg.pss_salt_len,
+        issuer: issuer_info.formatted,
+        issuer_raw: issuer_info.raw,
+        subject: subject_info.formatted,
+        subject_raw: subject_info.raw,
+        subject_cn: subject_info.cn,
+        not_before,
+        not_after,
+        public_key_algorithm: spki_alg.oid.clone(),
+        public_key_algorithm_name: x509_pubkey_alg_name(spki_alg.oid),
+        public_key,
+        ec_curve: spki_alg.curve_oid.clone(),
+        ec_curve_name: x509_curve_name(spki_alg.curve_oid),
+        san_dns: ext.san_dns,
+        san_ip: ext.san_ip,
+        san_uri: ext.san_uri,
+        is_ca: ext.is_ca,
+        path_len: ext.path_len,
+        key_usage: ext.key_usage,
+        ext_key_usage: ext.ext_key_usage,
+        subject_key_id: ext.ski,
+        authority_key_id: ext.aki,
+        signature_value,
+    }
+}
+
+/// Parses every `CERTIFICATE` block in a PEM bundle (other labels are ignored).
+pub fn x509_parse_pem(text: str) -> Vec<Certificate> fails { Error } {
+    let blocks = pem_decode(text)?
+    let out = Vec.new<Certificate>()
+    for b in blocks {
+        if b.label == "CERTIFICATE" {
+            let cert = x509_parse(b.der)?
+            out.push(cert)
+        }
+    }
+    out
+}
+
+pub fn Certificate.serial_hex(c: Certificate) -> str {
+    hex(c.serial)
+}
+
+pub fn x509_is_self_issued(c: Certificate) -> bool {
+    constant_time_eq(c.issuer_raw, c.subject_raw)
+}
+
+priv fn x509_rsa_pubkey(cert: Certificate) -> Option<(Vec<u8>, Vec<u8>)> {
+    let node = try {
+        der_parse(cert.public_key)?
+    } catch {
+        Error.Invalid { .. } => return .None,
+        Error.Unsupported { .. } => return .None,
+        Error.Authentication => return .None,
+    }
+    if !x509_is_tag(node, 0, 16) || node.children.len() < 2 {
+        return .None
+    }
+    let n = try {
+        der_integer_bytes(node.children[0])?
+    } catch {
+        Error.Invalid { .. } => return .None,
+        Error.Unsupported { .. } => return .None,
+        Error.Authentication => return .None,
+    }
+    let e = try {
+        der_integer_bytes(node.children[1])?
+    } catch {
+        Error.Invalid { .. } => return .None,
+        Error.Unsupported { .. } => return .None,
+        Error.Authentication => return .None,
+    }
+    .Some((n, e))
+}
+
+/// Verifies `cert`'s signature with `issuer`'s public key (RSA PKCS#1 v1.5, RSA-PSS,
+/// ECDSA P-256/P-384, or Ed25519).
+pub fn x509_verify_signature(cert: Certificate, issuer: Certificate) -> bool {
+    let oid = cert.signature_algorithm
+    if oid == OID_ED25519 {
+        if issuer.public_key_algorithm != OID_ED25519 {
+            return false
+        }
+        return ed25519_verify(issuer.public_key, cert.tbs_der, cert.signature_value)
+    }
+    let hash_alg = match x509_hash_alg_from_name(cert.signature_hash) {
+        .Some(h) => h,
+        .None => return false,
+    }
+    if oid == OID_SHA1_WITH_RSA || oid == OID_SHA256_WITH_RSA || oid == OID_SHA384_WITH_RSA || oid == OID_SHA512_WITH_RSA {
+        if issuer.public_key_algorithm != OID_RSA_ENCRYPTION {
+            return false
+        }
+        let keys = match x509_rsa_pubkey(issuer) {
+            .Some(k) => k,
+            .None => return false,
+        }
+        let (n, e) = keys
+        return rsa_pkcs1_verify(n, e, hash_alg, cert.tbs_der, cert.signature_value)
+    }
+    if oid == OID_RSASSA_PSS {
+        if issuer.public_key_algorithm != OID_RSA_ENCRYPTION {
+            return false
+        }
+        let keys = match x509_rsa_pubkey(issuer) {
+            .Some(k) => k,
+            .None => return false,
+        }
+        let (n, e) = keys
+        let salt_len = if cert.pss_salt_len < 0 {
+            0
+        } else {
+            cert.pss_salt_len.to_u64()
+        }
+        return rsa_pss_verify(n, e, hash_alg, cert.tbs_der, cert.signature_value, salt_len)
+    }
+    if oid == OID_ECDSA_SHA1 || oid == OID_ECDSA_SHA256 || oid == OID_ECDSA_SHA384 || oid == OID_ECDSA_SHA512 {
+        if issuer.public_key_algorithm != OID_EC_PUBLIC_KEY {
+            return false
+        }
+        let curve = if issuer.ec_curve == OID_PRIME256V1 {
+            EcCurve.P256
+        } else if issuer.ec_curve == OID_SECP384R1 {
+            EcCurve.P384
+        } else {
+            return false
+        }
+        return ecdsa_verify(curve, issuer.public_key, hash_alg, cert.tbs_der, cert.signature_value)
+    }
+    false
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn strip_trailing_dot(s: str) -> str {
+    if s.len() > 0 && s.byte(s.len() - 1) == '.' {
+        return s[0..s.len() - 1].clone()
+    }
+    s.clone()
+}
+
+/// RFC 6125-style hostname matching: case-insensitive exact match or a single-label
+/// leftmost wildcard (`*.example.com` matches `a.example.com` but not `example.com` or
+/// `a.b.example.com`).
+pub fn hostname_matches(pattern: str, host: str) -> bool {
+    let p = lower_ascii(strip_trailing_dot(pattern.trim()))
+    let h = lower_ascii(strip_trailing_dot(host.trim()))
+    if p.len() == 0 || h.len() == 0 {
+        return false
+    }
+    if p == h {
+        return true
+    }
+    if p.starts_with("*.") {
+        let suffix = p[1..p.len()].clone()
+        if h.len() <= suffix.len() {
+            return false
+        }
+        if !h.ends_with(suffix) {
+            return false
+        }
+        let label = h[0..h.len() - suffix.len()].clone()
+        return label.len() > 0 && !label.contains(".")
+    }
+    false
+}
+
+priv fn parse_ipv4(s: str) -> Option<Vec<u8>> {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(4)
+    for part in parts {
+        if part.len() == 0 || part.len() > 3 {
+            return .None
+        }
+        let v: u64 = 0
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if c < '0' || c > '9' {
+                return .None
+            }
+            v = v * 10 + (c - '0').to_u64()
+        }
+        if v > 255 {
+            return .None
+        }
+        out.push(v.to_u8())
+    }
+    .Some(out)
+}
+
+priv fn parse_ipv6_groups(s: str) -> Option<Vec<u64>> {
+    let out = Vec.new<u64>()
+    if s.len() == 0 {
+        return .Some(out)
+    }
+    let parts = s.split(":")
+    for part in parts {
+        if part.len() == 0 || part.len() > 4 {
+            return .None
+        }
+        let v: u64 = 0
+        for i in 0..part.len() {
+            let d = hex_nibble(part.byte(i))
+            if d == 255 {
+                return .None
+            }
+            v = (v << 4) | d.to_u64()
+        }
+        out.push(v)
+    }
+    .Some(out)
+}
+
+priv fn parse_ipv6(s: str) -> Option<Vec<u8>> {
+    if !s.contains(":") {
+        return .None
+    }
+    let has_double = s.contains("::")
+    let left = s.clone()
+    let right = ""
+    if has_double {
+        let idx: u64 = s.find("::") ?? 0
+        left = s[0..idx].clone()
+        right = s[idx + 2..s.len()].clone()
+    }
+    let head = match parse_ipv6_groups(left) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let tail = if has_double {
+        match parse_ipv6_groups(right) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+    } else {
+        let empty = Vec.new<u64>()
+        empty
+    }
+    let groups = Vec.new<u64>()
+    if has_double {
+        let total = head.len() + tail.len()
+        if total > 7 {
+            return .None
+        }
+        for g in head {
+            groups.push(g)
+        }
+        for _i in 0..(8 - total) {
+            groups.push(0)
+        }
+        for g in tail {
+            groups.push(g)
+        }
+    } else {
+        if head.len() != 8 {
+            return .None
+        }
+        for g in head {
+            groups.push(g)
+        }
+    }
+    let out = Vec.with_capacity<u8>(16)
+    for g in groups {
+        out.push(((g >> 8) & 0xFF).to_u8())
+        out.push((g & 0xFF).to_u8())
+    }
+    .Some(out)
+}
+
+/// Hostname check for a certificate: IP literals are matched against iPAddress SANs; DNS
+/// names against dNSName SANs (falling back to subject CN when no SAN is present).
+pub fn x509_hostname_matches(cert: Certificate, host: str) -> bool {
+    let h = lower_ascii(strip_trailing_dot(host.trim()))
+    if h.len() == 0 {
+        return false
+    }
+    match parse_ipv4(h) {
+        .Some(ip) => {
+            for entry in cert.san_ip {
+                if constant_time_eq(entry, ip) {
+                    return true
+                }
+            }
+            return false
+        },
+        .None => (),
+    }
+    match parse_ipv6(h) {
+        .Some(ip) => {
+            for entry in cert.san_ip {
+                if constant_time_eq(entry, ip) {
+                    return true
+                }
+            }
+            return false
+        },
+        .None => (),
+    }
+    if cert.san_dns.len() > 0 {
+        for name in cert.san_dns {
+            if hostname_matches(name, h) {
+                return true
+            }
+        }
+        return false
+    }
+    if cert.subject_cn.len() > 0 {
+        return hostname_matches(cert.subject_cn, h)
+    }
+    false
+}
+
+/// Convenience wrapper around `x509_verify_chain` that reads the current wall clock
+/// (`std.sys.Clock`) instead of taking `now_unix`.
+pub fn x509_verify_chain_now(
+    chain: Vec<Certificate>,
+    host: str,
+    roots: Vec<Certificate>,
+) -> Result<u64, VerifyError> needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    let now_unix = if ns <= 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+    x509_verify_chain(chain, host, roots, now_unix)
+}
+
+priv fn x509_check_time(cert: Certificate, now_unix: u64, index: u64) -> Option<VerifyError> {
+    if now_unix < cert.not_before {
+        return .Some(.NotYetValid { index })
+    }
+    if now_unix > cert.not_after {
+        return .Some(.Expired { index })
+    }
+    .None
+}
+
+priv fn x509_check_ca(cert: Certificate, chain_index: u64, intermediates_below: u64) -> Option<VerifyError> {
+    if cert.version >= 3 && !cert.is_ca {
+        return .Some(.NotACa { index: chain_index })
+    }
+    if cert.key_usage != 0 && (cert.key_usage & 32) == 0 {
+        return .Some(.KeyUsageMissing { index: chain_index })
+    }
+    if cert.path_len >= 0 && intermediates_below > cert.path_len.to_u64() {
+        return .Some(.PathLenExceeded { index: chain_index })
+    }
+    .None
+}
+
+priv fn x509_find_root(roots: Vec<Certificate>, cert: Certificate) -> Option<u64> {
+    let i: u64 = 0
+    while i < roots.len() {
+        if constant_time_eq(roots[i].der, cert.der) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn x509_has_eku(cert: Certificate, oid: str) -> bool {
+    for e in cert.ext_key_usage {
+        if e == oid {
+            return true
+        }
+    }
+    false
+}
+
+/// Verifies `chain` (leaf first) against `roots` at `now_unix`, checking validity periods,
+/// CA constraints (basicConstraints, keyUsage keyCertSign, pathLenConstraint), every
+/// signature, and the leaf hostname (when `host` is non-empty). Returns the index into
+/// `roots` of the trust anchor used.
+pub fn x509_verify_chain(
+    chain: Vec<Certificate>,
+    host: str,
+    roots: Vec<Certificate>,
+    now_unix: u64,
+) -> Result<u64, VerifyError> {
+    if chain.len() == 0 {
+        return .Err(.EmptyChain)
+    }
+    match x509_check_time(chain[0], now_unix, 0) {
+        .Some(e) => return .Err(e),
+        .None => (),
+    }
+    if host.len() > 0 && !x509_hostname_matches(chain[0], host) {
+        return .Err(.HostnameMismatch)
+    }
+    if chain[0].key_usage != 0 && (chain[0].key_usage & 5) == 0 {
+        return .Err(.KeyUsageMissing { index: 0 })
+    }
+    if chain[0].ext_key_usage.len() > 0 && !x509_has_eku(chain[0], OID_EKU_SERVER_AUTH) {
+        return .Err(.KeyUsageMissing { index: 0 })
+    }
+    let i: u64 = 0
+    while i < chain.len() {
+        if i > 0 {
+            match x509_check_time(chain[i], now_unix, i) {
+                .Some(e) => return .Err(e),
+                .None => (),
+            }
+        }
+        match x509_find_root(roots, chain[i]) {
+            .Some(ridx) => return .Ok(ridx),
+            .None => (),
+        }
+        let next = i + 1
+        let used_next = next < chain.len() && constant_time_eq(chain[next].subject_raw, chain[i].issuer_raw)
+        if used_next {
+            match x509_check_ca(chain[next], next, i) {
+                .Some(e) => return .Err(e),
+                .None => (),
+            }
+            if !x509_verify_signature(chain[i], chain[next]) {
+                return .Err(.BadSignature { index: i })
+            }
+            i = next
+        } else {
+            let matched_issuer = false
+            let r: u64 = 0
+            while r < roots.len() {
+                if constant_time_eq(roots[r].subject_raw, chain[i].issuer_raw) {
+                    matched_issuer = true
+                    if x509_verify_signature(chain[i], roots[r]) {
+                        match x509_check_ca(roots[r], chain.len(), chain.len() - 1) {
+                            .Some(e) => return .Err(e),
+                            .None => (),
+                        }
+                        return .Ok(r)
+                    }
+                }
+                r += 1
+            }
+            if matched_issuer {
+                return .Err(.BadSignature { index: i })
+            }
+            return .Err(.UntrustedRoot)
+        }
+    }
+    .Err(.UntrustedRoot)
+}

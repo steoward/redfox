@@ -1,0 +1,207 @@
+namespace crypto
+
+priv fn concat2(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.into_vec()
+}
+
+test "aes-128-gcm NIST SP 800-38D vectors" {
+    let k = unhex("00000000000000000000000000000000")?
+    let iv = unhex("000000000000000000000000")?
+    let empty: [u8; 0] = b""
+    let sealed0 = aes_gcm_seal(k, iv, empty, empty)?
+    assert hex(sealed0) == "58e2fccefa7e3061367f1d57a4e7455a"
+    assert aes_gcm_open(k, iv, empty, sealed0)?.len() == 0
+
+    let pt = unhex("00000000000000000000000000000000")?
+    let sealed1 = aes_gcm_seal(k, iv, empty, pt)?
+    assert hex(sealed1) == "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"
+    assert hex(aes_gcm_open(k, iv, empty, sealed1)?) == "00000000000000000000000000000000"
+
+    let k4 = unhex("feffe9928665731c6d6a8f9467308308")?
+    let iv4 = unhex("cafebabefacedbaddecaf888")?
+    let aad4 = unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2")?
+    let pt4 = unhex(vec_aes128gcm_nist4_pt())?
+    let sealed4 = aes_gcm_seal(k4, iv4, aad4, pt4)?
+    assert hex(sealed4) == hex(concat2(unhex(vec_aes128gcm_nist4_ct())?, unhex(vec_aes128gcm_nist4_tag())?))
+    assert hex(aes_gcm_open(k4, iv4, aad4, sealed4)?) == hex(pt4)
+}
+
+test "aes-256-gcm NIST SP 800-38D vectors" {
+    let k = unhex("0000000000000000000000000000000000000000000000000000000000000000")?
+    let iv = unhex("000000000000000000000000")?
+    let empty: [u8; 0] = b""
+    let pt = unhex("00000000000000000000000000000000")?
+    let sealed1 = aes_gcm_seal(k, iv, empty, pt)?
+    assert hex(sealed1) == "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"
+    assert hex(aes_gcm_open(k, iv, empty, sealed1)?) == "00000000000000000000000000000000"
+
+    let k4 = unhex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")?
+    let iv4 = unhex("cafebabefacedbaddecaf888")?
+    let aad4 = unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2")?
+    let pt4 = unhex(vec_aes256gcm_nist4_pt())?
+    let sealed4 = aes_gcm_seal(k4, iv4, aad4, pt4)?
+    assert hex(sealed4) == hex(concat2(unhex(vec_aes256gcm_nist4_ct())?, unhex(vec_aes256gcm_nist4_tag())?))
+    assert hex(aes_gcm_open(k4, iv4, aad4, sealed4)?) == hex(pt4)
+}
+
+test "aead seal/open dispatch, tamper detection and parameter validation" {
+    let k16 = unhex("feffe9928665731c6d6a8f9467308308")?
+    let k32 = unhex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")?
+    let iv = unhex("cafebabefacedbaddecaf888")?
+    let aad = unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2")?
+    let pt = unhex(vec_aes128gcm_nist4_pt())?
+    let s1 = aead_seal(.Aes128Gcm, k16, iv, aad, pt)?
+    assert hex(s1) == hex(aes_gcm_seal(k16, iv, aad, pt)?)
+    assert hex(aead_open(.Aes128Gcm, k16, iv, aad, s1)?) == hex(pt)
+    let s2 = aead_seal(.Aes256Gcm, k32, iv, aad, pt)?
+    assert hex(aead_open(.Aes256Gcm, k32, iv, aad, s2)?) == hex(pt)
+
+    let tampered = s1.clone()
+    tampered[0] = tampered[0] ^ 1
+    let bad_tag = try { let _ = aes_gcm_open(k16, iv, aad, tampered)?; false } catch { Error.Authentication => true, Error.Invalid { .. } => false, Error.Unsupported { .. } => false }
+    assert bad_tag
+    let bad_aad = try { let _ = aes_gcm_open(k16, iv, unhex("00")?, s1)?; false } catch { Error.Authentication => true, Error.Invalid { .. } => false, Error.Unsupported { .. } => false }
+    assert bad_aad
+    let bad_len = try { let _ = aes_gcm_open(k16, iv, aad, unhex("001122")?)?; false } catch { Error.Authentication => true, Error.Invalid { .. } => false, Error.Unsupported { .. } => false }
+    assert bad_len
+    let bad_key = try { let _ = aes_gcm_seal(unhex("00112233445566778899aabbccddee")?, iv, aad, pt)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert bad_key
+    let bad_nonce = try { let _ = aes_gcm_seal(k16, unhex("00112233445566778899aa")?, aad, pt)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert bad_nonce
+    let wrong_alg_key = try { let _ = aead_seal(.Aes256Gcm, k16, iv, aad, pt)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert wrong_alg_key
+}
+
+test "chacha20-poly1305 RFC 8439 vector and tamper detection" {
+    let key = unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")?
+    let nonce = unhex("070000004041424344454647")?
+    let aad = unhex("50515253c0c1c2c3c4c5c6c7")?
+    let pt = unhex(vec_chacha_pt())?
+    let sealed = chacha20_poly1305_seal(key, nonce, aad, pt)?
+    assert hex(sealed) == hex(concat2(unhex(vec_chacha_ct())?, unhex(vec_chacha_tag())?))
+    assert hex(chacha20_poly1305_open(key, nonce, aad, sealed)?) == hex(pt)
+    assert hex(aead_seal(.ChaCha20Poly1305, key, nonce, aad, pt)?) == hex(sealed)
+    assert hex(aead_open(.ChaCha20Poly1305, key, nonce, aad, sealed)?) == hex(pt)
+
+    let tampered = sealed.clone()
+    tampered[10] = tampered[10] ^ 0x40
+    let bad = try { let _ = chacha20_poly1305_open(key, nonce, aad, tampered)?; false } catch { Error.Authentication => true, Error.Invalid { .. } => false, Error.Unsupported { .. } => false }
+    assert bad
+    let bad_aad = try { let _ = chacha20_poly1305_open(key, nonce, unhex("00")?, sealed)?; false } catch { Error.Authentication => true, Error.Invalid { .. } => false, Error.Unsupported { .. } => false }
+    assert bad_aad
+    let short_key = try { let _ = chacha20_poly1305_seal(unhex("00112233445566778899aabbccddeeff")?, nonce, aad, pt)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert short_key
+    let short_nonce = try { let _ = chacha20_poly1305_seal(key, unhex("00112233445566778899aa")?, aad, pt)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert short_nonce
+    let empty: [u8; 0] = b""
+    let sealed_empty = chacha20_poly1305_seal(key, nonce, empty, empty)?
+    assert sealed_empty.len() == 16
+    assert chacha20_poly1305_open(key, nonce, empty, sealed_empty)?.len() == 0
+}
+
+test "x25519 RFC 7748 vectors" {
+    let a_priv = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+    let b_priv = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")?
+    let a_pub = x25519_public(a_priv)?
+    let b_pub = x25519_public(b_priv)?
+    assert hex(a_pub) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    assert hex(b_pub) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+    let shared_ab = x25519_shared(a_priv, b_pub)?
+    let shared_ba = x25519_shared(b_priv, a_pub)?
+    assert hex(shared_ab) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    assert hex(shared_ba) == hex(shared_ab)
+    assert hex(x25519(a_priv, unhex("0900000000000000000000000000000000000000000000000000000000000000")?)?) == hex(a_pub)
+
+    let s1 = unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")?
+    let u1 = unhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")?
+    assert hex(x25519(s1, u1)?) == "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
+    let s2 = unhex("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")?
+    let u2 = unhex("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")?
+    assert hex(x25519(s2, u2)?) == "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"
+
+    let zero = unhex("0000000000000000000000000000000000000000000000000000000000000000")?
+    let low = try { let _ = x25519_shared(a_priv, zero)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert low
+    let short = try { let _ = x25519_public(unhex("0011")?)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert short
+}
+
+test "ed25519 RFC 8032 vectors" {
+    let seed1 = unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+    let pub1 = ed25519_public(seed1)?
+    assert hex(pub1) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let empty: [u8; 0] = b""
+    let sig1 = ed25519_sign(seed1, empty)?
+    assert hex(sig1) == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    assert ed25519_verify(pub1, empty, sig1)
+    assert !ed25519_verify(pub1, b"x", sig1)
+    let bad_sig = sig1.clone()
+    bad_sig[0] = bad_sig[0] ^ 1
+    assert !ed25519_verify(pub1, empty, bad_sig)
+    assert !ed25519_verify(pub1, empty, unhex("0011")?)
+
+    let seed2 = unhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")?
+    let pub2 = ed25519_public(seed2)?
+    assert hex(pub2) == "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    let msg2 = unhex("72")?
+    let sig2 = ed25519_sign(seed2, msg2)?
+    assert hex(sig2) == "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    assert ed25519_verify(pub2, msg2, sig2)
+
+    let seed3 = unhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")?
+    let pub3 = ed25519_public(seed3)?
+    assert hex(pub3) == "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+    let msg3 = unhex("af82")?
+    let sig3 = ed25519_sign(seed3, msg3)?
+    assert hex(sig3) == "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+    assert ed25519_verify(pub3, msg3, sig3)
+
+    let short_seed = try { let _ = ed25519_public(unhex("0011")?)?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert short_seed
+}
+
+test "random_bytes returns OS entropy" {
+    provide { std.sys.Host } {
+        let a = random_bytes(32)?
+        let b = random_bytes(32)?
+        assert a.len() == 32
+        assert b.len() == 32
+        assert !constant_time_eq(a, b)
+        let z = random_bytes(0)?
+        assert z.len() == 0
+        let one = random_bytes(1)?
+        assert one.len() == 1
+        let big = random_bytes(257)?
+        assert big.len() == 257
+    }
+}
+
+test "base64 and pem decode" {
+    assert hex(base64_decode(std.bytes.of_str("SGVsbG8="))?) == "48656c6c6f"
+    assert hex(base64_decode(std.bytes.of_str("TWFu"))?) == "4d616e"
+    assert hex(base64_decode(std.bytes.of_str("TQ=="))?) == "4d"
+    assert hex(base64_decode(std.bytes.of_str("TWE="))?) == "4d61"
+    let bad = try { let _ = base64_decode(std.bytes.of_str("!!!!"))?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert bad
+    let bad_pad = try { let _ = base64_decode(std.bytes.of_str("TQ="))?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert bad_pad
+
+    let blocks = pem_decode(pem_root())?
+    assert blocks.len() == 1
+    assert blocks[0].label == "CERTIFICATE"
+    assert blocks[0].der.len() > 500
+    assert blocks[0].der[0] == 0x30
+    let bundle = "prefix\n"
+    bundle.push(pem_root())
+    bundle.push("\n")
+    bundle.push(pem_inter())
+    bundle.push("\nsuffix")
+    let two = pem_decode(bundle)?
+    assert two.len() == 2
+    assert two[0].label == "CERTIFICATE" && two[1].label == "CERTIFICATE"
+    let broken = try { let _ = pem_decode("-----BEGIN CERTIFICATE-----\nAAAA\n")?; false } catch { Error.Invalid { .. } => true, Error.Unsupported { .. } => false, Error.Authentication => false }
+    assert broken
+}

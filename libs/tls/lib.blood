@@ -1,5 +1,9 @@
 namespace tls
 
+/// TLS protocol version negotiated by a connection.
+///
+/// The Wave-2 client implements TLS 1.3 (RFC 8446) only; `Tls12` is kept in the
+/// public contract for callers that classify versions, and is never negotiated.
 @derive(Copy, Eq, Show)
 pub enum Version {
     Tls12,
@@ -13,6 +17,46 @@ pub fn Version.name(v: Version) -> str {
     }
 }
 
+/// ALPN identifier for HTTP/1.1 (RFC 7301).
+pub const ALPN_HTTP11: str = "http/1.1"
+
+/// ALPN identifier for HTTP/2 over TLS.
+pub const ALPN_H2: str = "h2"
+
+/// Cipher suite negotiated for record protection (RFC 8446 §B.4).
+@derive(Copy, Eq, Show)
+pub enum CipherSuite {
+    Aes128GcmSha256,
+    Aes256GcmSha384,
+    ChaCha20Poly1305Sha256,
+    Unknown,
+}
+
+pub fn CipherSuite.name(s: CipherSuite) -> str {
+    match s {
+        .Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256",
+        .Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384",
+        .ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256",
+        .Unknown => "unknown",
+    }
+}
+
+/// IANA code point of the suite (RFC 8446 §B.4), or 0 when unknown.
+pub fn CipherSuite.iana_code(s: CipherSuite) -> u16 {
+    match s {
+        .Aes128GcmSha256 => 0x1301,
+        .Aes256GcmSha384 => 0x1302,
+        .ChaCha20Poly1305Sha256 => 0x1303,
+        .Unknown => 0,
+    }
+}
+
+/// Per-connection client settings. `default_config(server_name)` offers HTTP/1.1 ALPN
+/// and requires certificate verification.
+///
+/// The Wave-2 backend always validates the certificate chain and hostname against the
+/// `RootStore`; `verify: false` is refused with `Error.Unsupported` rather than silently
+/// skipping validation.
 @derive(Eq, Show)
 pub struct ClientConfig {
     pub server_name: str,
@@ -20,16 +64,76 @@ pub struct ClientConfig {
     pub verify: bool,
 }
 
+/// Failure taxonomy for the TLS client. Certificate failures (`CertificateInvalid`, and the
+/// legacy `Certificate` variant) are distinct from protocol, alert and transport failures so
+/// callers such as `security` can implement certificate-exception policy without parsing text.
 @derive(Eq, Show)
 pub enum Error {
     NotConnected,
     Unsupported { what: str },
+    /// Legacy certificate failure variant retained for compatibility; new code raises
+    /// `CertificateInvalid`.
     Certificate { reason: str },
     Record { reason: str },
+    /// The server certificate chain or hostname failed validation (RFC 5280, RFC 9525).
+    CertificateInvalid { reason: str },
+    /// The peer broke RFC 8446, or a record could not be protected/opened.
+    Protocol { reason: str },
+    /// The peer sent a fatal TLS alert (RFC 8446 §6.2).
+    Alert { description: u8, reason: str },
+    /// The peer ended the connection cleanly with `close_notify`.
+    Closed,
+    /// The transport ended before `close_notify` (truncation) or mid-handshake.
+    Truncated { reason: str },
+    /// DNS, TCP or socket I/O failure at the transport boundary.
+    Io { reason: str },
+    /// A deadline expired while connecting or reading.
+    Timeout { what: str },
+}
+
+/// Coarse classification of `Error` for callers that route certificate failures separately.
+@derive(Copy, Eq, Show)
+pub enum ErrorCategory {
+    Certificate,
+    Protocol,
+    Alert,
+    Closed,
+    Transport,
+    Config,
+    NotConnected,
+}
+
+/// True for certificate validation failures, which the browser may handle through its
+/// certificate-exception policy instead of treating as network failures.
+pub fn Error.is_certificate(e: Error) -> bool {
+    match e {
+        .Certificate { .. } | .CertificateInvalid { .. } => true,
+        _ => false,
+    }
+}
+
+/// True for protocol/record/alert/truncation failures raised by the TLS layer itself.
+pub fn Error.is_protocol(e: Error) -> bool {
+    match e {
+        .Protocol { .. } | .Record { .. } | .Alert { .. } | .Truncated { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn Error.category(e: Error) -> ErrorCategory {
+    match e {
+        .Certificate { .. } | .CertificateInvalid { .. } => ErrorCategory.Certificate,
+        .Protocol { .. } | .Record { .. } | .Truncated { .. } => ErrorCategory.Protocol,
+        .Alert { .. } => ErrorCategory.Alert,
+        .Closed => ErrorCategory.Closed,
+        .Io { .. } | .Timeout { .. } => ErrorCategory.Transport,
+        .Unsupported { .. } => ErrorCategory.Config,
+        .NotConnected => ErrorCategory.NotConnected,
+    }
 }
 
 pub fn default_config(server_name: str) -> ClientConfig {
-    ClientConfig { server_name: server_name.clone(), alpn: ["http/1.1"].to_vec(), verify: true }
+    ClientConfig { server_name: server_name.clone(), alpn: [ALPN_HTTP11].to_vec(), verify: true }
 }
 
 /// True when the first bytes look like a TLS record header (content type 20..23, version 3.x).
@@ -41,12 +145,15 @@ pub fn is_tls_record(bytes: [u8]) -> bool {
 }
 
 /// RFC 6125-style hostname matching: exact (case-insensitive) or one-label wildcard.
+/// A wildcard must be the entire left-most label and must not stand directly for a
+/// top-level domain (`*.com` matches nothing).
 pub fn certificate_matches_host(pattern: str, host: str) -> bool {
     let p = unicode.to_lower_ascii(pattern.trim())
     let h = unicode.to_lower_ascii(host.trim())
     if p == h { return true }
     if p.starts_with("*.") {
         let suffix = p[1..].clone()
+        if !suffix[1..].contains(".") { return false }
         if h.len() <= suffix.len() || !h.ends_with(suffix) { return false }
         let prefix = h[0..h.len() - suffix.len()].clone()
         return !prefix.is_empty() && !prefix.contains(".")
@@ -55,7 +162,6 @@ pub fn certificate_matches_host(pattern: str, host: str) -> bool {
 }
 
 /// Builds a TLS 1.3 ClientHello record skeleton (record header + handshake header).
-/// The full key schedule and record protection land with the tls seam worker.
 pub fn client_hello_prefix(random: [u8]) -> Vec<u8> fails { Error } {
     if random.len() != 32 { fail .Record { reason: "client random must be 32 bytes" } }
     let out = std.bytes.Bytes.new()
@@ -71,4 +177,784 @@ pub fn client_hello_prefix(random: [u8]) -> Vec<u8> fails { Error } {
     out.push_byte(0x03)
     out.push_bytes(random)
     out.into_vec()
+}
+
+/// Trust anchors used to validate a server certificate chain (RFC 5280).
+///
+/// The backend is the vendored `btls` package (Blood `pkg/tls` v0.0.25, unaudited);
+/// the contract keeps callers independent of that backend.
+pub struct RootStore {
+    priv inner: btls.TrustStore,
+}
+
+/// An empty trust store: every server certificate fails with `Error.CertificateInvalid`.
+pub fn RootStore.empty() -> RootStore {
+    RootStore { inner: btls.TrustStore.new() }
+}
+
+/// Loads the operating system's trust anchors (Windows CryptoAPI `ROOT` store on this
+/// platform) through `std.sys.TlsRoots`.
+pub fn RootStore.system() -> RootStore needs { std.sys.TlsRoots } fails { Error } {
+    let inner = try { btls.TrustStore.system()? } catch {
+        e => fail map_backend_error(e)
+    }
+    RootStore { inner }
+}
+
+/// Parses PEM `CERTIFICATE` blocks into trust anchors (RFC 7468).
+pub fn RootStore.from_pem(pem: [u8]) -> RootStore fails { Error } {
+    let inner = try { btls.TrustStore.from_pem(pem)? } catch {
+        e => fail map_backend_error(e)
+    }
+    RootStore { inner }
+}
+
+/// Builds a trust store from DER-encoded certificates, failing on the first unparseable one.
+pub fn RootStore.from_der(ders: Vec<Vec<u8>>) -> RootStore fails { Error } {
+    let store = RootStore.empty()
+    for der in ders {
+        try { RootStore.insert_der(mut store, der.view_of())? } catch { e => fail e }
+    }
+    store
+}
+
+/// Adds one DER-encoded trust anchor.
+pub fn RootStore.insert_der(mut r: RootStore, der: [u8]) fails { Error } {
+    try {
+        btls.TrustStore.insert_der(mut r.inner, der)?
+    } catch {
+        e => fail .CertificateInvalid { reason: cert_error_reason(e.fault, e.depth) }
+    }
+}
+
+/// Number of accepted trust anchors.
+pub fn RootStore.len(r: RootStore) -> u64 {
+    btls.TrustStore.len(r.inner)
+}
+
+/// Negotiated parameters of an established TLS session.
+@derive(Eq, Show)
+pub struct SessionInfo {
+    pub version: Version,
+    pub suite: CipherSuite,
+    pub alpn: Option<str>,
+    pub server_name: str,
+    pub chain_len: u64,
+    pub not_after_unix: i64,
+}
+
+priv enum ClientState {
+    Handshake { hs: btls.TlsHandshake }
+    Open { session: btls.Session }
+    Dead
+}
+
+/// Sans-I/O TLS 1.3 client state machine (RFC 8446 §A.1).
+///
+/// The caller owns the transport: pass bytes received from the peer to `feed`, send the
+/// bytes it returns, encrypt application data with `write`, and drain decrypted bytes with
+/// `take_plaintext` / `read_plaintext`. Nothing here touches a socket, a clock or a random
+/// source; `start` takes the 32-byte random seed and the certificate validation time.
+///
+/// `TlsClient` owns linear key material, so every instance must be consumed with `close`
+/// (queues `close_notify`) or `abort` (drops without a close alert) before it leaves scope.
+pub struct TlsClient {
+    priv state: ClientState,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+    priv plain: std.bytes.Bytes,
+    priv info: Option<SessionInfo>,
+    priv server_name: str,
+    priv peer_closed: bool,
+}
+
+/// Starts a TLS 1.3 client handshake and queues the ClientHello record (SNI, ALPN,
+/// supported_versions, key_share, signature_algorithms, supported_groups and the three
+/// RFC 8446 §B.4 suites). Retrieve the ClientHello with `take_output`.
+///
+/// `roots` is consumed into the handshake; `seed` must be 32 fresh random bytes from a
+/// CSPRNG (or fixed bytes in deterministic tests); `now_unix` is the Unix time at which
+/// certificate validity is judged.
+pub fn TlsClient.start(config: ClientConfig, move roots: RootStore, seed: [u8], now_unix: i64) -> TlsClient fails { Error } {
+    if !config.verify {
+        fail .Unsupported { what: "verify=false: certificate validation cannot be disabled" }
+    }
+    if seed.len() != 32 {
+        fail .Unsupported { what: "TLS 1.3 handshake seed must be 32 bytes" }
+    }
+    if config.server_name.is_empty() {
+        fail .Unsupported { what: "server name is empty" }
+    }
+    let server_name: btls.ServerName = try {
+        btls.ServerName.parse(config.server_name)?
+    } catch {
+        _ => fail .Unsupported { what: "invalid server name" }
+    }
+    let alpn: Vec<str> = []
+    let alpn_bytes: u64 = 0
+    for p in config.alpn {
+        if p.is_empty() || p.len() > 255 {
+            fail .Unsupported { what: "invalid ALPN protocol name" }
+        }
+        alpn_bytes += p.len() + 1
+        alpn.push(p.clone())
+    }
+    if alpn_bytes > 65535 {
+        fail .Unsupported { what: "ALPN protocol list too long" }
+    }
+    let seed32: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        seed32[i] = seed[i]
+    }
+    let RootStore { inner } = move roots
+    let bcfg = btls.ClientConfig { server_name, roots: inner, alpn, sig_schemes: [] }
+    let now = std.time.Timestamp { ns: now_unix * 1000000000 }
+    let client = TlsClient {
+        state: ClientState.Handshake { hs: btls.TlsHandshake.client(move bcfg, seed32, now) },
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        plain: std.bytes.Bytes.new(),
+        info: .None,
+        server_name: config.server_name.clone(),
+        peer_closed: false,
+    }
+    try { TlsClient.pump(mut client)? } catch {
+        e => {
+            client.abort()
+            fail e
+        }
+    }
+    client
+}
+
+/// Feeds bytes received from the peer and returns the bytes to send back (for example the
+/// client Finished flight, a KeyUpdate answer, or a fatal alert before the call fails).
+///
+/// On a protocol or certificate failure the state machine becomes dead, any alert the backend
+/// queued remains available through `take_output`, and the mapped `Error` is raised.
+pub fn TlsClient.feed(mut c: TlsClient, bytes: [u8]) -> Vec<u8> fails { Error } {
+    c.rx.push_bytes(bytes)
+    try { TlsClient.pump(mut c)? } catch { e => fail e }
+    TlsClient.take_output(mut c)
+}
+
+/// Encrypts application data into TLS 1.3 application_data records and returns the record
+/// bytes to send. Fails `Error.NotConnected` before the handshake completes or after close.
+pub fn TlsClient.write(mut c: TlsClient, plaintext: [u8]) -> Vec<u8> fails { Error } {
+    if plaintext.is_empty() { return [] }
+    match take_state(mut c) {
+        ClientState.Open { session } => {
+            if !session.is_alive() {
+                session.abort()
+                fail .NotConnected
+            }
+            c.tx.reserve(btls.sealed_len(plaintext.len()))
+            match session.seal(plaintext, mut c.tx) {
+                .Ok(_) => {
+                    put_state(mut c, ClientState.Open { session })
+                    TlsClient.take_output(mut c)
+                },
+                .Err(e) => {
+                    session.abort()
+                    fail map_backend_error(e)
+                },
+            }
+        },
+        ClientState.Handshake { hs } => {
+            put_state(mut c, ClientState.Handshake { hs })
+            fail .NotConnected
+        },
+        ClientState.Dead => fail .NotConnected,
+    }
+}
+
+/// Ends the connection cleanly (RFC 8446 §6.1): queues `close_notify` when a session is
+/// established, wipes all key material, and returns the record bytes to send. The client is
+/// left in the dead state; consume it with `abort` (or let `defer client.abort()` do so).
+pub fn TlsClient.close(mut c: TlsClient) -> Vec<u8> {
+    match take_state(mut c) {
+        ClientState.Open { session } => {
+            if session.is_alive() {
+                session.close_notify_in_place(mut c.tx)
+            }
+            session.abort()
+        },
+        ClientState.Handshake { hs } => {
+            let _ = hs.abort()
+            c.tx.clear()
+        },
+        ClientState.Dead => (),
+    }
+    TlsClient.take_output(mut c)
+}
+
+/// Drops the connection without sending `close_notify` and wipes all key material.
+/// Use when the transport is already gone or the peer violated the protocol.
+pub fn TlsClient.abort(move c: TlsClient) {
+    let TlsClient { state, .. } = move c
+    match state {
+        ClientState.Open { session } => session.abort(),
+        ClientState.Handshake { hs } => {
+            let _ = hs.abort()
+        },
+        ClientState.Dead => (),
+    }
+}
+
+/// Wipes and drops the connection state without consuming the `TlsClient` value; used by
+/// wrappers such as `TlsConnection` that still own other fields.
+pub fn TlsClient.abort_in_place(mut c: TlsClient) {
+    match take_state(mut c) {
+        ClientState.Open { session } => session.abort(),
+        ClientState.Handshake { hs } => {
+            let _ = hs.abort()
+        },
+        ClientState.Dead => (),
+    }
+}
+
+/// Drains any queued outgoing bytes (ClientHello before `feed`, alerts after a failure, or
+/// records left by `write`/`feed` when the caller did not send the returned vector).
+pub fn TlsClient.take_output(mut c: TlsClient) -> Vec<u8> {
+    let out = std.slice.to_vec(c.tx.view_of())
+    c.tx.clear()
+    out
+}
+
+/// Drains all decrypted application data buffered by `feed`.
+pub fn TlsClient.take_plaintext(mut c: TlsClient) -> Vec<u8> {
+    TlsClient.read_plaintext(mut c, 0)
+}
+
+/// Drains up to `max` decrypted bytes (0 means all) from the plaintext buffer.
+pub fn TlsClient.read_plaintext(mut c: TlsClient, max: u64) -> Vec<u8> {
+    let available = c.plain.len()
+    if available == 0 { return [] }
+    let n: u64 = if max == 0 || max >= available { available } else { max }
+    let view = c.plain.view_of()
+    let out = std.slice.to_vec(view[0..n])
+    c.plain.consume(n)
+    out
+}
+
+/// True once the handshake finished and application data can be written.
+pub fn TlsClient.is_established(c: TlsClient) -> bool {
+    match c.state {
+        ClientState.Open { .. } => true,
+        _ => false,
+    }
+}
+
+/// True while a session exists and has not failed closed.
+pub fn TlsClient.is_alive(c: TlsClient) -> bool {
+    match c.state {
+        ClientState.Open { session } => session.is_alive(),
+        _ => false,
+    }
+}
+
+/// True once the peer's `close_notify` was consumed.
+pub fn TlsClient.peer_closed(c: TlsClient) -> bool {
+    c.peer_closed
+}
+
+/// True while decrypted application data waits in the plaintext buffer.
+pub fn TlsClient.has_plaintext(c: TlsClient) -> bool {
+    c.plain.len() > 0
+}
+
+/// Number of queued outgoing bytes not yet drained with `take_output`.
+pub fn TlsClient.pending_output(c: TlsClient) -> u64 {
+    c.tx.len()
+}
+
+/// Negotiated session parameters, or `None` before the handshake completes.
+pub fn TlsClient.info(c: TlsClient) -> Option<SessionInfo> {
+    c.info.clone()
+}
+
+/// Negotiated ALPN protocol, or `None` when ALPN was not offered or not selected.
+pub fn TlsClient.alpn(c: TlsClient) -> Option<str> {
+    match c.info {
+        .Some(i) => i.alpn.clone(),
+        .None => .None,
+    }
+}
+
+/// Negotiated TLS version. Only TLS 1.3 is implemented.
+pub fn TlsClient.version(c: TlsClient) -> Version {
+    let _ = c
+    Version.Tls13
+}
+
+priv fn take_state(mut c: TlsClient) -> ClientState {
+    let old = move c.state
+    c.state = ClientState.Dead
+    old
+}
+
+priv fn put_state(mut c: TlsClient, move next: ClientState) {
+    let old = move c.state
+    c.state = next
+    match old {
+        ClientState.Dead => (),
+        ClientState.Handshake { hs } => {
+            let _ = hs.abort()
+        },
+        ClientState.Open { session } => session.abort(),
+    }
+}
+
+priv fn TlsClient.pump(mut c: TlsClient) fails { Error } {
+    match take_state(mut c) {
+        ClientState.Handshake { hs } => {
+            let progress = try { hs.step(mut c.rx, mut c.tx)? } catch {
+                e => fail map_backend_error(e)
+            }
+            match progress {
+                btls.Progress.NeedMore { hs: next } => put_state(mut c, ClientState.Handshake { hs: next }),
+                btls.Progress.Established { session, peer } => {
+                    c.info = .Some(SessionInfo {
+                        version: Version.Tls13,
+                        suite: map_suite(peer.suite),
+                        alpn: peer.alpn.clone(),
+                        server_name: c.server_name.clone(),
+                        chain_len: peer.chain_len.to_u64(),
+                        not_after_unix: peer.not_after,
+                    })
+                    put_state(mut c, ClientState.Open { session })
+                    try { TlsClient.drain_open(mut c)? } catch { e => fail e }
+                },
+            }
+        },
+        ClientState.Open { session } => {
+            put_state(mut c, ClientState.Open { session })
+            try { TlsClient.drain_open(mut c)? } catch { e => fail e }
+        },
+        ClientState.Dead => (),
+    }
+}
+
+priv fn TlsClient.drain_open(mut c: TlsClient) fails { Error } {
+    match take_state(mut c) {
+        ClientState.Open { session } => {
+            loop {
+                let opened = try { session.open(mut c.rx, mut c.plain, mut c.tx)? } catch {
+                    e => {
+                        session.abort()
+                        fail map_backend_error(e)
+                    }
+                }
+                match opened {
+                    btls.Opened.Data => (),
+                    btls.Opened.Handled => (),
+                    btls.Opened.NeedMore => break,
+                    btls.Opened.PeerClosed => {
+                        c.peer_closed = true
+                        break
+                    },
+                }
+            }
+            put_state(mut c, ClientState.Open { session })
+        },
+        other => put_state(mut c, move other),
+    }
+}
+
+fn map_suite(s: btls.CipherSuite) -> CipherSuite {
+    match s {
+        btls.CipherSuite.Aes128GcmSha256 => CipherSuite.Aes128GcmSha256,
+        btls.CipherSuite.Aes256GcmSha384 => CipherSuite.Aes256GcmSha384,
+        btls.CipherSuite.ChaCha20Poly1305Sha256 => CipherSuite.ChaCha20Poly1305Sha256,
+    }
+}
+
+fn cert_error_reason(fault: btls.CertError, depth: u8) -> str {
+    let base = match fault {
+        btls.CertError.BadEncoding => "bad certificate encoding",
+        btls.CertError.NotVersion3 => "certificate is not X.509 v3",
+        btls.CertError.UnsupportedKey => "unsupported certificate key",
+        btls.CertError.UnsupportedSignature => "unsupported certificate signature",
+        btls.CertError.BadSignature => "certificate signature does not verify",
+        btls.CertError.NotYetValid => "certificate not yet valid",
+        btls.CertError.Expired => "certificate expired",
+        btls.CertError.UnknownIssuer => "unknown certificate issuer",
+        btls.CertError.NotCa => "issuer is not a CA",
+        btls.CertError.CaAsLeaf => "leaf certificate is a CA",
+        btls.CertError.PathLenExceeded => "certificate path length exceeded",
+        btls.CertError.ChainTooDeep => "certificate chain too deep",
+        btls.CertError.KeyUsage => "certificate key usage violation",
+        btls.CertError.ExtendedKeyUsage => "certificate extended key usage violation",
+        btls.CertError.UnknownCriticalExtension => "unknown critical certificate extension",
+        btls.CertError.NameMismatch => "certificate hostname mismatch",
+        btls.CertError.NameConstraints => "certificate name constraints violated",
+        btls.CertError.ConstraintBudget => "certificate name constraint budget exceeded",
+        btls.CertError.SignatureBudget => "certificate signature budget exceeded",
+    }
+    if depth == 0 { base } else { "${base} (depth ${depth})" }
+}
+
+fn rule_reason(rule: btls.Rule) -> str {
+    match rule {
+        btls.Rule.BadRecord => "bad_record",
+        btls.Rule.RecordOverflow => "record_overflow",
+        btls.Rule.BadRecordMac => "bad_record_mac",
+        btls.Rule.SeqOverflow => "sequence_overflow",
+        btls.Rule.UnexpectedMessage => "unexpected_message",
+        btls.Rule.KeyBoundary => "key_boundary",
+        btls.Rule.Decode => "decode_error",
+        btls.Rule.IllegalParameter => "illegal_parameter",
+        btls.Rule.VersionDowngrade => "version_downgrade",
+        btls.Rule.UnsupportedExtension => "unsupported_extension",
+        btls.Rule.MissingExtension => "missing_extension",
+        btls.Rule.UnrecognizedName => "unrecognized_name",
+        btls.Rule.NoApplicationProtocol => "no_application_protocol",
+        btls.Rule.NoCommonSuite => "no_common_cipher_suite",
+        btls.Rule.NoCommonSignature => "no_common_signature_algorithm",
+        btls.Rule.NoCommonGroup => "no_common_group",
+        btls.Rule.SecondHelloRetry => "second_hello_retry",
+        btls.Rule.BadKeyShare => "bad_key_share",
+        btls.Rule.UnsupportedPsk => "unsupported_psk",
+        btls.Rule.BadSignatureScheme => "bad_signature_scheme",
+        btls.Rule.BadCertificateVerify => "bad_certificate_verify",
+        btls.Rule.BadFinished => "bad_finished",
+        btls.Rule.ChainTooLarge => "certificate_chain_too_large",
+        btls.Rule.Renegotiation => "renegotiation_not_supported",
+        btls.Rule.BadChangeCipherSpec => "bad_change_cipher_spec",
+        btls.Rule.InternalError => "internal_error",
+    }
+}
+
+fn phase_name(p: btls.Phase) -> str {
+    match p {
+        btls.Phase.ClientHello => "client_hello",
+        btls.Phase.ServerHello => "server_hello",
+        btls.Phase.EncryptedExtensions => "encrypted_extensions",
+        btls.Phase.Certificate => "certificate",
+        btls.Phase.CertificateVerify => "certificate_verify",
+        btls.Phase.Finished => "finished",
+        btls.Phase.Connected => "connected",
+    }
+}
+
+fn alert_reason(code: u8) -> str {
+    match code {
+        0 => "close_notify",
+        10 => "unexpected_message",
+        20 => "bad_record_mac",
+        22 => "record_overflow",
+        40 => "handshake_failure",
+        42 => "bad_certificate",
+        43 => "unsupported_certificate",
+        44 => "certificate_revoked",
+        45 => "certificate_expired",
+        46 => "certificate_unknown",
+        47 => "illegal_parameter",
+        48 => "unknown_ca",
+        49 => "access_denied",
+        50 => "decode_error",
+        51 => "decrypt_error",
+        70 => "protocol_version",
+        71 => "insufficient_security",
+        80 => "internal_error",
+        90 => "user_canceled",
+        109 => "missing_extension",
+        110 => "unsupported_extension",
+        112 => "unrecognized_name",
+        116 => "certificate_required",
+        120 => "no_application_protocol",
+        _ => "unknown_alert",
+    }
+}
+
+fn map_backend_error(e: btls.Error) -> Error {
+    match e {
+        btls.Error.Cert { fault, depth } => .CertificateInvalid { reason: cert_error_reason(fault, depth) },
+        btls.Error.Alert { code, at: _ } => {
+            if code == 0 {
+                .Closed
+            } else {
+                .Alert { description: code, reason: alert_reason(code) }
+            }
+        },
+        btls.Error.Protocol { rule, at: _ } => .Protocol { reason: rule_reason(rule) },
+        btls.Error.Truncated { at } => .Truncated { reason: "stream ended at ${phase_name(at)}" },
+        btls.Error.Io { fault: _ } => .Io { reason: "transport I/O error" },
+    }
+}
+
+/// Blocking TLS 1.3 connection over an owned TCP socket. This is the drop-in transport for
+/// `net.http` and `requestserver`: `connect_tcp` performs DNS, TCP connect, the TLS 1.3
+/// handshake with system trust roots, then `write` / `read` / `close`.
+///
+/// `TlsConnection` owns a socket and key material, so consume it with `close` (clean
+/// `close_notify`) or `abort` (closes the socket without a close alert).
+pub struct TlsConnection {
+    priv fd: std.os.Fd,
+    priv client: TlsClient,
+    priv eof: bool,
+}
+
+/// Connects to `host:port`, validates the server against the operating system trust store,
+/// and completes the TLS 1.3 handshake. `config.server_name` is used for SNI and hostname
+/// validation (usually the same host).
+pub fn connect_tcp(host: str, port: u16, config: ClientConfig) -> TlsConnection needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let roots = RootStore.system()?
+    let seed: Vec<u8> = try { std.sys.Random.bytes(32)? } catch {
+        _ => fail .Io { reason: "system random source unavailable" }
+    }
+    let now_unix = std.sys.Clock.wall().ns / 1000000000
+    connect_tcp_with(host, port, config, move roots, seed.view_of(), now_unix)?
+}
+
+/// Deterministic variant of `connect_tcp`: the caller supplies the trust anchors, the 32-byte
+/// handshake seed, and the certificate validation time.
+pub fn connect_tcp_with(host: str, port: u16, config: ClientConfig, move roots: RootStore, seed: [u8], now_unix: i64) -> TlsConnection needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    let addrs = resolve_addrs(host, port)?
+    let fd = connect_any(addrs)?
+    let client = try { TlsClient.start(config, move roots, seed, now_unix)? } catch {
+        e => {
+            std.sys.Net.close(move fd) ?? ()
+            fail e
+        }
+    }
+    let hello = client.take_output()
+    try { send_all(fd, hello)? } catch {
+        e => {
+            client.abort()
+            std.sys.Net.close(move fd) ?? ()
+            fail e
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    while !client.is_established() {
+        let n: u64 = try { std.sys.Net.recv_upto(fd, mut buf, 16640)? } catch {
+            _ => {
+                client.abort()
+                std.sys.Net.close(move fd) ?? ()
+                fail .Io { reason: "socket receive failed during handshake" }
+            }
+        }
+        if n == 0 {
+            client.abort()
+            std.sys.Net.close(move fd) ?? ()
+            fail .Truncated { reason: "connection closed during handshake" }
+        }
+        let out = try { client.feed(buf.view_of())? } catch {
+            e => {
+                buf.clear()
+                let alert = client.take_output()
+                let _ = send_best_effort(fd, alert)
+                client.abort()
+                std.sys.Net.close(move fd) ?? ()
+                fail e
+            }
+        }
+        buf.clear()
+        try { send_all(fd, out)? } catch {
+            e => {
+                client.abort()
+                std.sys.Net.close(move fd) ?? ()
+                fail e
+            }
+        }
+    }
+    TlsConnection { fd, client, eof: false }
+}
+
+fn io_kind_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .Exists => "exists",
+        .NotDir => "not_a_directory",
+        .IsDir => "is_a_directory",
+        .Invalid => "invalid",
+        .NotEmpty => "not_empty",
+        .TimedOut => "timed_out",
+        .BrokenPipe => "broken_pipe",
+        .UnexpectedEof => "unexpected_eof",
+        .WouldBlock => "would_block",
+        .NotPermitted => "not_permitted",
+        .Other { code: _ } => "other",
+    }
+}
+
+fn dns_error_reason(e: std.sys.DnsError) -> str {
+    match e {
+        .InvalidHost { host: _ } => "invalid host name",
+        .NotFound { host: _ } => "host not found",
+        .TemporaryFailure { host: _ } => "temporary DNS failure",
+        .ServerFailure { host: _ } => "DNS server failure",
+        .OutOfMemory { host: _ } => "DNS out of memory",
+        .Platform { host: _, code: _ } => "DNS platform error",
+    }
+}
+
+priv fn resolve_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    let direct: Result<std.sys.SocketAddr, std.Malformed> = try {
+        Result.Ok(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match direct {
+        .Ok(a) => [a],
+        .Err(_) => {
+            let resolved: Result<Vec<str>, std.sys.DnsError> = try {
+                Result.Ok(std.sys.Dns.resolve(host)?)
+            } catch {
+                e => Result.Err(e)
+            }
+            match resolved {
+                .Err(e) => fail .Io { reason: dns_error_reason(e) },
+                .Ok(hosts) => {
+                    let addrs: Result<Vec<std.sys.SocketAddr>, std.Malformed> = try {
+                        Result.Ok(std.sys.SocketAddr.from_dns(hosts, port)?)
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                    match addrs {
+                        .Ok(a) => a,
+                        .Err(_) => fail .Io { reason: "DNS returned an invalid address" },
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn connect_any(addrs: Vec<std.sys.SocketAddr>) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    if addrs.is_empty() { fail .Io { reason: "no addresses to connect" } }
+    let timeout = std.os.Timespec { sec: 15, nsec: 0 }
+    let last_reason = "TCP connect failed"
+    for a in addrs {
+        let attempt: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.connect(a, .Some(timeout))?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match attempt {
+            .Ok(fd) => return fd,
+            .Err(e) => {
+                last_reason = "TCP connect failed: ${io_kind_name(e.kind)}"
+            },
+        }
+    }
+    fail .Io { reason: last_reason }
+}
+
+priv fn send_all(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { Error } {
+    if bytes.is_empty() { return }
+    try { std.sys.Net.send(fd, bytes)? } catch {
+        e => fail .Io { reason: "socket send failed: ${io_kind_name(e.kind)}" }
+    }
+}
+
+priv fn send_best_effort(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    if bytes.is_empty() { return true }
+    try {
+        std.sys.Net.send(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false
+    }
+}
+
+/// Encrypts and sends application data over the connection.
+pub fn TlsConnection.write(mut conn: TlsConnection, data: [u8]) -> () needs { std.sys.Net } fails { Error } {
+    let out = try { conn.client.write(data)? } catch {
+        e => {
+            let alert = conn.client.take_output()
+            let _ = send_best_effort(conn.fd, alert)
+            fail e
+        }
+    }
+    send_all(conn.fd, out)?
+}
+
+/// Reads decrypted application data, blocking until at least one byte arrives, the peer
+/// closes with `close_notify` (returns an empty vector), or the connection fails.
+/// `max_bytes` limits the returned chunk (0 means all currently available).
+pub fn TlsConnection.read(mut conn: TlsConnection, max_bytes: u64) -> Vec<u8> needs { std.sys.Net } fails { Error } {
+    if conn.client.has_plaintext() {
+        return conn.client.read_plaintext(max_bytes)
+    }
+    if conn.eof || conn.client.peer_closed() {
+        conn.eof = true
+        return []
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try { std.sys.Net.recv_upto(conn.fd, mut buf, 16640)? } catch {
+            _ => fail .Io { reason: "socket receive failed" }
+        }
+        if n == 0 {
+            if conn.client.peer_closed() {
+                conn.eof = true
+                return []
+            }
+            conn.client.abort_in_place()
+            fail .Truncated { reason: "connection closed without close_notify" }
+        }
+        let out = try { conn.client.feed(buf.view_of())? } catch {
+            e => {
+                buf.clear()
+                let alert = conn.client.take_output()
+                let _ = send_best_effort(conn.fd, alert)
+                fail e
+            }
+        }
+        buf.clear()
+        send_all(conn.fd, out)?
+        if conn.client.has_plaintext() {
+            return conn.client.read_plaintext(max_bytes)
+        }
+        if conn.client.peer_closed() {
+            conn.eof = true
+            return []
+        }
+    }
+}
+
+/// Sends `close_notify`, shuts down the write side, and closes the socket.
+pub fn TlsConnection.close(move conn: TlsConnection) needs { std.sys.Net } {
+    let TlsConnection { fd, client, eof: _ } = move conn
+    let notify = client.close()
+    client.abort()
+    let _ = send_best_effort(fd, notify)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// Aborts the TLS session without `close_notify` and closes the socket.
+pub fn TlsConnection.abort(move conn: TlsConnection) needs { std.sys.Net } {
+    let TlsConnection { fd, client, eof: _ } = move conn
+    client.abort()
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// Negotiated ALPN protocol for this connection.
+pub fn TlsConnection.alpn(conn: TlsConnection) -> Option<str> {
+    conn.client.alpn()
+}
+
+/// Negotiated session parameters for this connection.
+pub fn TlsConnection.info(conn: TlsConnection) -> Option<SessionInfo> {
+    conn.client.info()
+}
+
+/// True once the TLS 1.3 handshake completed.
+pub fn TlsConnection.is_established(conn: TlsConnection) -> bool {
+    conn.client.is_established()
+}
+
+/// True once the peer closed cleanly or the connection reached EOF after `close_notify`.
+pub fn TlsConnection.peer_closed(conn: TlsConnection) -> bool {
+    conn.eof || conn.client.peer_closed()
+}
+
+/// Negotiated TLS version. Only TLS 1.3 is implemented.
+pub fn TlsConnection.version(conn: TlsConnection) -> Version {
+    let _ = conn
+    Version.Tls13
 }

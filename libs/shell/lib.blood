@@ -1,0 +1,160 @@
+namespace shell
+
+/// One browser tab: navigation history plus the title/URL shown in the chrome.
+@derive(Eq, Show)
+pub struct Tab {
+    pub id: u64,
+    pub url: str,
+    pub title: str,
+    pub history: Vec<str>,
+    pub history_index: u64,
+}
+
+/// UI-process shell state: tabs, active tab, history navigation and the active page
+/// held by the WebContent session. Maps to Ladybird's UI + LibWebView layer.
+pub struct Browser {
+    pub tabs: Vec<Tab>,
+    pub active: u64,
+    pub next_tab: u64,
+    pub width: u64,
+    pub height: u64,
+    pub session: webcontent.Session,
+    pub active_page: Option<web.Page>,
+}
+
+pub fn Browser.new(width: u64, height: u64) -> Browser {
+    Browser { tabs: [], active: 0, next_tab: 1, width, height, session: webcontent.Session.new(width, height), active_page: .None }
+}
+
+fn find_active_index(b: Browser) -> u64 {
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].id == b.active { return i }
+    }
+    u64.MAX
+}
+
+fn navigate_into(mut b: Browser, idx: u64, url_text: str, record: bool) -> () needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+    let page = b.session.navigate(url_text, b.width, b.height)?
+    let final_url = page.url.clone()
+    let page_title = page.title.clone()
+    if page_title.is_empty() {
+        b.tabs[idx].title = final_url.clone()
+    } else {
+        b.tabs[idx].title = page_title
+    }
+    b.tabs[idx].url = final_url.clone()
+    if record {
+        let keep = b.tabs[idx].history_index + 1
+        let old = std.mem.take(mut b.tabs[idx].history)
+        let kept = Vec.new<str>()
+        let limit = if keep < old.len() { keep } else { old.len() }
+        for i in 0..limit {
+            kept.push(old[i].clone())
+        }
+        kept.push(final_url.clone())
+        b.tabs[idx].history = kept
+        b.tabs[idx].history_index = b.tabs[idx].history.len() - 1
+    }
+    b.active_page = .Some(page)
+}
+
+pub fn Browser.open_tab(mut b: Browser, url_text: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+    let id = b.next_tab
+    b.next_tab += 1
+    b.tabs.push(Tab { id, url: "", title: "New Tab", history: [], history_index: 0 })
+    b.active = id
+    let idx = find_active_index(b)
+    navigate_into(mut b, idx, url_text, true)?
+    id
+}
+
+pub fn Browser.navigate(mut b: Browser, url_text: str) -> () needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+    let idx = find_active_index(b)
+    if idx == u64.MAX {
+        let id = b.next_tab
+        b.next_tab += 1
+        b.tabs.push(Tab { id, url: "", title: "New Tab", history: [], history_index: 0 })
+        b.active = id
+        let idx2 = find_active_index(b)
+        navigate_into(mut b, idx2, url_text, true)?
+        return
+    }
+    navigate_into(mut b, idx, url_text, true)?
+}
+
+pub fn Browser.back(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+    let idx = find_active_index(b)
+    if idx == u64.MAX { return false }
+    if b.tabs[idx].history_index == 0 { return false }
+    let new_index = b.tabs[idx].history_index - 1
+    let target = b.tabs[idx].history[new_index].clone()
+    b.tabs[idx].history_index = new_index
+    navigate_into(mut b, idx, target, false)?
+    true
+}
+
+pub fn Browser.forward(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+    let idx = find_active_index(b)
+    if idx == u64.MAX { return false }
+    let next = b.tabs[idx].history_index + 1
+    if next >= b.tabs[idx].history.len() { return false }
+    let target = b.tabs[idx].history[next].clone()
+    b.tabs[idx].history_index = next
+    navigate_into(mut b, idx, target, false)?
+    true
+}
+
+pub fn Browser.select_tab(mut b: Browser, id: u64) -> bool {
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].id == id {
+            b.active = id
+            return true
+        }
+    }
+    false
+}
+
+pub fn Browser.close_tab(mut b: Browser, id: u64) {
+    let kept = Vec.new<Tab>()
+    let old = std.mem.take(mut b.tabs)
+    for t in move old {
+        if t.id != id {
+            kept.push(move t)
+        }
+    }
+    b.tabs = kept
+    if b.active == id {
+        if b.tabs.is_empty() {
+            b.active = 0
+            b.active_page = .None
+        } else {
+            b.active = b.tabs[0].id
+        }
+    }
+}
+
+pub fn Browser.tab_count(b: Browser) -> u64 {
+    b.tabs.len()
+}
+
+pub fn Browser.active_tab(b: Browser) -> Option<Tab> {
+    for t in b.tabs {
+        if t.id == b.active { return .Some(t.clone()) }
+    }
+    .None
+}
+
+pub fn Browser.active_title(b: Browser) -> str {
+    let t = b.active_tab() ?? Tab { id: 0, url: "", title: "", history: [], history_index: 0 }
+    t.title
+}
+
+pub fn Browser.active_url(b: Browser) -> str {
+    let t = b.active_tab() ?? Tab { id: 0, url: "", title: "", history: [], history_index: 0 }
+    t.url
+}
+
+/// Returns the frame most recently presented by the compositor.
+pub fn Browser.render_active(b: Browser) -> gfx.Bitmap {
+    b.session.compositor.render()
+}

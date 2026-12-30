@@ -1,0 +1,170 @@
+namespace xml
+
+@derive(Eq, Show)
+pub struct Attr {
+    pub name: str,
+    pub value: str,
+}
+
+pub enum NodeKind {
+    Element { name: str, attrs: Vec<Attr> },
+    Text { data: str },
+}
+
+pub struct Node {
+    pub kind: NodeKind,
+    pub parent: Option<u64>,
+    pub children: Vec<u64>,
+}
+
+pub struct Document {
+    pub nodes: Vec<Node>,
+    pub root: u64,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    Malformed { what: str },
+    Unclosed { name: str },
+}
+
+pub fn Document.new() -> Document {
+    let nodes = Vec.new<Node>()
+    nodes.push(Node { kind: NodeKind.Element { name: "#document", attrs: [] }, parent: .None, children: [] })
+    Document { nodes, root: 0 }
+}
+
+pub fn Document.element_name(d: Document, id: u64) -> str {
+    match d.nodes[id].kind {
+        NodeKind.Element { name, .. } => name.clone(),
+        NodeKind.Text { .. } => "",
+    }
+}
+
+pub fn Document.attr(d: Document, id: u64, name: str) -> str {
+    match d.nodes[id].kind {
+        NodeKind.Element { attrs, .. } => {
+            for a in attrs {
+                if a.name == name { return a.value.clone() }
+            }
+            ""
+        },
+        NodeKind.Text { .. } => "",
+    }
+}
+
+pub fn Document.text_content(d: Document, id: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    collect(d, id, mut out)
+    out.to_str() ?? ""
+}
+
+fn collect(d: Document, id: u64, mut out: std.bytes.Bytes) {
+    match d.nodes[id].kind {
+        NodeKind.Text { data } => out.push_str(data),
+        NodeKind.Element { .. } => {
+            for c in d.nodes[id].children {
+                collect(d, c, mut out)
+            }
+        },
+    }
+}
+
+fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t'
+}
+
+/// Minimal well-formed XML parser: elements, attributes, text, comments and the XML
+/// declaration. Namespaces, CDATA and entities beyond the predefined five are Wave-2 work.
+pub fn parse(input: str) -> Document fails { Error } {
+    let doc = Document.new()
+    let stack = Vec.new<u64>()
+    stack.push(0)
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        if input.byte(i) == '<' {
+            if i + 1 < n && input.byte(i + 1) == '!' {
+                let end = input.find_from("-->", i + 4) ?? u64.MAX
+                if input.byte(i + 2) == '-' && input.byte(i + 3) == '-' && end != u64.MAX {
+                    i = end + 3
+                } else {
+                    let close = input.find_from(">", i) ?? u64.MAX
+                    if close == u64.MAX { fail .Malformed { what: "unterminated declaration" } }
+                    i = close + 1
+                }
+            } else if i + 1 < n && input.byte(i + 1) == '?' {
+                let close = input.find_from("?>", i + 2) ?? u64.MAX
+                if close == u64.MAX { fail .Malformed { what: "unterminated processing instruction" } }
+                i = close + 2
+            } else if i + 1 < n && input.byte(i + 1) == '/' {
+                let close = input.find_from(">", i + 2) ?? u64.MAX
+                if close == u64.MAX { fail .Malformed { what: "unterminated closing tag" } }
+                let name = input[i + 2..close].trim()
+                let top = stack.pop() ?? 0
+                if doc.element_name(top) != name { fail .Unclosed { name: name.clone() } }
+                i = close + 1
+            } else {
+                let close = input.find_from(">", i + 1) ?? u64.MAX
+                if close == u64.MAX { fail .Malformed { what: "unterminated tag" } }
+                let self_close = close > i + 1 && input.byte(close - 1) == '/'
+                let inner_end = if self_close { close - 1 } else { close }
+                let inner = input[i + 1..inner_end].trim()
+                let (tag, attrs) = parse_tag(inner)?
+                let id = doc.nodes.len()
+                let parent = stack[stack.len() - 1]
+                doc.nodes.push(Node { kind: NodeKind.Element { name: tag.clone(), attrs }, parent: .Some(parent), children: [] })
+                doc.nodes[parent].children.push(id)
+                if !self_close { stack.push(id) }
+                i = close + 1
+            }
+        } else {
+            let next = input.find_from("<", i) ?? u64.MAX
+            let end = if next == u64.MAX { n } else { next }
+            let text = input[i..end].clone()
+            if !text.trim().is_empty() {
+                let parent = stack[stack.len() - 1]
+                let id = doc.nodes.len()
+                doc.nodes.push(Node { kind: NodeKind.Text { data: text }, parent: .Some(parent), children: [] })
+                doc.nodes[parent].children.push(id)
+            }
+            i = end
+        }
+    }
+    if stack.len() != 1 { fail .Unclosed { name: "element" } }
+    doc
+}
+
+fn parse_tag(inner: str) -> (str, Vec<Attr>) fails { Error } {
+    let attrs = Vec.new<Attr>()
+    let name_end = first_space(inner)
+    let name = inner[0..name_end].clone()
+    if name.is_empty() { fail .Malformed { what: "empty tag name" } }
+    let i = name_end
+    let n = inner.len()
+    while i < n {
+        while i < n && is_space(inner.byte(i)) { i += 1 }
+        if i >= n { break }
+        let eq = inner.find_from("=", i) ?? u64.MAX
+        if eq == u64.MAX { fail .Malformed { what: "attribute without value" } }
+        let aname = inner[i..eq].trim()
+        let vq = eq + 1
+        while vq < n && is_space(inner.byte(vq)) { vq += 1 }
+        if vq >= n { fail .Malformed { what: "attribute without value" } }
+        let quote = inner.byte(vq)
+        if quote != '"' && quote != '\'' { fail .Malformed { what: "unquoted attribute" } }
+        let vstart = vq + 1
+        let vend = inner.find_from(if quote == '"' { "\"" } else { "'" }, vstart) ?? u64.MAX
+        if vend == u64.MAX { fail .Malformed { what: "unterminated attribute" } }
+        attrs.push(Attr { name: aname.clone(), value: inner[vstart..vend].clone() })
+        i = vend + 1
+    }
+    (name, attrs)
+}
+
+fn first_space(s: str) -> u64 {
+    for i in 0..s.len() {
+        if is_space(s.byte(i)) { return i }
+    }
+    s.len()
+}

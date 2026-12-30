@@ -1,0 +1,318 @@
+namespace url
+
+@derive(Eq, Show)
+pub enum Error {
+    Empty,
+    MissingScheme,
+    InvalidScheme,
+    InvalidPort,
+    InvalidUrl { input: str },
+}
+
+/// Parsed WHATWG-style URL. `port` is 0 when the scheme default applies.
+@derive(Eq, Show)
+pub struct Url {
+    pub scheme: str,
+    pub username: str,
+    pub password: str,
+    pub host: str,
+    pub port: u64,
+    pub path: str,
+    pub query: str,
+    pub fragment: str,
+}
+
+pub fn default_port(scheme: str) -> u64 {
+    match scheme {
+        "http" => 80,
+        "https" => 443,
+        "ws" => 80,
+        "wss" => 443,
+        "ftp" => 21,
+        _ => 0,
+    }
+}
+
+pub fn is_special(scheme: str) -> bool {
+    match scheme {
+        "http" | "https" | "ws" | "wss" | "ftp" | "file" => true,
+        _ => false,
+    }
+}
+
+pub fn has_scheme(s: str) -> bool {
+    let colon = s.find(":") ?? u64.MAX
+    if colon == u64.MAX || colon == 0 { return false }
+    let first: u8 = s.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) { return false }
+    for i in 0..colon {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+fn parse_port(s: str) -> u64 fails { Error } {
+    if s.is_empty() { return 0 }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { fail .InvalidPort }
+        v = v * 10 + (b - '0').to_u64()
+        if v > 65535 { fail .InvalidPort }
+    }
+    v
+}
+
+fn first_of(s: str, chars: str) -> u64 {
+    let best = s.len()
+    for i in 0..chars.len() {
+        let c = chars.byte(i)
+        for j in 0..s.len() {
+            if s.byte(j) == c {
+                if j < best { best = j }
+                break
+            }
+        }
+    }
+    best
+}
+
+fn rfind_byte(s: str, ch: u8) -> u64 {
+    for i in 0..s.len() {
+        let idx = s.len() - 1 - i
+        if s.byte(idx) == ch { return idx }
+    }
+    u64.MAX
+}
+
+pub fn parse(input: str) -> Url fails { Error } {
+    let s = input.trim()
+    if s.is_empty() { fail .Empty }
+    if !has_scheme(s) { fail .MissingScheme }
+    let colon = s.find(":") ?? u64.MAX
+    let scheme = unicode.to_lower_ascii(s[0..colon])
+    let rest: view str = s[colon + 1..]
+    let u = Url { scheme: scheme.clone(), username: "", password: "", host: "", port: 0, path: "", query: "", fragment: "" }
+    if rest.starts_with("//") {
+        let after: view str = rest[2..]
+        let end = first_of(after, "/?#")
+        let authority: view str = after[0..end]
+        let tail: view str = after[end..]
+        let at = authority.find("@") ?? u64.MAX
+        let hostport: view str = if at != u64.MAX {
+            let userinfo: view str = authority[0..at]
+            let c2 = userinfo.find(":") ?? u64.MAX
+            if c2 != u64.MAX {
+                u.username = userinfo[0..c2].clone()
+                u.password = userinfo[c2 + 1..].clone()
+            } else {
+                u.username = userinfo.to_owned()
+            }
+            authority[at + 1..]
+        } else {
+            authority
+        }
+        if hostport.starts_with("[") {
+            let close = hostport.find("]") ?? u64.MAX
+            if close == u64.MAX { fail .InvalidUrl { input: input.clone() } }
+            u.host = unicode.to_lower_ascii(hostport[0..close + 1])
+            if close + 1 < hostport.len() && hostport.byte(close + 1) == ':' {
+                let p = parse_port(hostport[close + 2..])?
+                if p != default_port(scheme) { u.port = p }
+            }
+        } else {
+            let pc = hostport.find(":") ?? u64.MAX
+            if pc != u64.MAX {
+                u.host = unicode.to_lower_ascii(hostport[0..pc])
+                let p = parse_port(hostport[pc + 1..])?
+                if p != default_port(scheme) { u.port = p }
+            } else {
+                u.host = unicode.to_lower_ascii(hostport)
+            }
+        }
+        let hash = tail.find("#") ?? u64.MAX
+        let before_hash: view str = if hash != u64.MAX { tail[0..hash] } else { tail }
+        if hash != u64.MAX { u.fragment = tail[hash + 1..].clone() }
+        let q = before_hash.find("?") ?? u64.MAX
+        let path_part: view str = if q != u64.MAX { before_hash[0..q] } else { before_hash }
+        if q != u64.MAX { u.query = before_hash[q + 1..].clone() }
+        if path_part.is_empty() && is_special(scheme) && scheme != "file" {
+            u.path = "/"
+        } else {
+            u.path = path_part.to_owned()
+        }
+    } else {
+        let hash = rest.find("#") ?? u64.MAX
+        if hash != u64.MAX {
+            u.path = rest[0..hash].clone()
+            u.fragment = rest[hash + 1..].clone()
+        } else {
+            u.path = rest.to_owned()
+        }
+    }
+    u
+}
+
+pub fn serialize(u: Url) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(u.scheme)
+    out.push_byte(':')
+    if is_special(u.scheme) || !u.host.is_empty() {
+        out.push_str("//")
+        if !u.username.is_empty() {
+            out.push_str(u.username)
+            if !u.password.is_empty() {
+                out.push_byte(':')
+                out.push_str(u.password)
+            }
+            out.push_byte('@')
+        }
+        out.push_str(u.host)
+        if u.port != 0 && u.port != default_port(u.scheme) {
+            out.push_byte(':')
+            out.push_u64(u.port)
+        }
+    }
+    out.push_str(u.path)
+    if !u.query.is_empty() {
+        out.push_byte('?')
+        out.push_str(u.query)
+    }
+    if !u.fragment.is_empty() {
+        out.push_byte('#')
+        out.push_str(u.fragment)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn origin(u: Url) -> str {
+    if is_special(u.scheme) && u.scheme != "file" {
+        let out = std.bytes.Bytes.new()
+        out.push_str(u.scheme)
+        out.push_str("://")
+        out.push_str(u.host)
+        if u.port != 0 && u.port != default_port(u.scheme) {
+            out.push_byte(':')
+            out.push_u64(u.port)
+        }
+        out.to_str() ?? "null"
+    } else if u.scheme == "file" {
+        "file://"
+    } else {
+        "null"
+    }
+}
+
+fn merge_paths(base_path: str, rel: str) -> str {
+    let slash = rfind_byte(base_path, '/')
+    let out = std.bytes.Bytes.new()
+    if slash != u64.MAX { out.push_str(base_path[0..slash + 1]) }
+    out.push_str(rel)
+    out.to_str() ?? ""
+}
+
+fn normalize_path(path: str) -> str {
+    let absolute = path.starts_with("/")
+    let trailing = path.ends_with("/")
+    let parts = path.split("/")
+    let stack = Vec.new<str>()
+    for p in parts {
+        if p == ".." {
+            if !stack.is_empty() {
+                let _dropped = stack.pop() ?? ""
+            }
+        } else if !p.is_empty() && p != "." {
+            stack.push(p.clone())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if absolute { out.push_byte('/') }
+    for i in 0..stack.len() {
+        if i > 0 { out.push_byte('/') }
+        out.push_str(stack[i])
+    }
+    if trailing && !stack.is_empty() { out.push_byte('/') }
+    out.to_str() ?? ""
+}
+
+/// Resolves `rel` against absolute URL `base` (RFC 3986 relative resolution subset).
+pub fn resolve(base: str, rel: str) -> Url fails { Error } {
+    let r = rel.trim()
+    if has_scheme(r) { return parse(r)? }
+    let b = parse(base)?
+    if r.is_empty() { return b }
+    if r.starts_with("//") {
+        return parse("${b.scheme}:$r")?
+    }
+    if r.starts_with("#") {
+        b.fragment = r[1..].clone()
+        return b
+    }
+    let hash = r.find("#") ?? u64.MAX
+    let no_frag = if hash != u64.MAX { r[0..hash].clone() } else { r.clone() }
+    if hash != u64.MAX { b.fragment = r[hash + 1..].clone() } else { b.fragment = "" }
+    if r.starts_with("?") {
+        b.query = no_frag[1..].clone()
+        return b
+    }
+    let qm = no_frag.find("?") ?? u64.MAX
+    let rel_path = if qm != u64.MAX { no_frag[0..qm].clone() } else { no_frag.clone() }
+    if qm != u64.MAX {
+        b.query = no_frag[qm + 1..].clone()
+    } else {
+        b.query = ""
+    }
+    if rel_path.starts_with("/") {
+        b.path = normalize_path(rel_path)
+    } else if rel_path.is_empty() {
+        // same document with a new query
+    } else {
+        let merged = merge_paths(b.path, rel_path)
+        b.path = normalize_path(merged)
+    }
+    b
+}
+
+pub fn host_port(u: Url) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(u.host)
+    if u.port != 0 && u.port != default_port(u.scheme) {
+        out.push_byte(':')
+        out.push_u64(u.port)
+    }
+    out.to_str() ?? ""
+}
+
+fn hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { (b - '0').to_i64() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_i64() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_i64() + 10 }
+    else { -1 }
+}
+
+/// Percent-decodes a URL component into raw bytes.
+pub fn percent_decode(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < n {
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte((hi * 16 + lo).to_u8())
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.into_vec()
+}

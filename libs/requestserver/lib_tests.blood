@@ -1,0 +1,38 @@
+namespace requestserver
+
+test "serves data urls with percent and base64 payloads" {
+    provide { std.sys.Host } {
+        let rs = RequestServer.new()
+        let r = rs.handle(net.http.Request.new("GET", "data:text/html,%3Ch1%3EHi%3C%2Fh1%3E"))
+        assert r.status == 200
+        assert (r.header("content-type") ?? "") == "text/html"
+        assert r.text() == "<h1>Hi</h1>"
+        let b64 = rs.handle(net.http.Request.new("GET", "data:text/plain;base64,SGVsbG8="))
+        assert b64.status == 200
+        assert b64.text() == "Hello"
+        assert rs.requests_served == 2
+    }
+}
+
+test "serves about and rejects unknown schemes" {
+    provide { std.sys.Host } {
+        let rs = RequestServer.new()
+        let blank = rs.handle(net.http.Request.new("GET", "about:blank"))
+        assert blank.status == 200
+        let ver = rs.handle(net.http.Request.new("GET", "about:version"))
+        assert ver.text().contains("Redfox 0.1.0")
+        let bad = rs.handle(net.http.Request.new("GET", "gopher://example.com/x"))
+        assert bad.status == 400
+        let malformed = rs.handle(net.http.Request.new("GET", "not a url"))
+        assert malformed.status == 400
+    }
+}
+
+test "cookie jar feeds requests and absorbs set-cookie" {
+    let rs = RequestServer.new()
+    let c = storage.parse_set_cookie("sid=xyz; Path=/; Secure", "example.com")
+    rs.cookies.set(move c)
+    let header = rs.cookies.cookie_header("example.com", "/a", true)
+    assert header == "sid=xyz"
+    assert rs.cookies.cookie_header("example.com", "/a", false) == ""
+}

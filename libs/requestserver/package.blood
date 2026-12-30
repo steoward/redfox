@@ -1,0 +1,12 @@
+Package {
+    name: "requestserver"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "core" },
+        Dep { name: "net.http" },
+        Dep { name: "url" },
+        Dep { name: "storage" },
+        Dep { name: "textcodec" },
+        Dep { name: "unicode" },
+    ]
+}

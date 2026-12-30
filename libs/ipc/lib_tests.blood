@@ -1,0 +1,33 @@
+namespace ipc
+
+test "kind wire round-trip" {
+    let kinds = [Kind.Hello, Kind.Navigate, Kind.LoadUrl, Kind.Commit, Kind.Finish, Kind.Fetch, Kind.FetchDone, Kind.DecodeImage, Kind.ImageReady, Kind.DisplayList, Kind.Present, Kind.Shutdown].to_vec()
+    for k in kinds {
+        let back = Kind.from_wire(k.wire()) ?? k
+        assert back == k
+    }
+}
+
+test "envelope round-trip keeps pipes in payload" {
+    let e = Envelope { seq: 7, from: core.Role.WebContent, to: core.Role.RequestServer, kind: Kind.Fetch, payload: "a|b|c" }
+    let line = e.encode()
+    let back = decode(line) ?? e
+    assert back.seq == 7
+    assert back.from == core.Role.WebContent
+    assert back.to == core.Role.RequestServer
+    assert back.kind == Kind.Fetch
+    assert back.payload == "a|b|c"
+    assert decode("garbage").is_none()
+}
+
+test "bus delivers fifo" {
+    let b = Bus.new()
+    let s1 = b.send(core.Role.Ui, core.Role.Hub, Kind.Navigate, "https://example.com/")
+    let s2 = b.send(core.Role.Hub, core.Role.WebContent, Kind.LoadUrl, "https://example.com/")
+    assert s2 == s1 + 1
+    let m1 = b.poll() ?? Envelope { seq: 0, from: core.Role.Ui, to: core.Role.Ui, kind: Kind.Hello, payload: "" }
+    let m2 = b.poll() ?? Envelope { seq: 0, from: core.Role.Ui, to: core.Role.Ui, kind: Kind.Hello, payload: "" }
+    assert m1.kind == Kind.Navigate
+    assert m2.kind == Kind.LoadUrl
+    assert b.poll().is_none()
+}

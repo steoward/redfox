@@ -1,0 +1,133 @@
+namespace security
+
+pub fn same_origin(a: url.Url, b: url.Url) -> bool {
+    let oa = url.origin(a)
+    if oa == "null" { return false }
+    oa == url.origin(b)
+}
+
+/// CORS check for a simple/cross-origin response: same-origin, "*", or exact echo.
+pub fn cors_allows(request_origin: str, target_origin: str, allow_origin: str) -> bool {
+    if request_origin == target_origin { return true }
+    if allow_origin == "*" { return true }
+    allow_origin == request_origin
+}
+
+@derive(Eq, Show)
+pub struct CspDirective {
+    pub name: str,
+    pub sources: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct CspPolicy {
+    pub directives: Vec<CspDirective>,
+}
+
+/// Parses a Content-Security-Policy header into directives.
+pub fn parse_csp(header: str) -> CspPolicy {
+    let directives = Vec.new<CspDirective>()
+    for part in header.split(";") {
+        let item = part.trim()
+        if item.is_empty() { continue }
+        let toks = Vec.new<str>()
+        for t in item.split(" ") {
+            let tok = t.trim()
+            if !tok.is_empty() { toks.push(tok.clone()) }
+        }
+        if toks.len() == 0 { continue }
+        let name = unicode.to_lower_ascii(toks[0])
+        let sources = Vec.new<str>()
+        for i in 1..toks.len() {
+            sources.push(toks[i].clone())
+        }
+        directives.push(CspDirective { name, sources })
+    }
+    CspPolicy { directives }
+}
+
+fn source_allows(source: str, resource_origin: str, page_origin: str) -> bool {
+    let s = unicode.to_lower_ascii(source)
+    if s == "'none'" { return false }
+    if s == "*" { return true }
+    if s == "'self'" { return resource_origin == page_origin }
+    if s.starts_with("'") { return false }
+    if s == resource_origin { return true }
+    if s.starts_with("*.") {
+        let suffix = s[1..].clone()
+        return resource_origin.ends_with(suffix)
+    }
+    false
+}
+
+/// Checks whether `directive` (e.g. "script-src") permits loading from `resource_origin`.
+/// Falls back to default-src; no matching directive means allowed.
+pub fn csp_allows(policy: CspPolicy, directive: str, resource_origin: str, page_origin: str) -> bool {
+    let wanted = unicode.to_lower_ascii(directive)
+    let found = false
+    for d in policy.directives {
+        if d.name == wanted {
+            found = true
+            for src in d.sources {
+                if source_allows(src, resource_origin, page_origin) { return true }
+            }
+            return false
+        }
+    }
+    if !found {
+        for d in policy.directives {
+            if d.name == "default-src" {
+                for src in d.sources {
+                    if source_allows(src, resource_origin, page_origin) { return true }
+                }
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn is_mixed_content(page_scheme: str, resource_scheme: str) -> bool {
+    page_scheme == "https" && resource_scheme == "http"
+}
+
+@derive(Copy, Eq, Show)
+pub enum PermissionState {
+    Granted,
+    Denied,
+    Prompt,
+}
+
+@derive(Eq, Show)
+pub struct PermissionEntry {
+    pub origin: str,
+    pub feature: str,
+    pub state: PermissionState,
+}
+
+/// Permission decisions kept by the Hub process.
+@derive(Eq, Show)
+pub struct Permissions {
+    pub entries: Vec<PermissionEntry>,
+}
+
+pub fn Permissions.new() -> Permissions {
+    Permissions { entries: [] }
+}
+
+pub fn Permissions.set(mut p: Permissions, origin: str, feature: str, state: PermissionState) {
+    for i in 0..p.entries.len() {
+        if p.entries[i].origin == origin && p.entries[i].feature == feature {
+            p.entries[i].state = state
+            return
+        }
+    }
+    p.entries.push(PermissionEntry { origin: origin.clone(), feature: feature.clone(), state })
+}
+
+pub fn Permissions.state(p: Permissions, origin: str, feature: str) -> PermissionState {
+    for e in p.entries {
+        if e.origin == origin && e.feature == feature { return e.state }
+    }
+    PermissionState.Prompt
+}

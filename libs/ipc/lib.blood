@@ -1,0 +1,109 @@
+namespace ipc
+
+/// Message kinds carried between Redfox processes, mirroring Ladybird's IPC protocols.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Hello,
+    Navigate,
+    LoadUrl,
+    Commit,
+    Finish,
+    Fetch,
+    FetchDone,
+    DecodeImage,
+    ImageReady,
+    DisplayList,
+    Present,
+    Shutdown,
+}
+
+pub fn Kind.wire(k: Kind) -> str {
+    match k {
+        .Hello => "hello",
+        .Navigate => "navigate",
+        .LoadUrl => "load_url",
+        .Commit => "commit",
+        .Finish => "finish",
+        .Fetch => "fetch",
+        .FetchDone => "fetch_done",
+        .DecodeImage => "decode_image",
+        .ImageReady => "image_ready",
+        .DisplayList => "display_list",
+        .Present => "present",
+        .Shutdown => "shutdown",
+    }
+}
+
+pub fn Kind.from_wire(s: str) -> Option<Kind> {
+    match s {
+        "hello" => .Some(Kind.Hello),
+        "navigate" => .Some(Kind.Navigate),
+        "load_url" => .Some(Kind.LoadUrl),
+        "commit" => .Some(Kind.Commit),
+        "finish" => .Some(Kind.Finish),
+        "fetch" => .Some(Kind.Fetch),
+        "fetch_done" => .Some(Kind.FetchDone),
+        "decode_image" => .Some(Kind.DecodeImage),
+        "image_ready" => .Some(Kind.ImageReady),
+        "display_list" => .Some(Kind.DisplayList),
+        "present" => .Some(Kind.Present),
+        "shutdown" => .Some(Kind.Shutdown),
+        _ => .None,
+    }
+}
+
+/// One IPC message. The wire form is `v1|seq|from|to|kind|payload` where payload may
+/// itself contain `|` characters.
+@derive(Eq, Show)
+pub struct Envelope {
+    pub seq: u64,
+    pub from: core.Role,
+    pub to: core.Role,
+    pub kind: Kind,
+    pub payload: str,
+}
+
+pub fn Envelope.encode(e: Envelope) -> str {
+    "v1|${e.seq}|${e.from.name()}|${e.to.name()}|${e.kind.wire()}|${e.payload}"
+}
+
+pub fn decode(line: str) -> Option<Envelope> {
+    let parts = line.split("|")
+    if parts.len() < 6 { return .None }
+    if parts[0] != "v1" { return .None }
+    let seq = std.num.parse_u64(parts[1]) ?? u64.MAX
+    if seq == u64.MAX { return .None }
+    let .Some(from) = core.Role.from_name(parts[2]) else { return .None }
+    let .Some(to) = core.Role.from_name(parts[3]) else { return .None }
+    let .Some(kind) = Kind.from_wire(parts[4]) else { return .None }
+    let tail = parts.slice(5, parts.len())
+    let payload = std.text.join(tail, "|")
+    .Some(Envelope { seq, from, to, kind, payload })
+}
+
+/// In-process message bus used by the single-process dev host and by tests.
+/// The same envelopes travel over pipe transports when roles run as separate processes.
+@derive(Eq, Show)
+pub struct Bus {
+    pub queue: Vec<Envelope>,
+    pub next_seq: u64,
+}
+
+pub fn Bus.new() -> Bus {
+    Bus { queue: [], next_seq: 1 }
+}
+
+pub fn Bus.send(mut b: Bus, from: core.Role, to: core.Role, kind: Kind, payload: str) -> u64 {
+    let seq = b.next_seq
+    b.next_seq += 1
+    b.queue.push(Envelope { seq, from, to, kind, payload: payload.clone() })
+    seq
+}
+
+pub fn Bus.poll(mut b: Bus) -> Option<Envelope> {
+    if b.queue.is_empty() { return .None }
+    let first = b.queue[0].clone()
+    let rest = b.queue.slice(1, b.queue.len())
+    b.queue = rest
+    .Some(first)
+}

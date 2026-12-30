@@ -1,0 +1,44 @@
+namespace html
+
+test "parses document structure and attributes" {
+    let doc = parse("<html><head><title>Redfox &amp; Co</title></head><body><h1 class=\"hero\">Hello</h1><p id=\"p1\">World</p></body></html>")
+    assert doc.tag_name(0) == ""
+    let htmls = doc.find_by_tag("html")
+    assert htmls.len() == 1
+    let h1 = doc.find_by_tag("h1")
+    assert h1.len() == 1
+    assert doc.has_class(h1[0], "hero")
+    assert doc.text_content(h1[0]) == "Hello"
+    assert doc.find_by_id("p1") is .Some(_)
+    assert document_title(doc) == "Redfox & Co"
+}
+
+test "implicit html head body wrapping" {
+    let doc = parse("<p>Just a paragraph</p>")
+    assert doc.find_by_tag("html").len() == 1
+    assert doc.find_by_tag("head").len() == 1
+    assert doc.find_by_tag("body").len() == 1
+    let body = doc.find_by_tag("body")[0]
+    assert doc.nodes[body].children.len() == 1
+    assert doc.tag_name(doc.nodes[body].children[0]) == "p"
+}
+
+test "void elements and raw text" {
+    let doc = parse("<html><head><style>p { color: red; }</style></head><body><img src=\"a.png\"><br><script>let x = 1 < 2;</script><p>ok</p></body></html>")
+    let style = doc.find_by_tag("style")
+    assert style.len() == 1
+    assert doc.text_content(style[0]).contains("color: red")
+    let script = doc.find_by_tag("script")
+    assert script.len() == 1
+    assert doc.text_content(script[0]).contains("1 < 2")
+    let img = doc.find_by_tag("img")
+    assert img.len() == 1
+    assert (doc.attribute(img[0], "src") ?? "") == "a.png"
+    assert doc.find_by_tag("br").len() == 1
+}
+
+test "comments are skipped and entities decoded" {
+    let doc = parse("<div><!-- note --><p>&lt;tag&gt; &amp; &quot;q&quot;</p></div>")
+    let p = doc.find_by_tag("p")[0]
+    assert doc.text_content(p) == "<tag> & \"q\""
+}

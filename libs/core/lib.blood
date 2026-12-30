@@ -1,0 +1,213 @@
+namespace core
+
+/// Version reported by every Redfox role and by `redfox version`.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+/// Process roles in the Redfox multi-process architecture, mapped from Ladybird's
+/// UI, Hub, Compositor, WebContent, RequestServer and ImageDecoder processes.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Ui,
+    Hub,
+    Compositor,
+    WebContent,
+    RequestServer,
+    ImageDecoder,
+    MediaServer,
+    AudioServer,
+    WebDriver,
+}
+
+pub fn Role.name(r: Role) -> str {
+    match r {
+        .Ui => "ui",
+        .Hub => "hub",
+        .Compositor => "compositor",
+        .WebContent => "webcontent",
+        .RequestServer => "requestserver",
+        .ImageDecoder => "imagedecoder",
+        .MediaServer => "mediaserver",
+        .AudioServer => "audioserver",
+        .WebDriver => "webdriver",
+    }
+}
+
+pub fn Role.executable(r: Role) -> str {
+    match r {
+        .Ui => "redfox",
+        .Hub => "redfox-hub",
+        .Compositor => "redfox-gpu",
+        .WebContent => "redfox-render",
+        .RequestServer => "redfox-net",
+        .ImageDecoder => "redfox-image",
+        .MediaServer => "redfox-media",
+        .AudioServer => "redfox-audio",
+        .WebDriver => "redfox-webdriver",
+    }
+}
+
+pub fn Role.from_name(name: str) -> Option<Role> {
+    match name {
+        "ui" => .Some(Role.Ui),
+        "hub" => .Some(Role.Hub),
+        "compositor" => .Some(Role.Compositor),
+        "webcontent" => .Some(Role.WebContent),
+        "requestserver" => .Some(Role.RequestServer),
+        "imagedecoder" => .Some(Role.ImageDecoder),
+        "mediaserver" => .Some(Role.MediaServer),
+        "audioserver" => .Some(Role.AudioServer),
+        "webdriver" => .Some(Role.WebDriver),
+        _ => .None,
+    }
+}
+
+pub fn all_roles() -> Vec<Role> {
+    [Role.Ui, Role.Hub, Role.Compositor, Role.WebContent, Role.RequestServer, Role.ImageDecoder, Role.MediaServer, Role.AudioServer, Role.WebDriver].to_vec()
+}
+
+/// Shared error contract used by foundation seams.
+@derive(Eq, Show)
+pub enum Error {
+    Message { text: str },
+    Unsupported { feature: str },
+    Invalid { what: str },
+}
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: i64,
+    pub y: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub width: i64,
+    pub height: i64,
+}
+
+/// Axis-aligned rectangle in CSS pixels, shared by layout, paint, gfx and the compositor.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+pub fn Rect.new(x: i64, y: i64, width: i64, height: i64) -> Rect {
+    Rect { x, y, width, height }
+}
+
+pub fn Rect.right(r: Rect) -> i64 {
+    r.x + r.width
+}
+
+pub fn Rect.bottom(r: Rect) -> i64 {
+    r.y + r.height
+}
+
+pub fn Rect.is_empty(r: Rect) -> bool {
+    r.width <= 0 || r.height <= 0
+}
+
+pub fn Rect.contains(r: Rect, x: i64, y: i64) -> bool {
+    !r.is_empty() && x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    let x1 = if a.x > b.x { a.x } else { b.x }
+    let y1 = if a.y > b.y { a.y } else { b.y }
+    let ar = a.x + a.width
+    let br = b.x + b.width
+    let ab = a.y + a.height
+    let bb = b.y + b.height
+    let x2 = if ar < br { ar } else { br }
+    let y2 = if ab < bb { ab } else { bb }
+    if x2 <= x1 || y2 <= y1 {
+        Rect { x: x1, y: y1, width: 0, height: 0 }
+    } else {
+        Rect { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }
+    }
+}
+
+pub fn Rect.offset(r: Rect, dx: i64, dy: i64) -> Rect {
+    Rect { x: r.x + dx, y: r.y + dy, width: r.width, height: r.height }
+}
+
+/// 8-bit sRGB color with straight alpha, shared by css, paint, gfx and image.
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 255 }
+}
+
+pub fn Color.rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r, g, b, a }
+}
+
+pub fn Color.white() -> Color {
+    Color { r: 255, g: 255, b: 255, a: 255 }
+}
+
+pub fn Color.black() -> Color {
+    Color { r: 0, g: 0, b: 0, a: 255 }
+}
+
+pub fn Color.transparent() -> Color {
+    Color { r: 0, g: 0, b: 0, a: 0 }
+}
+
+/// One scheduled timer on the core event loop.
+@derive(Eq, Show)
+pub struct Timer {
+    pub id: u64,
+    pub deadline_ms: u64,
+    pub label: str,
+}
+
+/// Deterministic timer queue used by the core event loop and by tests.
+@derive(Eq, Show)
+pub struct Scheduler {
+    pub now_ms: u64,
+    pub next_id: u64,
+    pub timers: Vec<Timer>,
+}
+
+pub fn Scheduler.new() -> Scheduler {
+    Scheduler { now_ms: 0, next_id: 1, timers: [] }
+}
+
+pub fn Scheduler.schedule(mut s: Scheduler, delay_ms: u64, label: str) -> u64 {
+    let id = s.next_id
+    s.next_id += 1
+    s.timers.push(Timer { id, deadline_ms: s.now_ms + delay_ms, label: label.clone() })
+    id
+}
+
+pub fn Scheduler.advance(mut s: Scheduler, delta_ms: u64) {
+    s.now_ms += delta_ms
+}
+
+/// Removes and returns ids of every timer due at the current time, in scheduling order.
+pub fn Scheduler.due(mut s: Scheduler) -> Vec<u64> {
+    let fired = Vec.new<u64>()
+    let kept = Vec.new<Timer>()
+    let old = std.mem.take(mut s.timers)
+    for t in move old {
+        if t.deadline_ms <= s.now_ms {
+            fired.push(t.id)
+        } else {
+            kept.push(move t)
+        }
+    }
+    s.timers = kept
+    fired
+}

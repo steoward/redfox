@@ -1,0 +1,19 @@
+Package {
+    name: "redfox"
+    version: "0.1.0"
+    entry: "redfox.main"
+    deps: [
+        Dep { name: "core" },
+        Dep { name: "shell" },
+        Dep { name: "dom" },
+        Dep { name: "gfx" },
+        Dep { name: "js" },
+        Dep { name: "layout" },
+        Dep { name: "net.http" },
+        Dep { name: "paint" },
+        Dep { name: "requestserver" },
+        Dep { name: "sandbox" },
+        Dep { name: "web" },
+        Dep { name: "webcontent" },
+    ]
+}

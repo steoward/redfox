@@ -1,0 +1,28 @@
+namespace unicode
+
+test "counts code points and utf16 units" {
+    assert char_count("hello") == 5
+    assert char_count("héllo") == 5
+    assert is_ascii("hello")
+    assert !is_ascii("héllo")
+    assert utf16_len("abc") == 3
+    assert utf16_len("a😀") == 3
+}
+
+test "case mapping and space normalization" {
+    assert to_lower_ascii("AbC") == "abc"
+    assert to_upper_ascii("AbC") == "ABC"
+    assert normalize_space("  a   b \t c ") == "a b c"
+    assert normalize_space("   ") == ""
+    assert slice_chars("héllo", 1, 3) == "éll"
+}
+
+test "character classes" {
+    assert is_whitespace(' ')
+    assert is_whitespace('\n')
+    assert !is_whitespace('x')
+    assert is_digit('7')
+    assert is_alphabetic('é')
+    assert is_alphanumeric('9')
+    assert !is_alphanumeric('-')
+}

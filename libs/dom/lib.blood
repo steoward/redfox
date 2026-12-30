@@ -1,0 +1,190 @@
+namespace dom
+
+@derive(Eq, Show)
+pub struct Attr {
+    pub name: str,
+    pub value: str,
+}
+
+pub enum NodeKind {
+    Document,
+    Element { tag: str },
+    Text { data: str },
+    Comment { data: str },
+}
+
+pub struct Node {
+    pub kind: NodeKind,
+    pub attrs: Vec<Attr>,
+    pub parent: Option<u64>,
+    pub children: Vec<u64>,
+}
+
+/// Arena-backed DOM tree. Node ids are indices into `nodes`; 0 is the Document node.
+pub struct Document {
+    pub nodes: Vec<Node>,
+    pub root: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    Click,
+    Input,
+    Submit,
+    Load,
+    DomContentLoaded,
+    KeyDown,
+}
+
+@derive(Eq, Show)
+pub struct Event {
+    pub kind: EventKind,
+    pub target: u64,
+    pub detail: str,
+}
+
+pub fn Document.new() -> Document {
+    let nodes = Vec.new<Node>()
+    nodes.push(Node { kind: NodeKind.Document, attrs: [], parent: .None, children: [] })
+    Document { nodes, root: 0 }
+}
+
+pub fn Document.create_element(mut d: Document, tag: str) -> u64 {
+    let id = d.nodes.len()
+    d.nodes.push(Node { kind: NodeKind.Element { tag: tag.clone() }, attrs: [], parent: .None, children: [] })
+    id
+}
+
+pub fn Document.create_text(mut d: Document, data: str) -> u64 {
+    let id = d.nodes.len()
+    d.nodes.push(Node { kind: NodeKind.Text { data: data.clone() }, attrs: [], parent: .None, children: [] })
+    id
+}
+
+pub fn Document.create_comment(mut d: Document, data: str) -> u64 {
+    let id = d.nodes.len()
+    d.nodes.push(Node { kind: NodeKind.Comment { data: data.clone() }, attrs: [], parent: .None, children: [] })
+    id
+}
+
+pub fn Document.append_child(mut d: Document, parent: u64, child: u64) {
+    d.nodes[child].parent = .Some(parent)
+    d.nodes[parent].children.push(child)
+}
+
+pub fn Document.set_attribute(mut d: Document, node: u64, name: str, value: str) {
+    if node >= d.nodes.len() { return }
+    match d.nodes[node].kind {
+        NodeKind.Element { .. } => {
+            for i in 0..d.nodes[node].attrs.len() {
+                if d.nodes[node].attrs[i].name == name {
+                    d.nodes[node].attrs[i].value = value.clone()
+                    return
+                }
+            }
+            d.nodes[node].attrs.push(Attr { name: name.clone(), value: value.clone() })
+        },
+        _ => {},
+    }
+}
+
+pub fn Document.attribute(d: Document, node: u64, name: str) -> Option<str> {
+    for a in d.nodes[node].attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+pub fn Document.tag_name(d: Document, node: u64) -> str {
+    match d.nodes[node].kind {
+        NodeKind.Element { tag } => tag.clone(),
+        _ => "",
+    }
+}
+
+pub fn Document.id(d: Document, node: u64) -> str {
+    d.attribute(node, "id") ?? ""
+}
+
+pub fn Document.classes(d: Document, node: u64) -> Vec<str> {
+    let raw = d.attribute(node, "class") ?? ""
+    let out = Vec.new<str>()
+    for part in raw.split(" ") {
+        let p = part.trim()
+        if !p.is_empty() { out.push(p.clone()) }
+    }
+    out
+}
+
+pub fn Document.has_class(d: Document, node: u64, name: str) -> bool {
+    for c in d.classes(node) {
+        if c == name { return true }
+    }
+    false
+}
+
+pub fn Document.children_of(d: Document, node: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(d.nodes[node].children.len())
+    for c in d.nodes[node].children {
+        out.push(c)
+    }
+    out
+}
+
+pub fn Document.parent_of(d: Document, node: u64) -> Option<u64> {
+    d.nodes[node].parent
+}
+
+pub fn Document.is_element(d: Document, node: u64) -> bool {
+    match d.nodes[node].kind {
+        NodeKind.Element { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn Document.text_content(d: Document, node: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    collect_text(d, node, mut out)
+    out.to_str() ?? ""
+}
+
+fn collect_text(d: Document, node: u64, mut out: std.bytes.Bytes) {
+    match d.nodes[node].kind {
+        NodeKind.Text { data } => out.push_str(data),
+        NodeKind.Element { .. } | NodeKind.Document => {
+            for c in d.nodes[node].children {
+                collect_text(d, c, mut out)
+            }
+        },
+        NodeKind.Comment { .. } => {},
+    }
+}
+
+pub fn Document.find_by_tag(d: Document, tag: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..d.nodes.len() {
+        match d.nodes[i].kind {
+            NodeKind.Element { tag: t } => {
+                if t == tag { out.push(i) }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn Document.find_by_id(d: Document, id: str) -> Option<u64> {
+    for i in 0..d.nodes.len() {
+        match d.nodes[i].kind {
+            NodeKind.Element { .. } => {
+                if (d.attribute(i, "id") ?? "") == id { return .Some(i) }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+pub fn Document.node_count(d: Document) -> u64 {
+    d.nodes.len()
+}

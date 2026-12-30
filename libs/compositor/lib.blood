@@ -1,0 +1,83 @@
+namespace compositor
+
+@derive(Eq, Show)
+pub struct Layer {
+    pub id: u64,
+    pub z: i64,
+    pub list: paint.DisplayList,
+}
+
+/// Compositor state: display lists from the WebContent process, layer planning,
+/// scroll offset and rasterization into the presented frame. GPU rasterization and
+/// animated-image scheduling land with the compositor seam worker.
+@derive(Eq, Show)
+pub struct Compositor {
+    pub width: u64,
+    pub height: u64,
+    pub scroll_y: i64,
+    pub layers: Vec<Layer>,
+}
+
+pub fn Compositor.new(width: u64, height: u64) -> Compositor {
+    Compositor { width, height, scroll_y: 0, layers: [] }
+}
+
+pub fn Compositor.submit(mut c: Compositor, id: u64, z: i64, list: paint.DisplayList) {
+    let layer = Layer { id, z, list: list.clone() }
+    for i in 0..c.layers.len() {
+        if c.layers[i].id == id {
+            c.layers[i] = layer
+            return
+        }
+    }
+    c.layers.push(layer)
+}
+
+pub fn Compositor.remove(mut c: Compositor, id: u64) {
+    let kept = Vec.new<Layer>()
+    let old = std.mem.take(mut c.layers)
+    for layer in move old {
+        if layer.id != id {
+            kept.push(move layer)
+        }
+    }
+    c.layers = kept
+}
+
+pub fn Compositor.scroll(mut c: Compositor, scroll_y: i64) {
+    c.scroll_y = if scroll_y < 0 { 0 } else { scroll_y }
+}
+
+pub fn Compositor.layer_count(c: Compositor) -> u64 {
+    c.layers.len()
+}
+
+fn layer_before(a: Layer, b: Layer) -> bool {
+    if a.z != b.z { return a.z < b.z }
+    a.id < b.id
+}
+
+/// Plans layers (ascending z, then id) and rasterizes them onto a white frame.
+pub fn Compositor.render(c: Compositor) -> gfx.Bitmap {
+    let order = Vec.new<u64>()
+    for i in 0..c.layers.len() {
+        order.push(i)
+    }
+    let j: u64 = 1
+    while j < order.len() {
+        let key = order[j]
+        let pos = j
+        while pos > 0 && layer_before(c.layers[key], c.layers[order[pos - 1]]) {
+            order[pos] = order[pos - 1]
+            pos -= 1
+        }
+        order[pos] = key
+        j += 1
+    }
+    let bmp = gfx.Bitmap.new(c.width, c.height, core.Color.white())
+    for idx in order {
+        let layer = c.layers[idx]
+        paint.apply_ops(mut bmp, layer.list, c.scroll_y)
+    }
+    bmp
+}

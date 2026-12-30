@@ -1,0 +1,18 @@
+namespace compress
+
+test "crc32 check value" {
+    assert crc32(b"123456789") == 0xCBF43926
+    let empty: [u8; 0] = b""
+    assert crc32(empty) == 0
+}
+
+test "adler32 check value" {
+    assert adler32(b"Wikipedia") == 0x11E60398
+    let empty: [u8; 0] = b""
+    assert adler32(empty) == 1
+}
+
+test "inflate reports unsupported for now" {
+    let unsupported = try { let _ = inflate(b"x")?; false } catch { Error.Unsupported { .. } => true, Error.Malformed { .. } => false }
+    assert unsupported
+}

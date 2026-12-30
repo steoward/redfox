@@ -1,0 +1,249 @@
+namespace gfx
+
+/// RGBA8 pixel buffer, row-major, 4 bytes per pixel.
+@derive(Eq, Show)
+pub struct Bitmap {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+}
+
+pub fn Bitmap.new(width: u64, height: u64, fill: core.Color) -> Bitmap {
+    let pixels = Vec.with_capacity<u8>(width * height * 4)
+    for _i in 0..(width * height) {
+        pixels.push(fill.r)
+        pixels.push(fill.g)
+        pixels.push(fill.b)
+        pixels.push(fill.a)
+    }
+    Bitmap { width, height, pixels }
+}
+
+pub fn Bitmap.clear(mut b: Bitmap, c: core.Color) {
+    let i: u64 = 0
+    let n = b.pixels.len()
+    while i + 3 < n {
+        b.pixels[i] = c.r
+        b.pixels[i + 1] = c.g
+        b.pixels[i + 2] = c.b
+        b.pixels[i + 3] = c.a
+        i += 4
+    }
+}
+
+pub fn Bitmap.pixel(b: Bitmap, x: i64, y: i64) -> core.Color {
+    if x < 0 || y < 0 || x >= b.width.to_i64() || y >= b.height.to_i64() {
+        return core.Color.transparent()
+    }
+    let idx = (y.to_u64() * b.width + x.to_u64()) * 4
+    core.Color { r: b.pixels[idx], g: b.pixels[idx + 1], b: b.pixels[idx + 2], a: b.pixels[idx + 3] }
+}
+
+pub fn Bitmap.set_pixel(mut b: Bitmap, x: i64, y: i64, c: core.Color) {
+    if x < 0 || y < 0 || x >= b.width.to_i64() || y >= b.height.to_i64() { return }
+    let idx = (y.to_u64() * b.width + x.to_u64()) * 4
+    if c.a == 255 {
+        b.pixels[idx] = c.r
+        b.pixels[idx + 1] = c.g
+        b.pixels[idx + 2] = c.b
+        b.pixels[idx + 3] = 255
+    } else if c.a > 0 {
+        let a = c.a.to_u64()
+        let inv = 255 - a
+        let dr = b.pixels[idx].to_u64()
+        let dg = b.pixels[idx + 1].to_u64()
+        let db = b.pixels[idx + 2].to_u64()
+        b.pixels[idx] = ((c.r.to_u64() * a + dr * inv) / 255).to_u8()
+        b.pixels[idx + 1] = ((c.g.to_u64() * a + dg * inv) / 255).to_u8()
+        b.pixels[idx + 2] = ((c.b.to_u64() * a + db * inv) / 255).to_u8()
+        b.pixels[idx + 3] = 255
+    }
+}
+
+pub fn Bitmap.fill_rect(mut b: Bitmap, rect: core.Rect, c: core.Color) {
+    let x0 = if rect.x < 0 { 0 } else { rect.x }
+    let y0 = if rect.y < 0 { 0 } else { rect.y }
+    let x1 = if rect.x + rect.width > b.width.to_i64() { b.width.to_i64() } else { rect.x + rect.width }
+    let y1 = if rect.y + rect.height > b.height.to_i64() { b.height.to_i64() } else { rect.y + rect.height }
+    if x1 <= x0 || y1 <= y0 { return }
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            b.set_pixel(x, y, c)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pub fn Bitmap.stroke_rect(mut b: Bitmap, rect: core.Rect, width: i64, c: core.Color) {
+    if width <= 0 || rect.is_empty() { return }
+    let w = if width > rect.width / 2 { rect.width / 2 } else { width }
+    b.fill_rect(core.Rect.new(rect.x, rect.y, rect.width, w), c)
+    b.fill_rect(core.Rect.new(rect.x, rect.y + rect.height - w, rect.width, w), c)
+    b.fill_rect(core.Rect.new(rect.x, rect.y, w, rect.height), c)
+    b.fill_rect(core.Rect.new(rect.x + rect.width - w, rect.y, w, rect.height), c)
+}
+
+pub fn Bitmap.blit(mut dst: Bitmap, src: Bitmap, dx: i64, dy: i64) {
+    let y: i64 = 0
+    while y < src.height.to_i64() {
+        let x: i64 = 0
+        while x < src.width.to_i64() {
+            let c = src.pixel(x, y)
+            if c.a > 0 { dst.set_pixel(dx + x, dy + y, c) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Encodes a bitmap as a 24-bit uncompressed BMP (bottom-up rows, 4-byte aligned).
+pub fn encode_bmp(b: Bitmap) -> Vec<u8> {
+    let row_bytes = ((b.width * 3 + 3) / 4) * 4
+    let pixel_size = row_bytes * b.height
+    let file_size = 54 + pixel_size
+    let out = std.bytes.Bytes.new()
+    out.push_byte('B')
+    out.push_byte('M')
+    out.push_u32_le(file_size.to_u32())
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u32_le(54)
+    out.push_u32_le(40)
+    out.push_u32_le(b.width.to_u32())
+    out.push_u32_le(b.height.to_u32())
+    out.push_u16_le(1)
+    out.push_u16_le(24)
+    out.push_u32_le(0)
+    out.push_u32_le(pixel_size.to_u32())
+    out.push_u32_le(2835)
+    out.push_u32_le(2835)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    let y: i64 = b.height.to_i64() - 1
+    while y >= 0 {
+        let x: i64 = 0
+        while x < b.width.to_i64() {
+            let c = b.pixel(x, y)
+            out.push_byte(c.b)
+            out.push_byte(c.g)
+            out.push_byte(c.r)
+            x += 1
+        }
+        let pad = row_bytes - b.width * 3
+        let p: u64 = 0
+        while p < pad {
+            out.push_byte(0)
+            p += 1
+        }
+        y -= 1
+    }
+    out.into_vec()
+}
+
+pub fn text_scale(font_size: i64) -> i64 {
+    let s = font_size / 7
+    if s < 1 { 1 } else { s }
+}
+
+pub fn char_advance(font_size: i64) -> i64 {
+    6 * text_scale(font_size)
+}
+
+pub fn text_width(text: str, font_size: i64) -> i64 {
+    unicode.char_count(text).to_i64() * char_advance(font_size)
+}
+
+/// Built-in 5x7 bitmap font for printable ASCII. Lowercase folds to uppercase.
+/// Real font shaping (OpenType/HarfBuzz-class) is a Wave-2 gfx task.
+pub fn glyph(c: u8) -> [u8; 7] {
+    if c >= 'a' && c <= 'z' { return glyph(c - 32) }
+    match c {
+        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        ';' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x04, 0x08],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
+        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
+        '<' => [0x01, 0x02, 0x04, 0x08, 0x04, 0x02, 0x01],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
+    }
+}
+
+/// Draws text with the built-in 5x7 font, scaled by `font_size / 7`.
+pub fn draw_text(mut b: Bitmap, x: i64, y: i64, text: str, color: core.Color, font_size: i64) {
+    let scale = text_scale(font_size)
+    let pen = x
+    for ch in text.chars() {
+        let code: u8 = if ch < 128 { ch.to_u8() } else { '?' }
+        let rows = glyph(code)
+        let row: u64 = 0
+        while row < 7 {
+            let bits = rows[row]
+            let col: u8 = 0
+            while col < 5 {
+                let shift: u8 = 4 - col
+                if ((bits >> shift) & 1) != 0 {
+                    b.fill_rect(core.Rect.new(pen + col.to_i64() * scale, y + row.to_i64() * scale, scale, scale), color)
+                }
+                col += 1
+            }
+            row += 1
+        }
+        pen += 6 * scale
+    }
+}

@@ -1,0 +1,35 @@
+namespace requests
+
+@derive(Eq, Show)
+pub enum FetchError {
+    InvalidUrl { url: str },
+    Network { reason: str },
+    TooManyRedirects,
+}
+
+@derive(Eq, Show)
+pub struct FetchResult {
+    pub response: net.http.Response,
+    pub final_url: str,
+    pub redirects: u64,
+}
+
+/// Client-side fetch: follows up to 5 redirects and returns the final response and URL.
+pub fn fetch(mut rs: requestserver.RequestServer, url_text: str) -> FetchResult needs { std.sys.Fs, std.sys.Process } fails { FetchError } {
+    let _parsed = try { url.parse(url_text)? } catch { _ => fail .InvalidUrl { url: url_text.clone() } }
+    let target = url_text.clone()
+    let hops: u64 = 0
+    while hops < 6 {
+        let req = net.http.Request.new("GET", target.clone())
+        let resp = rs.handle(req)
+        if resp.is_redirect() {
+            let loc = resp.location() ?? ""
+            let next = try { url.resolve(target, loc)? } catch { _ => fail .InvalidUrl { url: loc.clone() } }
+            target = url.serialize(next)
+            hops += 1
+        } else {
+            return FetchResult { response: resp, final_url: target.clone(), redirects: hops }
+        }
+    }
+    fail .TooManyRedirects
+}

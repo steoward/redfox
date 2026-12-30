@@ -1,0 +1,85 @@
+namespace layout
+
+fn make_doc() -> dom.Document {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append_child(0, html)
+    let body = d.create_element("body")
+    d.append_child(html, body)
+    let div = d.create_element("div")
+    d.set_attribute(div, "id", "card")
+    d.append_child(body, div)
+    let p = d.create_element("p")
+    d.append_child(div, p)
+    let t = d.create_text("Hello world")
+    d.append_child(p, t)
+    d
+}
+
+test "block layout with padding and wrapping text" {
+    let d = make_doc()
+    let sheet = css.parse("#card { width: 200px; padding: 10px; margin-left: 4px; } p { font-size: 10px; margin: 0; }")
+    let root = build(d, sheet, 300, 200)
+    assert root.node == d.find_by_tag("html")[0]
+    assert root.rect == core.Rect.new(0, 0, 300, 200)
+    let body = root.children[0]
+    assert body.node == d.find_by_tag("body")[0]
+    let card = body.children[0]
+    assert card.node == (d.find_by_id("card") ?? 0)
+    assert card.rect.x == 4
+    assert card.rect.y == 0
+    assert card.rect.width == 200
+    assert card.rect.height == 34
+    let p = card.children[0]
+    assert p.rect.x == 14
+    assert p.rect.y == 10
+    assert p.rect.width == 180
+    assert p.rect.height == 14
+    assert p.children.len() == 2
+    assert p.children[0].text == "Hello"
+    assert p.children[0].rect == core.Rect.new(14, 10, 30, 10)
+    assert p.children[1].text == "world"
+    assert p.children[1].rect.x == 50
+    assert count_boxes(root) == 6
+    assert count_text_boxes(root) == 2
+}
+
+test "text wraps at content width" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append_child(0, html)
+    let body = d.create_element("body")
+    d.append_child(html, body)
+    let p = d.create_element("p")
+    d.append_child(body, p)
+    let t = d.create_text("aaa bbb ccc")
+    d.append_child(p, t)
+    let sheet = css.parse("p { font-size: 10px; width: 50px; }")
+    let root = build(d, sheet, 200, 100)
+    let pbox = root.children[0].children[0]
+    assert pbox.children.len() == 3
+    assert pbox.children[0].rect.y == 0
+    assert pbox.children[1].rect.y == 0
+    assert pbox.children[2].rect.y == 14
+}
+
+test "display none hides subtree" {
+    let d = make_doc()
+    let sheet = css.parse("div { display: none; }")
+    let root = build(d, sheet, 300, 200)
+    let body = root.children[0]
+    assert body.children.is_empty()
+    assert root.rect.height == 200
+}
+
+test "hit testing finds deepest box" {
+    let d = make_doc()
+    let sheet = css.parse("#card { width: 200px; padding: 10px; } p { font-size: 10px; margin: 0; }")
+    let root = build(d, sheet, 300, 200)
+    let p_id = d.find_by_tag("p")[0]
+    let hit = hit_test(root, 20, 12) ?? 0
+    assert hit != p_id
+    assert d.tag_name(hit) == ""
+    assert d.text_content(hit) == "Hello world"
+    assert hit_test(root, 299, 199) is .Some(_)
+}

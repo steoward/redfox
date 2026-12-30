@@ -1,0 +1,74 @@
+namespace tls
+
+@derive(Copy, Eq, Show)
+pub enum Version {
+    Tls12,
+    Tls13,
+}
+
+pub fn Version.name(v: Version) -> str {
+    match v {
+        .Tls12 => "TLS 1.2",
+        .Tls13 => "TLS 1.3",
+    }
+}
+
+@derive(Eq, Show)
+pub struct ClientConfig {
+    pub server_name: str,
+    pub alpn: Vec<str>,
+    pub verify: bool,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    NotConnected,
+    Unsupported { what: str },
+    Certificate { reason: str },
+    Record { reason: str },
+}
+
+pub fn default_config(server_name: str) -> ClientConfig {
+    ClientConfig { server_name: server_name.clone(), alpn: ["http/1.1"].to_vec(), verify: true }
+}
+
+/// True when the first bytes look like a TLS record header (content type 20..23, version 3.x).
+pub fn is_tls_record(bytes: [u8]) -> bool {
+    if bytes.len() < 3 { return false }
+    let ct = bytes[0]
+    if ct < 20 || ct > 23 { return false }
+    bytes[1] == 3 && bytes[2] <= 4
+}
+
+/// RFC 6125-style hostname matching: exact (case-insensitive) or one-label wildcard.
+pub fn certificate_matches_host(pattern: str, host: str) -> bool {
+    let p = unicode.to_lower_ascii(pattern.trim())
+    let h = unicode.to_lower_ascii(host.trim())
+    if p == h { return true }
+    if p.starts_with("*.") {
+        let suffix = p[1..].clone()
+        if h.len() <= suffix.len() || !h.ends_with(suffix) { return false }
+        let prefix = h[0..h.len() - suffix.len()].clone()
+        return !prefix.is_empty() && !prefix.contains(".")
+    }
+    false
+}
+
+/// Builds a TLS 1.3 ClientHello record skeleton (record header + handshake header).
+/// The full key schedule and record protection land with the tls seam worker.
+pub fn client_hello_prefix(random: [u8]) -> Vec<u8> fails { Error } {
+    if random.len() != 32 { fail .Record { reason: "client random must be 32 bytes" } }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x16)
+    out.push_byte(0x03)
+    out.push_byte(0x01)
+    out.push_u16_be(4 + 2 + 32)
+    out.push_byte(0x01)
+    out.push_byte(0x00)
+    out.push_byte(0x00)
+    out.push_byte(0x22)
+    out.push_byte(0x03)
+    out.push_byte(0x03)
+    out.push_bytes(random)
+    out.into_vec()
+}

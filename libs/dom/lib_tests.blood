@@ -1,0 +1,45 @@
+namespace dom
+
+test "build a small tree" {
+    let d = Document.new()
+    let body = d.create_element("body")
+    let p = d.create_element("p")
+    d.append_child(0, body)
+    d.append_child(body, p)
+    d.set_attribute(p, "id", "lead")
+    d.set_attribute(p, "class", "big red")
+    let t = d.create_text("Hello")
+    d.append_child(p, t)
+    assert d.tag_name(p) == "p"
+    assert d.id(p) == "lead"
+    assert (d.attribute(p, "id") ?? "") == "lead"
+    assert d.attribute(p, "missing").is_none()
+    assert d.has_class(p, "red")
+    assert !d.has_class(p, "blue")
+    assert d.classes(p).len() == 2
+    assert d.text_content(0) == "Hello"
+    assert (d.parent_of(p) ?? 0) == body
+    assert (d.find_by_id("lead") ?? 0) == p
+    assert d.find_by_tag("p").len() == 1
+    assert d.node_count() == 4
+}
+
+test "attributes update in place" {
+    let d = Document.new()
+    let a = d.create_element("a")
+    d.set_attribute(a, "href", "/one")
+    d.set_attribute(a, "href", "/two")
+    assert (d.attribute(a, "href") ?? "") == "/two"
+    assert d.tag_name(a) == "a"
+}
+
+test "text content skips comments" {
+    let d = Document.new()
+    let div = d.create_element("div")
+    d.append_child(0, div)
+    let c = d.create_comment("hidden")
+    d.append_child(div, c)
+    let t = d.create_text("shown")
+    d.append_child(div, t)
+    assert d.text_content(div) == "shown"
+}

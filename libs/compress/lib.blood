@@ -1,0 +1,42 @@
+namespace compress
+
+@derive(Eq, Show)
+pub enum Error {
+    Malformed { what: str },
+    Unsupported { what: str },
+}
+
+/// CRC-32 (IEEE 802.3), used by PNG chunks and gzip trailers.
+@overflow(wrap)
+pub fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFF
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _bit in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+/// Adler-32, used by zlib streams.
+pub fn adler32(data: [u8]) -> u32 {
+    let a: u64 = 1
+    let b: u64 = 0
+    for byte in data {
+        a = (a + byte.to_u64()) % 65521
+        b = (b + a) % 65521
+    }
+    ((b << 16) | a).to_u32()
+}
+
+/// DEFLATE decompression (RFC 1951). Skeleton contract; the inflater lands with the
+/// compress seam worker.
+pub fn inflate(data: [u8]) -> Vec<u8> fails { Error } {
+    let _ = data.len()
+    fail .Unsupported { what: "deflate" }
+}

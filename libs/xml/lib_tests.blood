@@ -1,0 +1,25 @@
+namespace xml
+
+test "parses elements attributes and text" {
+    let doc = parse("<svg width=\"10\" height=\"20\"><title>Hi</title></svg>")?
+    let root = doc.nodes[0].children[0]
+    assert doc.element_name(root) == "svg"
+    assert doc.attr(root, "width") == "10"
+    assert doc.attr(root, "missing") == ""
+    assert doc.text_content(root) == "Hi"
+}
+
+test "handles declaration comments and self-closing tags" {
+    let doc = parse("<?xml version=\"1.0\"?><!-- c --><a><b x='1'/><c>t</c></a>")?
+    let a = doc.nodes[0].children[0]
+    assert doc.element_name(a) == "a"
+    assert doc.nodes[a].children.len() == 2
+    let b = doc.nodes[a].children[0]
+    assert doc.element_name(b) == "b"
+    assert doc.attr(b, "x") == "1"
+}
+
+test "unclosed element fails" {
+    let unclosed = try { let _ = parse("<a><b></a>")?; false } catch { Error.Unclosed { .. } => true, Error.Malformed { .. } => false }
+    assert unclosed
+}

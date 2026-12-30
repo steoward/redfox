@@ -1,0 +1,252 @@
+namespace redfox
+
+fn out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? ()
+}
+
+fn read_text_or(path: str) -> str needs { std.sys.Fs } {
+    let ok = std.sys.Fs.exists(path) ?? false
+    if !ok { return "" }
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+fn usage() -> str {
+    "redfox ${core.version()} — Ladybird rewritten in Blood\n\nUsage:\n  redfox version\n  redfox doctor\n  redfox render <file|url> [-o out.bmp] [--width N] [--height N]\n  redfox fetch <url>\n  redfox eval <file|code>\n  redfox dump <file>\n  redfox help\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        out(usage())
+        return 2
+    }
+    let cmd = args[0].clone()
+    if cmd == "version" || cmd == "--version" {
+        out("redfox ${core.version()}\n")
+        return 0
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        out(usage())
+        return 0
+    }
+    if cmd == "doctor" { return cmd_doctor() }
+    if cmd == "render" { return cmd_render(args) }
+    if cmd == "fetch" { return cmd_fetch(args) }
+    if cmd == "eval" { return cmd_eval(args) }
+    if cmd == "dump" { return cmd_dump(args) }
+    out("redfox: unknown command '$cmd'\n\n")
+    out(usage())
+    2
+}
+
+fn cmd_doctor() -> u8 needs { std.sys.Stdio } {
+    out("redfox ${core.version()}\n")
+    out("process roles:\n")
+    for r in core.all_roles() {
+        let p = sandbox.policy_for(r)
+        out("  ${r.name()} -> ${r.executable()} [${p.describe()}]\n")
+    }
+    out("seams:\n")
+    out("  foundation: core, ipc, sandbox, unicode, textcodec, url, regex, wasm, xml, compress, crypto, tls\n")
+    out("  network:    net.http, net.ws, requests, requestserver, storage, security\n")
+    out("  engine:     html, dom, css, layout, gfx, image, paint, js, web\n")
+    out("  services:   compositor, imagedecoder, webcontent, shell\n")
+    out("status: skeleton — block layout, inline text, 5x7 font, tree-walk JS, data/about/file/http(curl) transport\n")
+    0
+}
+
+fn looks_like_url(s: str) -> bool {
+    s.contains("://") || s.starts_with("data:") || s.starts_with("about:") || s.starts_with("file:")
+}
+
+fn describe_webcontent_error(e: webcontent.Error) -> str {
+    match e {
+        .Fetch { reason } => "fetch failed: $reason",
+        .Http { status } => "http error ${status}",
+    }
+}
+
+fn describe_js_error(e: js.Error) -> str {
+    match e {
+        .Syntax { message, at } => "syntax error at $at: $message",
+        .Runtime { message } => "runtime error: $message",
+        .Unsupported { what } => "unsupported: $what",
+    }
+}
+
+fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if args.len() < 2 {
+        out("usage: redfox render <file|url> [-o out.bmp] [--width N] [--height N]\n")
+        return 2
+    }
+    let input = args[1].clone()
+    let out_path = "out.bmp"
+    let width: u64 = 800
+    let height: u64 = 600
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "-o" && i + 1 < args.len() {
+            out_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--width" && i + 1 < args.len() {
+            width = std.num.parse_u64(args[i + 1]) ?? 800
+            i += 2
+        } else if a == "--height" && i + 1 < args.len() {
+            height = std.num.parse_u64(args[i + 1]) ?? 600
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let title = ""
+    let final_url = ""
+    let nodes: u64 = 0
+    let boxes: u64 = 0
+    let ops: u64 = 0
+    let bmp = gfx.Bitmap.new(width, height, core.Color.white())
+    if looks_like_url(input) {
+        let b = shell.Browser.new(width, height)
+        let opened = try { b.open_tab(input.clone())? }
+        match opened {
+            .Err(err) => {
+                out("render: ${describe_webcontent_error(err)}\n")
+                return 1
+            },
+            .Ok(_id) => {},
+        }
+        let t = b.active_tab() ?? shell.Tab { id: 0, url: "", title: "", history: [], history_index: 0 }
+        title = t.title.clone()
+        final_url = t.url.clone()
+        bmp = b.render_active()
+        if b.active_page is .Some(pg) {
+            nodes = pg.document.node_count()
+            boxes = layout.count_boxes(pg.root)
+            ops = paint.op_count(pg.display_list)
+        }
+    } else {
+        let is_file = std.sys.Fs.exists(input) ?? false
+        if !is_file {
+            out("render: cannot read '$input'\n")
+            return 1
+        }
+        let text = read_text_or(input)
+        let page = web.load_html("file://$input", text, width, height)
+        title = page.title.clone()
+        final_url = page.url.clone()
+        nodes = page.document.node_count()
+        boxes = layout.count_boxes(page.root)
+        ops = paint.op_count(page.display_list)
+        bmp = web.render_page(page)
+    }
+    let bytes = gfx.encode_bmp(bmp)
+    let wrote = try { std.sys.Fs.write(out_path.clone(), bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        out("render: cannot write '$out_path'\n")
+        return 1
+    }
+    out("title: $title\nurl: $final_url\nnodes: $nodes  boxes: $boxes  paint-ops: $ops\nwrote $out_path (${bmp.width}x${bmp.height} BMP)\n")
+    0
+}
+
+fn cmd_fetch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if args.len() < 2 {
+        out("usage: redfox fetch <url>\n")
+        return 2
+    }
+    let rs = requestserver.RequestServer.new()
+    let resp = rs.handle(net.http.Request.new("GET", args[1].clone()))
+    out("HTTP ${resp.status} ${resp.reason}\n")
+    for h in resp.headers {
+        out("${h.name}: ${h.value}\n")
+    }
+    out("\n")
+    let limit = if resp.body.len() > 4000 { 4000 } else { resp.body.len() }
+    if limit > 0 {
+        out(std.text.from_utf8_lossy(resp.body.view_of()[0..limit]))
+    }
+    out("\n")
+    0
+}
+
+fn cmd_eval(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 2 {
+        out("usage: redfox eval <file|code>\n")
+        return 2
+    }
+    let source = ""
+    let is_file = std.sys.Fs.exists(args[1]) ?? false
+    if is_file {
+        source = read_text_or(args[1])
+    } else {
+        source = args[1].clone()
+    }
+    let engine = js.Engine.new()
+    let result = try { engine.run(source)? }
+    match result {
+        .Ok(v) => {
+            for line in engine.output {
+                out("$line\n")
+            }
+            out("=> ${v.display()}\n")
+            0
+        },
+        .Err(err) => {
+            out("js error: ${describe_js_error(err)}\n")
+            1
+        },
+    }
+}
+
+fn cmd_dump(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 2 {
+        out("usage: redfox dump <file.html>\n")
+        return 2
+    }
+    let is_file = std.sys.Fs.exists(args[1].clone()) ?? false
+    if !is_file {
+        out("dump: cannot read file\n")
+        return 1
+    }
+    let text = read_text_or(args[1])
+    let page = web.load_html("file://${args[1]}", text, 800, 600)
+    out("DOM:\n")
+    dump_dom(page.document, 0, 0)
+    out("\nJS output:\n")
+    for line in page.js.output {
+        out("  $line\n")
+    }
+    out("\nPaint:\n")
+    out(paint.describe(page.display_list))
+    0
+}
+
+fn dump_dom(doc: dom.Document, node: u64, depth: u64) needs { std.sys.Stdio } {
+    let indent = ""
+    let i: u64 = 0
+    while i < depth {
+        indent.push("  ")
+        i += 1
+    }
+    match doc.nodes[node].kind {
+        dom.NodeKind.Document => out("$indent#document\n"),
+        dom.NodeKind.Element { tag } => {
+            let attrs = std.bytes.Bytes.new()
+            for a in doc.nodes[node].attrs {
+                attrs.push_str(" ${a.name}=\"${a.value}\"")
+            }
+            let attr_text = attrs.to_str() ?? ""
+            out("$indent<$tag$attr_text>\n")
+        },
+        dom.NodeKind.Text { data } => {
+            let t = data.trim()
+            if !t.is_empty() {
+                out("$indent\"$t\"\n")
+            }
+        },
+        dom.NodeKind.Comment { .. } => out("$indent<!-- -->\n"),
+    }
+    for c in doc.children_of(node) {
+        dump_dom(doc, c, depth + 1)
+    }
+}

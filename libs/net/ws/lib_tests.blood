@@ -1,0 +1,25 @@
+namespace net.ws
+
+test "frame round-trip" {
+    let f = Frame { fin: true, opcode: Opcode.Text, payload: b"hello".to_vec() }
+    let bytes = encode_frame(f)?
+    assert bytes.len() == 7
+    assert bytes[0] == 0x81
+    assert bytes[1] == 5
+    let back = decode_frame(bytes)?
+    assert back.fin
+    assert back.opcode == Opcode.Text
+    assert back.payload.len() == 5
+    assert back.payload[0] == 104
+}
+
+test "masked client frame decodes" {
+    let bytes: [u8; 7] = [0x81, 0x81, 0x01, 0x02, 0x03, 0x04, 0x68 ^ 0x01]
+    let f = decode_frame(bytes)?
+    assert f.payload[0] == 104
+}
+
+test "handshake key shape" {
+    assert validate_handshake_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert !validate_handshake_key("short")
+}

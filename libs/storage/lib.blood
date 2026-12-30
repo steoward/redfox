@@ -1,0 +1,220 @@
+namespace storage
+
+/// Cookie stored by the Hub process. `domain` is the cookie domain without a leading dot.
+@derive(Eq, Show)
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    pub domain: str,
+    pub path: str,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: str,
+}
+
+@derive(Eq, Show)
+pub struct CookieJar {
+    pub cookies: Vec<Cookie>,
+}
+
+pub fn CookieJar.new() -> CookieJar {
+    CookieJar { cookies: [] }
+}
+
+pub fn CookieJar.set(mut jar: CookieJar, move cookie: Cookie) {
+    for i in 0..jar.cookies.len() {
+        let c = jar.cookies[i]
+        if c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path {
+            jar.cookies[i] = cookie
+            return
+        }
+    }
+    jar.cookies.push(cookie)
+}
+
+pub fn CookieJar.count(jar: CookieJar) -> u64 {
+    jar.cookies.len()
+}
+
+fn domain_matches(host: str, domain: str) -> bool {
+    let h = unicode.to_lower_ascii(host)
+    let d = unicode.to_lower_ascii(domain)
+    if h == d { return true }
+    if h.len() <= d.len() { return false }
+    h.ends_with(".$d") && h.byte(h.len() - d.len() - 1) == '.'
+}
+
+/// Builds the Cookie header value for a request to `host` + `path`.
+pub fn CookieJar.cookie_header(jar: CookieJar, host: str, path: str, secure: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in jar.cookies {
+        if c.secure && !secure { continue }
+        if !domain_matches(host, c.domain) { continue }
+        if !path.starts_with(c.path) { continue }
+        if out.len() > 0 { out.push_str("; ") }
+        out.push_str(c.name)
+        out.push_byte('=')
+        out.push_str(c.value)
+    }
+    out.to_str() ?? ""
+}
+
+/// Parses a Set-Cookie header into a Cookie scoped to `host`.
+pub fn parse_set_cookie(header: str, host: str) -> Cookie {
+    let cookie = Cookie { name: "", value: "", domain: unicode.to_lower_ascii(host), path: "/", secure: false, http_only: false, same_site: "Lax" }
+    let first = true
+    for part in header.split(";") {
+        let item = part.trim()
+        if item.is_empty() { continue }
+        if first {
+            first = false
+            let eq = item.find("=") ?? u64.MAX
+            if eq != u64.MAX {
+                cookie.name = item[0..eq].trim().clone()
+                cookie.value = item[eq + 1..].trim().clone()
+            } else {
+                cookie.name = item.clone()
+            }
+            continue
+        }
+        let eq = item.find("=") ?? u64.MAX
+        if eq == u64.MAX {
+            let low = unicode.to_lower_ascii(item)
+            if low == "secure" { cookie.secure = true }
+            if low == "httponly" { cookie.http_only = true }
+            continue
+        }
+        let key = unicode.to_lower_ascii(item[0..eq].trim())
+        let val = item[eq + 1..].trim().clone()
+        if key == "domain" {
+            let mut_dom = val
+            cookie.domain = unicode.to_lower_ascii(if mut_dom.starts_with(".") { mut_dom[1..].clone() } else { mut_dom })
+        } else if key == "path" {
+            cookie.path = val
+        } else if key == "samesite" {
+            cookie.same_site = val
+        } else if key == "secure" {
+            cookie.secure = true
+        } else if key == "httponly" {
+            cookie.http_only = true
+        }
+    }
+    cookie
+}
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub origin: str,
+    pub key: str,
+    pub value: str,
+}
+
+/// Origin-partitioned key/value store backing localStorage and sessionStorage.
+@derive(Eq, Show)
+pub struct WebStorage {
+    pub entries: Vec<Entry>,
+}
+
+pub fn WebStorage.new() -> WebStorage {
+    WebStorage { entries: [] }
+}
+
+pub fn WebStorage.get(s: WebStorage, origin: str, key: str) -> Option<str> {
+    for e in s.entries {
+        if e.origin == origin && e.key == key { return .Some(e.value.clone()) }
+    }
+    .None
+}
+
+pub fn WebStorage.set(mut s: WebStorage, origin: str, key: str, value: str) {
+    for i in 0..s.entries.len() {
+        if s.entries[i].origin == origin && s.entries[i].key == key {
+            s.entries[i].value = value.clone()
+            return
+        }
+    }
+    s.entries.push(Entry { origin: origin.clone(), key: key.clone(), value: value.clone() })
+}
+
+pub fn WebStorage.remove(mut s: WebStorage, origin: str, key: str) -> bool {
+    let kept = Vec.new<Entry>()
+    let removed = false
+    let old = std.mem.take(mut s.entries)
+    for e in move old {
+        if e.origin == origin && e.key == key {
+            removed = true
+        } else {
+            kept.push(move e)
+        }
+    }
+    s.entries = kept
+    removed
+}
+
+pub fn WebStorage.clear_origin(mut s: WebStorage, origin: str) {
+    let kept = Vec.new<Entry>()
+    let old = std.mem.take(mut s.entries)
+    for e in move old {
+        if e.origin != origin {
+            kept.push(move e)
+        }
+    }
+    s.entries = kept
+}
+
+pub fn WebStorage.count(s: WebStorage) -> u64 {
+    s.entries.len()
+}
+
+@derive(Eq, Show)
+pub struct CachedResponse {
+    pub url: str,
+    pub status: u64,
+    pub content_type: str,
+    pub body: Vec<u8>,
+    pub etag: str,
+}
+
+/// In-memory HTTP cache owned by RequestServer (partitioned per site in the spec).
+@derive(Eq, Show)
+pub struct HttpCache {
+    pub entries: Vec<CachedResponse>,
+}
+
+pub fn HttpCache.new() -> HttpCache {
+    HttpCache { entries: [] }
+}
+
+pub fn HttpCache.put(mut c: HttpCache, move entry: CachedResponse) {
+    for i in 0..c.entries.len() {
+        if c.entries[i].url == entry.url {
+            c.entries[i] = entry
+            return
+        }
+    }
+    c.entries.push(entry)
+}
+
+pub fn HttpCache.get(c: HttpCache, url: str) -> Option<CachedResponse> {
+    for e in c.entries {
+        if e.url == url { return .Some(e.clone()) }
+    }
+    .None
+}
+
+pub fn HttpCache.count(c: HttpCache) -> u64 {
+    c.entries.len()
+}
+
+/// State owned by the Hub process and shared with renderers over IPC.
+@derive(Eq, Show)
+pub struct HubStore {
+    pub cookies: CookieJar,
+    pub local: WebStorage,
+    pub session: WebStorage,
+    pub cache: HttpCache,
+}
+
+pub fn HubStore.new() -> HubStore {
+    HubStore { cookies: CookieJar.new(), local: WebStorage.new(), session: WebStorage.new(), cache: HttpCache.new() }
+}

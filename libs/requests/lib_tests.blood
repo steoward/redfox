@@ -1,0 +1,20 @@
+namespace requests
+
+test "fetches data url without redirects" {
+    provide { std.sys.Host } {
+        let rs = requestserver.RequestServer.new()
+        let res = fetch(mut rs, "data:text/html,<p>ok</p>")?
+        assert res.response.status == 200
+        assert res.redirects == 0
+        assert res.final_url == "data:text/html,<p>ok</p>"
+        assert res.response.text() == "<p>ok</p>"
+    }
+}
+
+test "invalid url fails as invalid" {
+    provide { std.sys.Host } {
+        let rs = requestserver.RequestServer.new()
+        let bad = try { let _ = fetch(mut rs, "not a url")?; false } catch { FetchError.InvalidUrl { .. } => true, FetchError.Network { .. } => false, FetchError.TooManyRedirects => false }
+        assert bad
+    }
+}

@@ -1,0 +1,522 @@
+namespace css
+
+@derive(Copy, Eq, Show)
+pub enum Display {
+    Block,
+    Inline,
+    InlineBlock,
+    Flex,
+    None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+@derive(Eq, Show)
+pub struct Declaration {
+    pub name: str,
+    pub value: str,
+    pub important: bool,
+}
+
+@derive(Eq, Show)
+pub struct Rule {
+    pub selector: str,
+    pub declarations: Vec<Declaration>,
+}
+
+@derive(Eq, Show)
+pub struct StyleSheet {
+    pub rules: Vec<Rule>,
+}
+
+/// Computed style for one DOM element. Lengths are CSS pixels (i64); 0 means auto for
+/// width/height. Inherited properties: color, font_size, font_weight, text_align.
+@derive(Copy, Eq, Show)
+pub struct ComputedStyle {
+    pub display: Display,
+    pub color: core.Color,
+    pub background: core.Color,
+    pub font_size: i64,
+    pub font_weight: u64,
+    pub text_align: TextAlign,
+    pub width: i64,
+    pub height: i64,
+    pub margin_top: i64,
+    pub margin_right: i64,
+    pub margin_bottom: i64,
+    pub margin_left: i64,
+    pub padding_top: i64,
+    pub padding_right: i64,
+    pub padding_bottom: i64,
+    pub padding_left: i64,
+    pub border_width: i64,
+    pub border_color: core.Color,
+    pub visible: bool,
+}
+
+pub fn default_style() -> ComputedStyle {
+    ComputedStyle {
+        display: Display.Block,
+        color: core.Color.black(),
+        background: core.Color.transparent(),
+        font_size: 16,
+        font_weight: 400,
+        text_align: TextAlign.Left,
+        width: 0,
+        height: 0,
+        margin_top: 0,
+        margin_right: 0,
+        margin_bottom: 0,
+        margin_left: 0,
+        padding_top: 0,
+        padding_right: 0,
+        padding_bottom: 0,
+        padding_left: 0,
+        border_width: 0,
+        border_color: core.Color.black(),
+        visible: true,
+    }
+}
+
+pub fn default_display(tag: str) -> Display {
+    match tag {
+        "span" | "a" | "strong" | "em" | "b" | "i" | "small" | "code" | "label" | "br" | "u" | "s" => Display.Inline,
+        "img" | "button" | "input" | "select" | "textarea" => Display.InlineBlock,
+        "head" | "style" | "script" | "title" | "meta" | "link" | "noscript" => Display.None,
+        _ => Display.Block,
+    }
+}
+
+fn strip_comments(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && input.byte(i) == '/' && input.byte(i + 1) == '*' {
+            let end = input.find_from("*/", i + 2) ?? u64.MAX
+            if end == u64.MAX { i = n } else { i = end + 2 }
+        } else {
+            out.push_byte(input.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\n' || s.byte(i) == '\r' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+/// Parses a CSS stylesheet into rules. Comments are stripped, selector lists split, and
+/// at-rules skipped. Full tokenization, at-rule bodies and shorthand expansion beyond
+/// margin/padding/border are Wave-2 work.
+pub fn parse(input: str) -> StyleSheet {
+    let clean = strip_comments(input)
+    let rules = Vec.new<Rule>()
+    let n = clean.len()
+    let i: u64 = 0
+    while i < n {
+        i = skip_ws(clean, i)
+        if i >= n { break }
+        let open = clean.find_from("{", i) ?? u64.MAX
+        if open == u64.MAX { break }
+        let prelude = clean[i..open].trim()
+        let close = clean.find_from("}", open + 1) ?? u64.MAX
+        let body_end = if close == u64.MAX { n } else { close }
+        let body = clean[open + 1..body_end].trim()
+        if !prelude.is_empty() && !prelude.starts_with("@") {
+            let decls = parse_declarations(body)
+            for sel in prelude.split(",") {
+                let s = sel.trim()
+                if !s.is_empty() {
+                    let copied = Vec.with_capacity<Declaration>(decls.len())
+                    for d in decls {
+                        copied.push(Declaration { name: d.name.clone(), value: d.value.clone(), important: d.important })
+                    }
+                    rules.push(Rule { selector: s.clone(), declarations: copied })
+                }
+            }
+        }
+        i = if close == u64.MAX { n } else { close + 1 }
+    }
+    StyleSheet { rules }
+}
+
+fn parse_declarations(body: str) -> Vec<Declaration> {
+    let out = Vec.new<Declaration>()
+    for part in body.split(";") {
+        let item = part.trim()
+        if item.is_empty() { continue }
+        let colon = item.find(":") ?? u64.MAX
+        if colon == u64.MAX { continue }
+        let raw_name = item[0..colon].trim()
+        let name = unicode.to_lower_ascii(raw_name)
+        let raw_value = item[colon + 1..].trim()
+        let value_clean = raw_value.clone()
+        let important = false
+        let bang = unicode.to_lower_ascii(raw_value)
+        if bang.ends_with("!important") {
+            important = true
+            value_clean = raw_value[0..raw_value.len() - 10].trim().clone()
+        }
+        if !name.is_empty() {
+            out.push(Declaration { name, value: value_clean, important: important })
+        }
+    }
+    out
+}
+
+pub fn rule_count(sheet: StyleSheet) -> u64 {
+    sheet.rules.len()
+}
+
+fn hex_digit(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { (b - '0').to_i64() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_i64() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_i64() + 10 }
+    else { -1 }
+}
+
+fn hex_byte(s: str, at: u64) -> u8 {
+    let hi = hex_digit(s.byte(at))
+    let lo = hex_digit(s.byte(at + 1))
+    if hi < 0 || lo < 0 { return 0 }
+    (hi * 16 + lo).to_u8()
+}
+
+pub fn parse_color(value: str) -> Option<core.Color> {
+    let v = unicode.to_lower_ascii(value.trim())
+    match v {
+        "black" => return .Some(core.Color.rgb(0, 0, 0)),
+        "white" => return .Some(core.Color.rgb(255, 255, 255)),
+        "red" => return .Some(core.Color.rgb(255, 0, 0)),
+        "green" => return .Some(core.Color.rgb(0, 128, 0)),
+        "blue" => return .Some(core.Color.rgb(0, 0, 255)),
+        "gray" | "grey" => return .Some(core.Color.rgb(128, 128, 128)),
+        "silver" => return .Some(core.Color.rgb(192, 192, 192)),
+        "maroon" => return .Some(core.Color.rgb(128, 0, 0)),
+        "olive" => return .Some(core.Color.rgb(128, 128, 0)),
+        "lime" => return .Some(core.Color.rgb(0, 255, 0)),
+        "aqua" | "cyan" => return .Some(core.Color.rgb(0, 255, 255)),
+        "teal" => return .Some(core.Color.rgb(0, 128, 128)),
+        "navy" => return .Some(core.Color.rgb(0, 0, 128)),
+        "fuchsia" | "magenta" => return .Some(core.Color.rgb(255, 0, 255)),
+        "purple" => return .Some(core.Color.rgb(128, 0, 128)),
+        "orange" => return .Some(core.Color.rgb(255, 165, 0)),
+        "yellow" => return .Some(core.Color.rgb(255, 255, 0)),
+        "transparent" => return .Some(core.Color.transparent()),
+        _ => {},
+    }
+    if v.starts_with("#") {
+        if v.len() == 4 {
+            let r = hex_digit(v.byte(1))
+            let g = hex_digit(v.byte(2))
+            let b = hex_digit(v.byte(3))
+            if r < 0 || g < 0 || b < 0 { return .None }
+            return .Some(core.Color.rgb((r * 17).to_u8(), (g * 17).to_u8(), (b * 17).to_u8()))
+        }
+        if v.len() == 7 {
+            return .Some(core.Color.rgb(hex_byte(v, 1), hex_byte(v, 3), hex_byte(v, 5)))
+        }
+        return .None
+    }
+    if v.starts_with("rgb(") && v.ends_with(")") {
+        let inner = v[4..v.len() - 1].trim()
+        let parts = inner.split(",")
+        if parts.len() != 3 { return .None }
+        let r = std.num.parse_u64(parts[0].trim()) ?? 0
+        let g = std.num.parse_u64(parts[1].trim()) ?? 0
+        let b = std.num.parse_u64(parts[2].trim()) ?? 0
+        return .Some(core.Color.rgb(std.num.clamp(r, 0, 255).to_u8(), std.num.clamp(g, 0, 255).to_u8(), std.num.clamp(b, 0, 255).to_u8()))
+    }
+    .None
+}
+
+fn parse_px(value: str) -> Option<i64> {
+    let v = value.trim()
+    if v.is_empty() { return .None }
+    if v == "0" { return .Some(0) }
+    if v.ends_with("px") {
+        let prefix = v[0..v.len() - 2].trim()
+        let n = std.num.parse_i64(prefix) ?? -999999
+        if n == -999999 { return .None }
+        return .Some(n)
+    }
+    .None
+}
+
+fn parse_weight(value: str) -> Option<u64> {
+    let v = unicode.to_lower_ascii(value.trim())
+    match v {
+        "normal" => .Some(400),
+        "bold" => .Some(700),
+        _ => {
+            let n = std.num.parse_u64(v) ?? 0
+            if n == 0 { .None } else { .Some(n) }
+        },
+    }
+}
+
+fn box_values(value: str) -> (i64, i64, i64, i64) {
+    let vals = Vec.new<i64>()
+    for p in value.trim().split(" ") {
+        let t = p.trim()
+        if !t.is_empty() {
+            vals.push(parse_px(t) ?? 0)
+        }
+    }
+    if vals.len() == 1 { return (vals[0], vals[0], vals[0], vals[0]) }
+    if vals.len() == 2 { return (vals[0], vals[1], vals[0], vals[1]) }
+    if vals.len() == 3 { return (vals[0], vals[1], vals[2], vals[1]) }
+    if vals.len() >= 4 { return (vals[0], vals[1], vals[2], vals[3]) }
+    (0, 0, 0, 0)
+}
+
+fn apply_declaration(mut st: ComputedStyle, name: str, value: str) {
+    let v = value.trim()
+    if name == "display" {
+        match unicode.to_lower_ascii(v) {
+            "block" => st.display = Display.Block,
+            "inline" => st.display = Display.Inline,
+            "inline-block" => st.display = Display.InlineBlock,
+            "flex" => st.display = Display.Flex,
+            "none" => st.display = Display.None,
+            _ => {},
+        }
+    } else if name == "color" {
+        if parse_color(v) is .Some(c) { st.color = c }
+    } else if name == "background" || name == "background-color" {
+        if parse_color(v) is .Some(c) { st.background = c }
+        else if v == "none" { st.background = core.Color.transparent() }
+    } else if name == "font-size" {
+        if parse_px(v) is .Some(n) { if n > 0 { st.font_size = n } }
+    } else if name == "font-weight" {
+        if parse_weight(v) is .Some(w) { st.font_weight = w }
+    } else if name == "text-align" {
+        match unicode.to_lower_ascii(v) {
+            "left" => st.text_align = TextAlign.Left,
+            "center" => st.text_align = TextAlign.Center,
+            "right" => st.text_align = TextAlign.Right,
+            _ => {},
+        }
+    } else if name == "width" {
+        if v == "auto" { st.width = 0 } else if parse_px(v) is .Some(n) { st.width = n }
+    } else if name == "height" {
+        if v == "auto" { st.height = 0 } else if parse_px(v) is .Some(n) { st.height = n }
+    } else if name == "margin" {
+        let (t, r, b, l) = box_values(v)
+        st.margin_top = t
+        st.margin_right = r
+        st.margin_bottom = b
+        st.margin_left = l
+    } else if name == "margin-top" {
+        if parse_px(v) is .Some(n) { st.margin_top = n }
+    } else if name == "margin-right" {
+        if parse_px(v) is .Some(n) { st.margin_right = n }
+    } else if name == "margin-bottom" {
+        if parse_px(v) is .Some(n) { st.margin_bottom = n }
+    } else if name == "margin-left" {
+        if parse_px(v) is .Some(n) { st.margin_left = n }
+    } else if name == "padding" {
+        let (t, r, b, l) = box_values(v)
+        st.padding_top = t
+        st.padding_right = r
+        st.padding_bottom = b
+        st.padding_left = l
+    } else if name == "padding-top" {
+        if parse_px(v) is .Some(n) { st.padding_top = n }
+    } else if name == "padding-right" {
+        if parse_px(v) is .Some(n) { st.padding_right = n }
+    } else if name == "padding-bottom" {
+        if parse_px(v) is .Some(n) { st.padding_bottom = n }
+    } else if name == "padding-left" {
+        if parse_px(v) is .Some(n) { st.padding_left = n }
+    } else if name == "border" {
+        let width: i64 = 0
+        let color = st.border_color
+        let first = true
+        for tok in v.split(" ") {
+            let t = tok.trim()
+            if t.is_empty() { continue }
+            if first {
+                first = false
+                if t == "none" || t == "0" { width = 0 } else { width = parse_px(t) ?? 1 }
+            } else if parse_color(t) is .Some(c) {
+                color = c
+            }
+        }
+        st.border_width = width
+        st.border_color = color
+    } else if name == "border-width" {
+        if parse_px(v) is .Some(n) { st.border_width = n }
+    } else if name == "border-color" {
+        if parse_color(v) is .Some(c) { st.border_color = c }
+    } else if name == "visibility" {
+        st.visible = unicode.to_lower_ascii(v) != "hidden"
+    }
+}
+
+fn match_compound(part: str, doc: dom.Document, node: u64) -> bool {
+    if !doc.is_element(node) { return false }
+    let p = unicode.to_lower_ascii(part)
+    let n = p.len()
+    let i: u64 = 0
+    while i < n && p.byte(i) != '.' && p.byte(i) != '#' { i += 1 }
+    let tag = p[0..i].trim()
+    if !tag.is_empty() && tag != "*" && doc.tag_name(node) != tag { return false }
+    while i < n {
+        let kind = p.byte(i)
+        i += 1
+        let start = i
+        while i < n && p.byte(i) != '.' && p.byte(i) != '#' { i += 1 }
+        let name = p[start..i].trim()
+        if kind == '#' {
+            if doc.id(node) != name { return false }
+        } else if kind == '.' {
+            if !doc.has_class(node, name) { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn match_selector(selector: str, doc: dom.Document, node: u64) -> bool {
+    let s = selector.trim()
+    if s.is_empty() { return false }
+    let clean = Vec.new<str>()
+    for part in s.split(" ") {
+        let t = part.trim()
+        if !t.is_empty() { clean.push(t.clone()) }
+    }
+    if clean.is_empty() { return false }
+    if !match_compound(clean[clean.len() - 1], doc, node) { return false }
+    let current = node
+    let pi = clean.len() - 1
+    while pi > 0 {
+        let .Some(parent) = doc.parent_of(current) else { return false }
+        current = parent
+        if doc.is_element(current) && match_compound(clean[pi - 1], doc, current) {
+            pi -= 1
+        }
+    }
+    true
+}
+
+fn specificity(selector: str) -> u64 {
+    let s = unicode.to_lower_ascii(selector)
+    let ids: u64 = 0
+    let classes: u64 = 0
+    let tags: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '#' { ids += 1 }
+        if b == '.' { classes += 1 }
+    }
+    for part in s.split(" ") {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        let first = t.byte(0)
+        if first != '#' && first != '.' && first != '*' { tags += 1 }
+    }
+    ids * 100 + classes * 10 + tags
+}
+
+fn rule_order_gt(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    a.2 > b.2
+}
+
+fn apply_rules(sheet: StyleSheet, doc: dom.Document, node: u64, base: ComputedStyle) -> ComputedStyle {
+    let matches = Vec.new<(u64, u64, u64)>()
+    for i in 0..sheet.rules.len() {
+        let rule = sheet.rules[i]
+        if match_selector(rule.selector, doc, node) {
+            let imp: u64 = if has_important(rule) { 1 } else { 0 }
+            matches.push((imp, specificity(rule.selector), i))
+        }
+    }
+    let j: u64 = 1
+    while j < matches.len() {
+        let key = matches[j]
+        let pos = j
+        while pos > 0 && rule_order_gt(matches[pos - 1], key) {
+            matches[pos] = matches[pos - 1]
+            pos -= 1
+        }
+        matches[pos] = key
+        j += 1
+    }
+    let st = base
+    for m in matches {
+        let rule = sheet.rules[m.2]
+        for d in rule.declarations {
+            apply_declaration(mut st, d.name, d.value)
+        }
+    }
+    st
+}
+
+fn has_important(rule: Rule) -> bool {
+    for d in rule.declarations {
+        if d.important { return true }
+    }
+    false
+}
+
+/// Computes the cascaded style for a DOM node, walking its ancestor chain so inherited
+/// properties and descendant selectors resolve correctly.
+pub fn compute(sheet: StyleSheet, doc: dom.Document, node: u64) -> ComputedStyle {
+    let chain = Vec.new<u64>()
+    let current = node
+    let guard: u64 = 0
+    while guard < 1024 {
+        chain.push(current)
+        let .Some(parent) = doc.parent_of(current) else { break }
+        if parent == 0 { break }
+        current = parent
+        guard += 1
+    }
+    let rev = Vec.new<u64>()
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        rev.push(chain[k])
+    }
+    let st = default_style()
+    for id in rev {
+        if doc.is_element(id) {
+            let base = ComputedStyle {
+                display: default_display(doc.tag_name(id)),
+                color: st.color,
+                background: core.Color.transparent(),
+                font_size: st.font_size,
+                font_weight: st.font_weight,
+                text_align: st.text_align,
+                width: 0,
+                height: 0,
+                margin_top: 0,
+                margin_right: 0,
+                margin_bottom: 0,
+                margin_left: 0,
+                padding_top: 0,
+                padding_right: 0,
+                padding_bottom: 0,
+                padding_left: 0,
+                border_width: 0,
+                border_color: core.Color.black(),
+                visible: true,
+            }
+            st = apply_rules(sheet, doc, id, base)
+        }
+    }
+    st
+}

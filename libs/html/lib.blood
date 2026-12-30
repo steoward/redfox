@@ -1,0 +1,218 @@
+namespace html
+
+/// Tokenizes and tree-builds an HTML document into a dom.Document.
+/// Skeleton coverage: elements, attributes, text, entities, comments, doctype,
+/// void elements, raw-text elements (script/style/title/textarea) and implicit
+/// html/head/body wrapping. Full HTML5 adoption-agency error recovery is Wave-2 work.
+pub fn parse(input: str) -> dom.Document {
+    let doc = dom.Document.new()
+    let stack = Vec.new<u64>()
+    stack.push(0)
+    let lower = unicode.to_lower_ascii(input)
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        let b = input.byte(i)
+        if b == '<' {
+            if i + 3 < n && input.byte(i + 1) == '!' && input.byte(i + 2) == '-' && input.byte(i + 3) == '-' {
+                let end = lower.find_from("-->", i + 4) ?? u64.MAX
+                let stop = if end == u64.MAX { n } else { end }
+                let data = if stop > i + 4 { input[i + 4..stop].clone() } else { "" }
+                let id = doc.create_comment(data)
+                doc.append_child(stack[stack.len() - 1], id)
+                i = if end == u64.MAX { n } else { end + 3 }
+            } else if i + 1 < n && (input.byte(i + 1) == '!' || input.byte(i + 1) == '?') {
+                let close = lower.find_from(">", i + 1) ?? u64.MAX
+                i = if close == u64.MAX { n } else { close + 1 }
+            } else if i + 1 < n && input.byte(i + 1) == '/' {
+                let close = lower.find_from(">", i + 2) ?? u64.MAX
+                if close == u64.MAX {
+                    i = n
+                } else {
+                    let name = lower[i + 2..close].trim()
+                    let idx: u64 = 0
+                    for k in 0..stack.len() {
+                        let pos = stack.len() - 1 - k
+                        if pos == 0 { break }
+                        if doc.tag_name(stack[pos]) == name {
+                            idx = pos
+                            break
+                        }
+                    }
+                    if idx > 0 {
+                        while stack.len() > idx {
+                            let _p = stack.pop() ?? 0
+                        }
+                    }
+                    i = close + 1
+                }
+            } else {
+                let close = lower.find_from(">", i + 1) ?? u64.MAX
+                if close == u64.MAX {
+                    i = n
+                } else {
+                    let self_close = close > i + 1 && input.byte(close - 1) == '/'
+                    let inner_end = if self_close { close - 1 } else { close }
+                    let inner = input[i + 1..inner_end].trim()
+                    let (tag, attrs) = parse_tag(inner)
+                    let id = doc.create_element(tag.clone())
+                    for a in attrs {
+                        doc.set_attribute(id, a.name, a.value)
+                    }
+                    doc.append_child(stack[stack.len() - 1], id)
+                    if !self_close && !is_void(tag) {
+                        stack.push(id)
+                        if tag == "script" || tag == "style" || tag == "title" || tag == "textarea" {
+                            let needle = "</$tag"
+                            let close_at = lower.find_from(needle, close + 1) ?? u64.MAX
+                            let text_end = if close_at == u64.MAX { n } else { close_at }
+                            let raw = input[close + 1..text_end].clone()
+                            let text = if tag == "title" || tag == "textarea" { decode_entities(raw) } else { raw }
+                            if !text.is_empty() {
+                                let tid = doc.create_text(text)
+                                doc.append_child(id, tid)
+                            }
+                            let _p = stack.pop() ?? 0
+                            if close_at == u64.MAX {
+                                i = n
+                            } else {
+                                let gt = lower.find_from(">", close_at) ?? u64.MAX
+                                i = if gt == u64.MAX { n } else { gt + 1 }
+                            }
+                        } else {
+                            i = close + 1
+                        }
+                    } else {
+                        i = close + 1
+                    }
+                }
+            }
+        } else {
+            let next = lower.find_from("<", i) ?? u64.MAX
+            let end = if next == u64.MAX { n } else { next }
+            let raw = input[i..end].clone()
+            let text = decode_entities(raw)
+            if !text.is_empty() {
+                let id = doc.create_text(text)
+                doc.append_child(stack[stack.len() - 1], id)
+            }
+            i = end
+        }
+    }
+    ensure_structure(mut doc)
+    doc
+}
+
+pub fn is_void(tag: str) -> bool {
+    match tag {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+fn parse_tag(inner: str) -> (str, Vec<dom.Attr>) {
+    let attrs = Vec.new<dom.Attr>()
+    let n = inner.len()
+    let i: u64 = 0
+    while i < n && is_space(inner.byte(i)) { i += 1 }
+    let name_start = i
+    while i < n && !is_space(inner.byte(i)) && inner.byte(i) != '=' && inner.byte(i) != '/' { i += 1 }
+    let tag = unicode.to_lower_ascii(inner[name_start..i])
+    while i < n {
+        while i < n && (is_space(inner.byte(i)) || inner.byte(i) == '/') { i += 1 }
+        if i >= n { break }
+        let a_start = i
+        while i < n && !is_space(inner.byte(i)) && inner.byte(i) != '=' { i += 1 }
+        let aname = unicode.to_lower_ascii(inner[a_start..i])
+        while i < n && is_space(inner.byte(i)) { i += 1 }
+        let value = ""
+        if i < n && inner.byte(i) == '=' {
+            i += 1
+            while i < n && is_space(inner.byte(i)) { i += 1 }
+            if i < n && (inner.byte(i) == '"' || inner.byte(i) == '\'') {
+                let quote = inner.byte(i)
+                i += 1
+                let v_start = i
+                while i < n && inner.byte(i) != quote { i += 1 }
+                value = inner[v_start..i].clone()
+                if i < n { i += 1 }
+            } else {
+                let v_start = i
+                while i < n && !is_space(inner.byte(i)) { i += 1 }
+                value = inner[v_start..i].clone()
+            }
+        }
+        if !aname.is_empty() {
+            attrs.push(dom.Attr { name: aname, value })
+        }
+    }
+    (tag, attrs)
+}
+
+fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0x0C
+}
+
+fn decode_entities(s: str) -> str {
+    let out = s.replace("&lt;", "<")
+    out = out.replace("&gt;", ">")
+    out = out.replace("&quot;", "\"")
+    out = out.replace("&#39;", "'")
+    out = out.replace("&apos;", "'")
+    out = out.replace("&nbsp;", " ")
+    out = out.replace("&amp;", "&")
+    out
+}
+
+fn ensure_structure(mut doc: dom.Document) -> () {
+    let html_id: u64 = 0
+    for c in doc.nodes[0].children {
+        if doc.tag_name(c) == "html" { html_id = c }
+    }
+    if html_id == 0 {
+        let old_kids = doc.children_of(0)
+        html_id = doc.create_element("html")
+        let head = doc.create_element("head")
+        let body = doc.create_element("body")
+        doc.nodes[0].children.clear()
+        doc.append_child(0, html_id)
+        doc.append_child(html_id, head)
+        doc.append_child(html_id, body)
+        for k in old_kids {
+            doc.nodes[k].parent = .Some(body)
+            doc.nodes[body].children.push(k)
+        }
+    } else {
+        let head_id: u64 = 0
+        let body_id: u64 = 0
+        for c in doc.nodes[html_id].children {
+            let t = doc.tag_name(c)
+            if t == "head" { head_id = c }
+            if t == "body" { body_id = c }
+        }
+        if head_id == 0 {
+            head_id = doc.create_element("head")
+            doc.nodes[head_id].parent = .Some(html_id)
+            let moved = doc.children_of(html_id)
+            doc.nodes[html_id].children.clear()
+            doc.nodes[html_id].children.push(head_id)
+            for k in moved {
+                if doc.tag_name(k) != "head" {
+                    doc.nodes[html_id].children.push(k)
+                }
+            }
+        }
+        if body_id == 0 {
+            body_id = doc.create_element("body")
+            doc.append_child(html_id, body_id)
+        }
+    }
+}
+
+pub fn document_title(doc: dom.Document) -> str {
+    for id in doc.find_by_tag("title") {
+        let t = doc.text_content(id).trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}

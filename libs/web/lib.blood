@@ -1,0 +1,74 @@
+namespace web
+
+/// A loaded page: DOM, stylesheet, layout tree, display list and JS engine state.
+/// This is the Redfox equivalent of Ladybird's `Web::Page` + active `DOM::Document`.
+pub struct Page {
+    pub url: str,
+    pub title: str,
+    pub document: dom.Document,
+    pub sheet: css.StyleSheet,
+    pub root: layout.LayoutBox,
+    pub display_list: paint.DisplayList,
+    pub js: js.Engine,
+    pub width: u64,
+    pub height: u64,
+    pub scripts_run: u64,
+}
+
+/// Collects all `<style>` elements into one stylesheet.
+pub fn collect_styles(doc: dom.Document) -> css.StyleSheet {
+    let sheet = css.StyleSheet { rules: [] }
+    for id in doc.find_by_tag("style") {
+        let source = doc.text_content(id)
+        let part = css.parse(source)
+        for r in part.rules {
+            sheet.rules.push(r.clone())
+        }
+    }
+    sheet
+}
+
+/// Parses HTML, runs inline scripts, computes styles, lays out and records paint ops.
+pub fn load_html(url_text: str, source: str, width: u64, height: u64) -> Page {
+    let document = html.parse(source)
+    let title = html.document_title(document)
+    let sheet = collect_styles(document)
+    let engine = js.Engine.new()
+    let scripts_run: u64 = 0
+    for id in document.find_by_tag("script") {
+        let ext = document.attribute(id, "src") ?? ""
+        if ext.is_empty() {
+            let code = document.text_content(id)
+            if !code.trim().is_empty() {
+                let _res = try { engine.run(code)? } catch { js.Error.Syntax { .. } => js.Value.Undefined, js.Error.Runtime { .. } => js.Value.Undefined, js.Error.Unsupported { .. } => js.Value.Undefined }
+                scripts_run += 1
+            }
+        }
+    }
+    let root = layout.build(document, sheet, width, height)
+    let display_list = paint.record(root, width, height)
+    Page { url: url_text.clone(), title, document, sheet, root, display_list, js: engine, width, height, scripts_run }
+}
+
+/// Recomputes styles, layout and paint ops after a DOM or script mutation.
+pub fn relayout(mut p: Page) {
+    p.title = html.document_title(p.document)
+    p.sheet = collect_styles(p.document)
+    p.root = layout.build(p.document, p.sheet, p.width, p.height)
+    p.display_list = paint.record(p.root, p.width, p.height)
+}
+
+/// Runs a script in the page's JS engine and relayouts.
+pub fn Page.run_script(mut p: Page, code: str) -> js.Value fails { js.Error } {
+    let value = p.js.run(code)?
+    p.scripts_run += 1
+    relayout(mut p)
+    value
+}
+
+/// Rasterizes the page's display list into a fresh white canvas.
+pub fn render_page(p: Page) -> gfx.Bitmap {
+    let bmp = gfx.Bitmap.new(p.width, p.height, core.Color.white())
+    paint.rasterize(p.display_list, mut bmp)
+    bmp
+}

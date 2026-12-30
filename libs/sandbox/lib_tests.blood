@@ -1,0 +1,36 @@
+namespace sandbox
+
+test "webcontent is locked down without network" {
+    let p = policy_for(core.Role.WebContent)
+    assert p.is_sandboxed()
+    assert p.lockdown
+    assert !p.network
+    assert p.jit
+    assert p.paths.is_empty()
+    let plan = prepare_launch(p)
+    assert plan.executable == "redfox-render"
+    assert plan.env[0] == "REDFOX_SANDBOX=lockdown"
+}
+
+test "requestserver has network and no jit" {
+    let p = policy_for(core.Role.RequestServer)
+    assert p.is_sandboxed()
+    assert p.network
+    assert !p.jit
+    assert !p.lockdown
+    assert p.describe().contains("network=true")
+}
+
+test "image decoder is locked down without jit or network" {
+    let p = policy_for(core.Role.ImageDecoder)
+    assert p.lockdown
+    assert !p.network
+    assert !p.jit
+    let plan = prepare_launch(p)
+    assert plan.executable == "redfox-image"
+}
+
+test "ui and hub are not sandboxed" {
+    assert !policy_for(core.Role.Ui).is_sandboxed()
+    assert !policy_for(core.Role.Hub).is_sandboxed()
+}

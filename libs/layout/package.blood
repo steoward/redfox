@@ -1,0 +1,5 @@
+Package {
+    name: "layout"
+    version: "0.1.0"
+    deps: [Dep { name: "core" }, Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "gfx" }, Dep { name: "unicode" }]
+}

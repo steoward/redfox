@@ -1,0 +1,14 @@
+Package {
+    name: "web"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "core" },
+        Dep { name: "dom" },
+        Dep { name: "html" },
+        Dep { name: "css" },
+        Dep { name: "layout" },
+        Dep { name: "paint" },
+        Dep { name: "js" },
+        Dep { name: "gfx" },
+    ]
+}

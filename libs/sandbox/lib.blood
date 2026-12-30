@@ -1,0 +1,48 @@
+namespace sandbox
+
+/// Per-helper confinement policy, mirroring Ladybird's `Sandbox::Policy` per service.
+@derive(Eq, Show)
+pub struct Policy {
+    pub role: core.Role,
+    pub lockdown: bool,
+    pub network: bool,
+    pub jit: bool,
+    pub paths: Vec<str>,
+    pub system_services: Vec<str>,
+}
+
+pub fn policy_for(role: core.Role) -> Policy {
+    match role {
+        .Ui => Policy { role, lockdown: false, network: false, jit: false, paths: ["home"].to_vec(), system_services: ["window-system"].to_vec() },
+        .Hub => Policy { role, lockdown: false, network: false, jit: false, paths: ["home"].to_vec(), system_services: ["window-system", "fs-broker"].to_vec() },
+        .Compositor => Policy { role, lockdown: false, network: false, jit: true, paths: [], system_services: ["gpu", "fonts", "shared-surfaces"].to_vec() },
+        .WebContent => Policy { role, lockdown: true, network: false, jit: true, paths: [], system_services: ["fonts", "shared-surfaces", "jit"].to_vec() },
+        .RequestServer => Policy { role, lockdown: false, network: true, jit: false, paths: ["cache"].to_vec(), system_services: ["dns", "shared-surfaces"].to_vec() },
+        .ImageDecoder => Policy { role, lockdown: true, network: false, jit: false, paths: [], system_services: ["shared-surfaces"].to_vec() },
+        .MediaServer => Policy { role, lockdown: false, network: false, jit: false, paths: [], system_services: ["audio", "video", "shared-surfaces"].to_vec() },
+        .AudioServer => Policy { role, lockdown: false, network: false, jit: false, paths: [], system_services: ["audio"].to_vec() },
+        .WebDriver => Policy { role, lockdown: false, network: true, jit: false, paths: ["home"].to_vec(), system_services: ["dns"].to_vec() },
+    }
+}
+
+pub fn Policy.is_sandboxed(p: Policy) -> bool {
+    p.role != core.Role.Ui && p.role != core.Role.Hub
+}
+
+pub fn Policy.describe(p: Policy) -> str {
+    "role=${p.role.name()} lockdown=${p.lockdown} network=${p.network} jit=${p.jit} paths=${p.paths.len()} services=${p.system_services.len()}"
+}
+
+/// What the Hub passes to process spawning on a platform that confines from outside.
+@derive(Eq, Show)
+pub struct LaunchPlan {
+    pub executable: str,
+    pub args: Vec<str>,
+    pub env: Vec<str>,
+}
+
+pub fn prepare_launch(p: Policy) -> LaunchPlan {
+    let args = ["--role", p.role.name(), "--sandbox"].to_vec()
+    let env = if p.lockdown { ["REDFOX_SANDBOX=lockdown"].to_vec() } else { ["REDFOX_SANDBOX=limited"].to_vec() }
+    LaunchPlan { executable: p.role.executable(), args, env }
+}

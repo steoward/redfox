@@ -1,0 +1,103 @@
+namespace paint
+
+/// Painting commands recorded from a layout tree and replayed by the rasterizer or
+/// sent to the compositor. Coordinates are page pixels.
+@derive(Eq, Show)
+pub enum PaintOp {
+    FillRect { rect: core.Rect, color: core.Color },
+    Border { rect: core.Rect, width: i64, color: core.Color },
+    Text { x: i64, y: i64, text: str, color: core.Color, font_size: i64 },
+}
+
+@derive(Eq, Show)
+pub struct DisplayList {
+    pub width: u64,
+    pub height: u64,
+    pub ops: Vec<PaintOp>,
+}
+
+const DIGITS: str = "0123456789abcdef"
+
+fn hex2(b: u8) -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_byte(DIGITS.byte((b >> 4).to_u64()))
+    s.push_byte(DIGITS.byte((b & 15).to_u64()))
+    s.to_str() ?? "00"
+}
+
+pub fn color_hex(c: core.Color) -> str {
+    "#${hex2(c.r)}${hex2(c.g)}${hex2(c.b)}"
+}
+
+/// Walks the layout tree in paint order: background, border, then text and children.
+pub fn record(root: layout.LayoutBox, viewport_width: u64, viewport_height: u64) -> DisplayList {
+    let ops = Vec.new<PaintOp>()
+    let canvas_bg = root.style.background
+    if canvas_bg.a == 0 {
+        let found = false
+        for c in root.children {
+            if !found && c.style.background.a > 0 {
+                canvas_bg = c.style.background
+                found = true
+            }
+        }
+    }
+    if canvas_bg.a > 0 {
+        ops.push(PaintOp.FillRect { rect: core.Rect.new(0, 0, viewport_width.to_i64(), viewport_height.to_i64()), color: canvas_bg })
+    }
+    record_box(root, mut ops)
+    DisplayList { width: viewport_width, height: viewport_height, ops }
+}
+
+fn record_box(b: layout.LayoutBox, mut ops: Vec<PaintOp>) {
+    if b.style.background.a > 0 && b.kind != layout.BoxKind.Text {
+        ops.push(PaintOp.FillRect { rect: b.rect, color: b.style.background })
+    }
+    if b.style.border_width > 0 {
+        ops.push(PaintOp.Border { rect: b.rect, width: b.style.border_width, color: b.style.border_color })
+    }
+    if b.kind == layout.BoxKind.Text {
+        if !b.text.is_empty() {
+            ops.push(PaintOp.Text { x: b.rect.x, y: b.rect.y, text: b.text.clone(), color: b.style.color, font_size: b.style.font_size })
+        }
+        return
+    }
+    for c in b.children {
+        record_box(c, mut ops)
+    }
+}
+
+pub fn op_count(list: DisplayList) -> u64 {
+    list.ops.len()
+}
+
+/// Rasterizes the display list onto a white canvas (or the supplied bitmap).
+pub fn rasterize(list: DisplayList, mut bitmap: gfx.Bitmap) {
+    bitmap.clear(core.Color.white())
+    apply_ops(mut bitmap, list, 0)
+}
+
+/// Rasterizes a single layer with a vertical scroll offset.
+pub fn apply_ops(mut bitmap: gfx.Bitmap, list: DisplayList, scroll_y: i64) {
+    for op in list.ops {
+        match op {
+            .FillRect { rect, color } => bitmap.fill_rect(rect.offset(0, -scroll_y), color),
+            .Border { rect, width, color } => bitmap.stroke_rect(rect.offset(0, -scroll_y), width, color),
+            .Text { x, y, text, color, font_size } => gfx.draw_text(mut bitmap, x, y - scroll_y, text, color, font_size),
+        }
+    }
+}
+
+/// Human-readable display list used by `redfox dump`.
+pub fn describe(list: DisplayList) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("canvas ${list.width}x${list.height}\n")
+    for op in list.ops {
+        match op {
+            .FillRect { rect, color } => out.push_str("fill ${color_hex(color)} ${rect.x},${rect.y} ${rect.width}x${rect.height}\n"),
+            .Border { rect, width, color } => out.push_str("border ${color_hex(color)} w=${width} ${rect.x},${rect.y} ${rect.width}x${rect.height}\n"),
+            .Text { x, y, text, color, font_size } => out.push_str("text \"$text\" ${color_hex(color)} ${font_size}px at ${x},${y}\n"),
+        }
+    }
+    out.to_str() ?? ""
+}

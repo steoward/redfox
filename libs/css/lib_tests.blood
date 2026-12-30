@@ -1,0 +1,82 @@
+namespace css
+
+fn sample_doc() -> dom.Document {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append_child(0, html)
+    let body = d.create_element("body")
+    d.append_child(html, body)
+    let div = d.create_element("div")
+    d.set_attribute(div, "class", "box")
+    d.set_attribute(div, "id", "main")
+    d.append_child(body, div)
+    let p = d.create_element("p")
+    d.set_attribute(p, "class", "note")
+    d.append_child(div, p)
+    d
+}
+
+test "parse rules, comments and selector lists" {
+    let sheet = parse("/* c */ h1, .hero { color: #f00; margin: 4px 8px; } p { display: none !important; }")
+    assert rule_count(sheet) == 3
+    assert sheet.rules[0].selector == "h1"
+    assert sheet.rules[1].selector == ".hero"
+    assert sheet.rules[1].declarations.len() == 2
+    assert sheet.rules[2].declarations[0].important
+}
+
+test "colors" {
+    assert (parse_color("red") ?? core.Color.black()) == core.Color.rgb(255, 0, 0)
+    assert (parse_color("#0f8") ?? core.Color.black()) == core.Color.rgb(0, 255, 136)
+    assert (parse_color("#102030") ?? core.Color.black()) == core.Color.rgb(16, 32, 48)
+    assert (parse_color("rgb(1, 2, 3)") ?? core.Color.black()) == core.Color.rgb(1, 2, 3)
+    assert parse_color("nope").is_none()
+}
+
+test "cascade, specificity and inheritance" {
+    let d = sample_doc()
+    let sheet = parse("div { color: blue; background: #eee; padding: 10px; } .box { color: red; margin: 2px 4px; } #main { color: green; } p { font-size: 20px; } .note { color: inherit; }")
+    let html = d.find_by_tag("html")[0]
+    let body = d.find_by_tag("body")[0]
+    let div = d.find_by_id("main") ?? 0
+    let p = d.find_by_tag("p")[0]
+    let ds = compute(sheet, d, div)
+    assert ds.color == core.Color.rgb(0, 128, 0)
+    assert ds.background == core.Color.rgb(238, 238, 238)
+    assert ds.padding_top == 10
+    assert ds.margin_top == 2
+    assert ds.margin_right == 4
+    assert ds.margin_left == 4
+    assert ds.display == Display.Block
+    let ps = compute(sheet, d, p)
+    assert ps.color == core.Color.rgb(0, 128, 0)
+    assert ps.font_size == 20
+    assert ps.display == Display.Block
+    let bs = compute(sheet, d, body)
+    assert bs.display == Display.Block
+    assert bs.font_size == 16
+    let hs = compute(sheet, d, html)
+    assert hs.color == core.Color.rgb(0, 0, 0)
+}
+
+test "important wins and display none hides" {
+    let d = sample_doc()
+    let sheet = parse("p { display: none !important; } .note { display: block; color: red; } div { border: 2px solid #00f; }")
+    let p = d.find_by_tag("p")[0]
+    let ps = compute(sheet, d, p)
+    assert ps.display == Display.None
+    let div = d.find_by_id("main") ?? 0
+    let ds = compute(sheet, d, div)
+    assert ds.border_width == 2
+    assert ds.border_color == core.Color.rgb(0, 0, 255)
+}
+
+test "descendant selector and default display" {
+    let d = sample_doc()
+    let sheet = parse("div p { color: red; } span { color: blue; }")
+    let p = d.find_by_tag("p")[0]
+    assert compute(sheet, d, p).color == core.Color.rgb(255, 0, 0)
+    assert default_display("span") == Display.Inline
+    assert default_display("style") == Display.None
+    assert default_display("div") == Display.Block
+}

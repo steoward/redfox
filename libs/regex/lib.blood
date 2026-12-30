@@ -1,0 +1,45 @@
+namespace regex
+
+@derive(Eq, Show)
+pub enum Error {
+    Unsupported { pattern: str },
+    Malformed { at: u64 },
+}
+
+@derive(Eq, Show)
+pub struct Regex {
+    pub pattern: str,
+    pub anchored_start: bool,
+    pub anchored_end: bool,
+    pub literal: str,
+}
+
+/// Compiles a regular expression. The skeleton supports literal patterns with optional
+/// ^ and $ anchors; metacharacters fail Unsupported until the full engine lands.
+pub fn compile(pattern: str) -> Regex fails { Error } {
+    let p = pattern.clone()
+    let start = p.starts_with("^")
+    let end = p.ends_with("$") && p.len() >= if start { 2 } else { 1 }
+    let lo: u64 = if start { 1 } else { 0 }
+    let hi: u64 = if end { p.len() - 1 } else { p.len() }
+    let literal = if hi >= lo { p[lo..hi].clone() } else { "" }
+    for i in 0..literal.len() {
+        let b = literal.byte(i)
+        let meta = b == '.' || b == '*' || b == '+' || b == '?' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '|' || b == '\\'
+        if meta { fail .Unsupported { pattern: pattern.clone() } }
+    }
+    Regex { pattern: p, anchored_start: start, anchored_end: end, literal }
+}
+
+pub fn is_match(r: Regex, text: str) -> bool {
+    if r.anchored_start && r.anchored_end {
+        return text == r.literal
+    }
+    if r.anchored_start {
+        return text.starts_with(r.literal)
+    }
+    if r.anchored_end {
+        return text.ends_with(r.literal)
+    }
+    text.contains(r.literal)
+}

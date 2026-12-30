@@ -1,0 +1,30 @@
+namespace web
+
+const PAGE: str = "<html><head><title>Demo</title><style>body { background: #f4f1ea; } h1 { color: #b03030; font-size: 21px; }</style></head><body><h1>Redfox</h1><p>Hello from Blood</p><script>console.log(\"boot\", 1 + 1);</script></body></html>"
+
+test "loads html css and js into a page" {
+    let page = load_html("https://example.test/", PAGE, 320, 200)
+    assert page.title == "Demo"
+    assert page.scripts_run == 1
+    assert page.js.output.len() == 1
+    assert page.js.output[0] == "boot 2"
+    assert page.sheet.rules.len() == 2
+    assert page.display_list.ops.len() >= 3
+    assert layout.count_boxes(page.root) >= 5
+    let bmp = render_page(page)
+    assert bmp.pixel(0, 0) == core.Color.rgb(176, 48, 48)
+    assert bmp.pixel(300, 150) == core.Color.rgb(244, 241, 234)
+}
+
+test "run_script and relayout after dom mutation" {
+    let page = load_html("about:test", "<html><body><p>one</p></body></html>", 200, 100)
+    let before = layout.count_boxes(page.root)
+    let pid = page.document.find_by_tag("p")[0]
+    let extra = page.document.create_text(" two")
+    page.document.append_child(pid, extra)
+    let _v = page.run_script("let x = 1; x + 1")?
+    assert page.scripts_run == 1
+    assert page.js.last_value == js.Value.Number(2.0)
+    assert layout.count_text_boxes(page.root) == 2
+    assert layout.count_boxes(page.root) >= before
+}

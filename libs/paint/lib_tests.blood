@@ -1,0 +1,54 @@
+namespace paint
+
+fn page() -> (dom.Document, css.StyleSheet) {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append_child(0, html)
+    let body = d.create_element("body")
+    d.append_child(html, body)
+    let div = d.create_element("div")
+    d.set_attribute(div, "id", "card")
+    d.append_child(body, div)
+    let p = d.create_element("p")
+    d.append_child(div, p)
+    let t = d.create_text("Hi")
+    d.append_child(p, t)
+    let sheet = css.parse("body { margin: 0; } #card { width: 100px; height: 60px; background: #336699; border: 2px solid #000; } p { margin: 8px; font-size: 14px; color: #fff; }")
+    (d, sheet)
+}
+
+test "records background border and text ops" {
+    let (d, sheet) = page()
+    let root = layout.build(d, sheet, 200, 120)
+    let list = record(root, 200, 120)
+    assert list.width == 200
+    assert list.height == 120
+    let fills: u64 = 0
+    let borders: u64 = 0
+    let texts: u64 = 0
+    for op in list.ops {
+        match op {
+            .FillRect { .. } => fills += 1,
+            .Border { .. } => borders += 1,
+            .Text { .. } => texts += 1,
+        }
+    }
+    assert fills == 1
+    assert borders == 1
+    assert texts == 1
+    assert describe(list).contains("text \"Hi\"")
+    assert describe(list).contains("#336699")
+}
+
+test "rasterizes to bitmap pixels" {
+    let (d, sheet) = page()
+    let root = layout.build(d, sheet, 200, 120)
+    let list = record(root, 200, 120)
+    let bmp = gfx.Bitmap.new(200, 120, core.Color.white())
+    rasterize(list, mut bmp)
+    assert bmp.pixel(5, 5) == core.Color.rgb(51, 102, 153)
+    assert bmp.pixel(0, 0) == core.Color.rgb(0, 0, 0)
+    assert bmp.pixel(1, 1) == core.Color.rgb(0, 0, 0)
+    assert bmp.pixel(150, 100) == core.Color.white()
+    assert bmp.pixel(10, 10) == core.Color.white()
+}

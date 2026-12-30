@@ -1,0 +1,20 @@
+namespace crypto
+
+test "sha256 NIST vectors" {
+    let empty: [u8; 0] = b""
+    assert hex(sha256(empty)) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert hex(sha256(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hex(sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "hmac-sha256 RFC 4231 case 2" {
+    let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?")
+    assert hex(mac) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+}
+
+test "constant time compare and hex" {
+    assert constant_time_eq(b"abc", b"abc")
+    assert !constant_time_eq(b"abc", b"abd")
+    assert !constant_time_eq(b"abc", b"ab")
+    assert hex(b"\x00\x0f\xff") == "000fff"
+}

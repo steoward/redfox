@@ -1,0 +1,42 @@
+namespace image
+
+test "sniff magic bytes" {
+    assert sniff(b"\x89PNG\r\n\x1a\n") == Format.Png
+    assert sniff(b"\xff\xd8\xff\xe0") == Format.Jpeg
+    assert sniff(b"GIF89a") == Format.Gif
+    assert sniff(b"BM\x00\x00") == Format.Bmp
+    assert sniff(b"RIFF\x00\x00\x00\x00WEBP") == Format.Webp
+    assert sniff(b"hello") == Format.Unknown
+}
+
+test "png dimensions from IHDR" {
+    let png: [u8; 24] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x80]
+    let dims = png_dimensions(png) ?? core.Size { width: 0, height: 0 }
+    assert dims.width == 256
+    assert dims.height == 128
+}
+
+test "bmp round-trip through gfx" {
+    let b = gfx.Bitmap.new(4, 3, core.Color.white())
+    let red = core.Color.rgb(255, 0, 0)
+    b.fill_rect(core.Rect.new(1, 1, 2, 1), red)
+    let encoded = gfx.encode_bmp(b)
+    let decoded = decode(encoded)?
+    assert decoded.width == 4
+    assert decoded.height == 3
+    assert decoded.rgba.len() == 48
+    let idx = (1 * 4 + 1) * 4
+    assert decoded.rgba[idx] == 255
+    assert decoded.rgba[idx + 1] == 0
+    assert decoded.rgba[idx + 2] == 0
+    let idx2 = (0 * 4 + 0) * 4
+    assert decoded.rgba[idx2] == 255
+    assert decoded.rgba[idx2 + 1] == 255
+    assert decoded.rgba[idx2 + 2] == 255
+}
+
+test "unsupported codecs fail cleanly" {
+    let png_header: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+    let unsupported = try { let _ = decode(png_header)?; false } catch { Error.Unsupported { format } => format == "png", Error.Malformed { .. } => false, Error.TooLarge => false }
+    assert unsupported
+}

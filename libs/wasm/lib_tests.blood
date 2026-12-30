@@ -1,0 +1,22 @@
+namespace wasm
+
+test "minimal module has version 1 and no sections" {
+    let bytes: [u8; 8] = b"\x00asm\x01\x00\x00\x00"
+    let m = decode(bytes)?
+    assert m.version == 1
+    assert m.sections.is_empty()
+}
+
+test "custom section is scanned" {
+    let bytes: [u8; 14] = b"\x00asm\x01\x00\x00\x00\x00\x04\x01\x02\x03\x04"
+    let m = decode(bytes)?
+    assert m.sections.len() == 1
+    assert m.sections[0] == SectionKind.Custom
+}
+
+test "bad magic fails" {
+    let bad = try { let _ = decode(b"nope")?; false } catch { Error.BadMagic => false, Error.UnsupportedVersion { .. } => false, Error.Truncated => true, Error.Malformed { .. } => false }
+    assert bad
+    let wrong = try { let _ = decode(b"\x00asm\x02\x00\x00\x00")?; false } catch { Error.BadMagic => false, Error.UnsupportedVersion { version } => version == 2, Error.Truncated => false, Error.Malformed { .. } => false }
+    assert wrong
+}

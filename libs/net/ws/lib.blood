@@ -1,0 +1,103 @@
+namespace net.ws
+
+@derive(Copy, Eq, Show)
+pub enum Opcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+    Unknown { code: u8 },
+}
+
+@derive(Eq, Show)
+pub struct Frame {
+    pub fin: bool,
+    pub opcode: Opcode,
+    pub payload: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    Truncated,
+    Unsupported { what: str },
+    Malformed { what: str },
+    Handshake { reason: str },
+}
+
+fn opcode_from(code: u8) -> Opcode {
+    match code {
+        0 => Opcode.Continuation,
+        1 => Opcode.Text,
+        2 => Opcode.Binary,
+        8 => Opcode.Close,
+        9 => Opcode.Ping,
+        10 => Opcode.Pong,
+        _ => Opcode.Unknown { code },
+    }
+}
+
+fn opcode_code(op: Opcode) -> u8 {
+    match op {
+        .Continuation => 0,
+        .Text => 1,
+        .Binary => 2,
+        .Close => 8,
+        .Ping => 9,
+        .Pong => 10,
+        .Unknown { code } => code,
+    }
+}
+
+/// Encodes an unmasked (server-to-client) frame. Payloads over 65535 bytes are refused
+/// until the 64-bit length path lands.
+pub fn encode_frame(f: Frame) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let b0 = (if f.fin { 0x80 } else { 0x00 }) | opcode_code(f.opcode)
+    out.push_byte(b0)
+    let len = f.payload.len()
+    if len < 126 {
+        out.push_byte(len.to_u8())
+    } else if len <= 65535 {
+        out.push_byte(126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        fail .Unsupported { what: "64-bit payload length" }
+    }
+    out.push_bytes(f.payload.view_of())
+    out.into_vec()
+}
+
+/// Decodes a single frame. Masked client frames are unmasked; fragmented payloads are
+/// returned per frame (reassembly is the consumer's job).
+pub fn decode_frame(bytes: [u8]) -> Frame fails { Error } {
+    if bytes.len() < 2 { fail .Truncated }
+    let fin = (bytes[0] & 0x80) != 0
+    let opcode = opcode_from(bytes[0] & 0x0F)
+    let masked = (bytes[1] & 0x80) != 0
+    let base_len = (bytes[1] & 0x7F).to_u64()
+    let len: u64 = if base_len < 126 {
+        base_len
+    } else if base_len == 126 {
+        if bytes.len() < 4 { fail .Truncated }
+        (bytes[2].to_u64() << 8) | bytes[3].to_u64()
+    } else {
+        fail .Unsupported { what: "64-bit payload length" }
+    }
+    let mask_start = if base_len == 126 { 4 } else { 2 }
+    let payload_start = if masked { mask_start + 4 } else { mask_start }
+    if payload_start + len > bytes.len() { fail .Truncated }
+    let payload = Vec.with_capacity<u8>(len)
+    for j in 0..len {
+        let raw = bytes[payload_start + j]
+        let b = if masked { raw ^ bytes[mask_start + (j % 4)] } else { raw }
+        payload.push(b)
+    }
+    Frame { fin, opcode, payload }
+}
+
+/// A Sec-WebSocket-Key is 16 random bytes in base64: 24 characters ending in "==".
+pub fn validate_handshake_key(key: str) -> bool {
+    key.len() == 24 && key.ends_with("==")
+}

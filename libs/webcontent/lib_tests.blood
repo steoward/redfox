@@ -1,0 +1,35 @@
+namespace webcontent
+
+test "navigates to a data url and renders through compositor" {
+    provide { std.sys.Host } {
+        let s = Session.new(320, 200)
+        let page = s.navigate("data:text/html,<style>body{background:%23112233}</style><h1>Hi</h1>", 320, 200)?
+        assert s.pages_loaded == 1
+        assert page.document.find_by_tag("h1").len() == 1
+        assert layout.count_boxes(page.root) >= 4
+        let bmp = s.render(page)
+        assert bmp.pixel(300, 150) == core.Color.rgb(17, 34, 51)
+        assert bmp.pixel(0, 0) == core.Color.rgb(0, 0, 0)
+    }
+}
+
+test "http errors and invalid urls surface as failures" {
+    provide { std.sys.Host } {
+        let s = Session.new(100, 100)
+        let not_found = try { let _ = s.navigate("about:nope", 100, 100)?; false } catch { Error.Http { status } => status == 404, Error.Fetch { .. } => false }
+        assert not_found
+        let invalid = try { let _ = s.navigate("not a url", 100, 100)?; false } catch { Error.Http { .. } => false, Error.Fetch { .. } => true }
+        assert invalid
+    }
+}
+
+test "image decoder service is reachable from webcontent" {
+    provide { std.sys.Host } {
+        let s = Session.new(64, 64)
+        let bmp = gfx.Bitmap.new(2, 2, core.Color.rgb(1, 2, 3))
+        let resp = s.decode_image(5, gfx.encode_bmp(bmp))
+        assert resp.id == 5
+        assert resp.image is .Some(_)
+        assert s.decoder.decoded == 1
+    }
+}

@@ -1,0 +1,237 @@
+namespace net.http
+
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct Request {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct Response {
+    pub status: u64,
+    pub reason: str,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    Malformed { what: str },
+    Unsupported { what: str },
+}
+
+pub fn status_text(code: u64) -> str {
+    match code {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Unknown",
+    }
+}
+
+pub fn Request.new(method: str, target: str) -> Request {
+    Request { method: unicode.to_upper_ascii(method), url: target.clone(), headers: [], body: [] }
+}
+
+pub fn Request.with_header(mut r: Request, name: str, value: str) {
+    for i in 0..r.headers.len() {
+        if unicode.to_lower_ascii(r.headers[i].name) == unicode.to_lower_ascii(name) {
+            r.headers[i].value = value.clone()
+            return
+        }
+    }
+    r.headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    let wanted = unicode.to_lower_ascii(name)
+    for h in r.headers {
+        if unicode.to_lower_ascii(h.name) == wanted { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+fn header_value(headers: Vec<Header>, name: str) -> Option<str> {
+    let wanted = unicode.to_lower_ascii(name)
+    for h in headers {
+        if unicode.to_lower_ascii(h.name) == wanted { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+pub fn Response.header(resp: Response, name: str) -> Option<str> {
+    header_value(resp.headers, name)
+}
+
+pub fn Response.text(resp: Response) -> str {
+    std.text.from_utf8_lossy(resp.body.view_of())
+}
+
+pub fn Response.location(resp: Response) -> Option<str> {
+    resp.header("location")
+}
+
+pub fn Response.is_redirect(resp: Response) -> bool {
+    if resp.location().is_none() { return false }
+    match resp.status {
+        301 | 302 | 303 | 307 | 308 => true,
+        _ => false,
+    }
+}
+
+/// Serializes an HTTP/1.1 request. Adds Host from the URL when missing.
+pub fn Request.serialize(r: Request) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r.method)
+    out.push_byte(' ')
+    let parsed = try { url.parse(r.url)? }
+    let target = ""
+    let host = ""
+    match parsed {
+        .Ok(u) => {
+            if u.scheme == "http" || u.scheme == "https" {
+                let p = std.bytes.Bytes.new()
+                let path = if u.path.is_empty() { "/" } else { u.path.clone() }
+                p.push_str(path)
+                if !u.query.is_empty() {
+                    p.push_byte('?')
+                    p.push_str(u.query)
+                }
+                target = p.to_str() ?? "/"
+            } else {
+                target = r.url.clone()
+            }
+            host = url.host_port(u)
+        },
+        .Err(_) => {
+            target = r.url.clone()
+        },
+    }
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\n")
+    let has_host = r.header("host").is_some()
+    if !has_host && !host.is_empty() {
+        out.push_str("Host: ")
+        out.push_str(host)
+        out.push_str("\r\n")
+    }
+    for h in r.headers {
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    if r.body.len() > 0 && r.header("content-length").is_none() {
+        out.push_str("Content-Length: ")
+        out.push_u64(r.body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(r.body.view_of())
+    out.into_vec()
+}
+
+fn find_header_end(bytes: [u8]) -> u64 {
+    if bytes.len() < 4 { return u64.MAX }
+    for i in 0..(bytes.len() - 3) {
+        if bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 { return i }
+    }
+    u64.MAX
+}
+
+fn parse_header_lines(lines: Vec<str>, start: u64) -> Vec<Header> {
+    let headers = Vec.new<Header>()
+    for i in start..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? u64.MAX
+        if colon == u64.MAX { continue }
+        let name = line[0..colon].trim()
+        let value = line[colon + 1..].trim()
+        if !name.is_empty() {
+            headers.push(Header { name: name.clone(), value: value.clone() })
+        }
+    }
+    headers
+}
+
+/// Parses an HTTP/1.x response (headers + body; chunked bodies are not decoded yet).
+pub fn parse_response(bytes: [u8]) -> Response fails { Error } {
+    let head_end = find_header_end(bytes)
+    if head_end == u64.MAX { fail .Malformed { what: "missing header terminator" } }
+    let head = std.text.from_utf8_lossy(bytes[0..head_end])
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { fail .Malformed { what: "empty response" } }
+    let status_line = lines[0].trim()
+    let parts = status_line.split(" ")
+    if parts.len() < 2 { fail .Malformed { what: "bad status line" } }
+    if !parts[0].starts_with("HTTP/") { fail .Malformed { what: "bad protocol" } }
+    let status = std.num.parse_u64(parts[1]) ?? 0
+    if status < 100 || status > 599 { fail .Malformed { what: "bad status code" } }
+    let reason = if parts.len() > 2 {
+        let out = std.bytes.Bytes.new()
+        for i in 2..parts.len() {
+            if i > 2 { out.push_byte(' ') }
+            out.push_str(parts[i])
+        }
+        out.to_str() ?? ""
+    } else {
+        status_text(status)
+    }
+    let headers = parse_header_lines(lines, 1)
+    let body_start = head_end + 4
+    let body = Vec.new<u8>()
+    if body_start < bytes.len() {
+        for i in body_start..bytes.len() {
+            body.push(bytes[i])
+        }
+    }
+    Response { status, reason, headers, body }
+}
+
+/// Parses an HTTP/1.x request (used by the RequestServer unit tests and loopback harness).
+pub fn parse_request(bytes: [u8]) -> Request fails { Error } {
+    let head_end = find_header_end(bytes)
+    if head_end == u64.MAX { fail .Malformed { what: "missing header terminator" } }
+    let head = std.text.from_utf8_lossy(bytes[0..head_end])
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { fail .Malformed { what: "empty request" } }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 3 { fail .Malformed { what: "bad request line" } }
+    let headers = parse_header_lines(lines, 1)
+    let body = Vec.new<u8>()
+    let body_start = head_end + 4
+    if body_start < bytes.len() {
+        for i in body_start..bytes.len() {
+            body.push(bytes[i])
+        }
+    }
+    let host = header_value(headers, "host") ?? ""
+    let target = if host.is_empty() { parts[1].clone() } else { "http://$host${parts[1]}" }
+    Request { method: unicode.to_upper_ascii(parts[0]), url: target, headers, body }
+}

@@ -1,0 +1,131 @@
+namespace unicode
+
+/// Appends one Unicode scalar value to a byte buffer as UTF-8.
+pub fn encode_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1
+    }
+    n
+}
+
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if c > 0xFFFF { n += 2 } else { n += 1 }
+    }
+    n
+}
+
+pub fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+pub fn is_whitespace(c: u32) -> bool {
+    c == ' ' || (c >= 9 && c <= 13) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+pub fn is_digit(c: u32) -> bool {
+    c >= '0' && c <= '9'
+}
+
+pub fn is_ascii_alpha(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn is_alphabetic(c: u32) -> bool {
+    if is_ascii_alpha(c) { return true }
+    if c >= 0xC0 && c <= 0xFF && c != 0xD7 && c != 0xF7 { return true }
+    if c >= 0x100 && c <= 0x17F { return true }
+    if c >= 0x391 && c <= 0x3C9 { return true }
+    if c >= 0x410 && c <= 0x44F { return true }
+    if c >= 0x621 && c <= 0x64A { return true }
+    false
+}
+
+pub fn is_alphanumeric(c: u32) -> bool {
+    is_digit(c) || is_alphabetic(c)
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in s.chars() {
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte((c + 32).to_u8())
+        } else {
+            encode_codepoint(mut out, c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn to_upper_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in s.chars() {
+        if c >= 'a' && c <= 'z' {
+            out.push_byte((c - 32).to_u8())
+        } else {
+            encode_codepoint(mut out, c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Case folding used by CSS selectors and HTML tag matching (ASCII-complete; full
+/// Unicode tables are a Wave-2 task).
+pub fn case_fold(s: str) -> str {
+    to_lower_ascii(s)
+}
+
+/// Collapses whitespace runs to one space and trims both ends.
+pub fn normalize_space(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = false
+    let started = false
+    for c in s.chars() {
+        if is_whitespace(c) {
+            if started { pending = true }
+        } else {
+            if pending {
+                out.push_byte(' ')
+                pending = false
+            }
+            encode_codepoint(mut out, c)
+            started = true
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns the substring of `len` characters starting at character index `start`.
+pub fn slice_chars(s: str, start: u64, len: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let idx: u64 = 0
+    let end = start + len
+    for c in s.chars() {
+        if idx >= start && idx < end { encode_codepoint(mut out, c) }
+        idx += 1
+    }
+    out.to_str() ?? ""
+}

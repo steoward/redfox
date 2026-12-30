@@ -1,0 +1,46 @@
+namespace security
+
+test "same origin uses scheme host port" {
+    let a = url.parse("https://example.com/a")?
+    let b = url.parse("https://example.com/b")?
+    let c = url.parse("http://example.com/a")?
+    let d = url.parse("https://example.com:8443/a")?
+    assert same_origin(a, b)
+    assert !same_origin(a, c)
+    assert !same_origin(a, d)
+    let e = url.parse("data:text/html,x")?
+    assert !same_origin(e, e)
+}
+
+test "cors allows same origin wildcard and echo" {
+    assert cors_allows("https://a.test", "https://a.test", "")
+    assert cors_allows("https://a.test", "https://b.test", "*")
+    assert cors_allows("https://a.test", "https://b.test", "https://a.test")
+    assert !cors_allows("https://a.test", "https://b.test", "https://c.test")
+}
+
+test "csp directives and default-src fallback" {
+    let policy = parse_csp("default-src 'self'; script-src 'self' https://cdn.example.com; img-src * data:")
+    assert csp_allows(policy, "script-src", "https://cdn.example.com", "https://site.test")
+    assert csp_allows(policy, "script-src", "https://site.test", "https://site.test")
+    assert !csp_allows(policy, "script-src", "https://evil.test", "https://site.test")
+    assert csp_allows(policy, "img-src", "https://anywhere.test", "https://site.test")
+    assert !csp_allows(policy, "style-src", "https://cdn.example.com", "https://site.test")
+    let none_policy = parse_csp("default-src 'none'")
+    assert !csp_allows(none_policy, "img-src", "https://site.test", "https://site.test")
+    let open_policy = parse_csp("img-src *")
+    assert csp_allows(open_policy, "script-src", "https://x.test", "https://site.test")
+}
+
+test "mixed content and permissions" {
+    assert is_mixed_content("https", "http")
+    assert !is_mixed_content("https", "https")
+    assert !is_mixed_content("http", "http")
+    let p = Permissions.new()
+    assert p.state("https://a.test", "camera") == PermissionState.Prompt
+    p.set("https://a.test", "camera", PermissionState.Granted)
+    assert p.state("https://a.test", "camera") == PermissionState.Granted
+    p.set("https://a.test", "camera", PermissionState.Denied)
+    assert p.state("https://a.test", "camera") == PermissionState.Denied
+    assert p.state("https://b.test", "camera") == PermissionState.Prompt
+}

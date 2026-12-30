@@ -1,0 +1,65 @@
+namespace gfx
+
+test "bitmap fill and pixel access" {
+    let b = Bitmap.new(4, 3, core.Color.white())
+    assert b.pixel(0, 0) == core.Color.white()
+    assert b.pixel(-1, 0) == core.Color.transparent()
+    assert b.pixel(4, 0) == core.Color.transparent()
+    let red = core.Color.rgb(255, 0, 0)
+    b.fill_rect(core.Rect.new(1, 1, 2, 1), red)
+    assert b.pixel(1, 1) == red
+    assert b.pixel(2, 1) == red
+    assert b.pixel(0, 1) == core.Color.white()
+    assert b.pixel(3, 1) == core.Color.white()
+}
+
+test "alpha blending over background" {
+    let b = Bitmap.new(1, 1, core.Color.black())
+    b.set_pixel(0, 0, core.Color.rgba(255, 255, 255, 128))
+    let p = b.pixel(0, 0)
+    assert p.r >= 127 && p.r <= 128
+    assert p.g >= 127 && p.g <= 128
+    assert p.a == 255
+}
+
+test "bmp encoding header and size" {
+    let b = Bitmap.new(3, 2, core.Color.white())
+    b.set_pixel(0, 0, core.Color.rgb(255, 0, 0))
+    let bytes = encode_bmp(b)
+    assert bytes.len() == 78
+    assert bytes[0] == 66
+    assert bytes[1] == 77
+    assert bytes[2] == 78
+    assert bytes[10] == 54
+    assert bytes[26] == 1
+    assert bytes[28] == 24
+    assert bytes[54] == 255
+    assert bytes[66] == 0
+    assert bytes[67] == 0
+    assert bytes[68] == 255
+}
+
+test "text metrics and drawing" {
+    assert text_scale(14) == 2
+    assert char_advance(14) == 12
+    assert text_width("AB", 14) == 24
+    assert text_width("", 14) == 0
+    let b = Bitmap.new(40, 20, core.Color.white())
+    let ink = core.Color.black()
+    draw_text(mut b, 2, 2, "Hi", ink, 7)
+    assert b.pixel(2, 2) == ink
+    assert b.pixel(0, 0) == core.Color.white()
+}
+
+test "stroke rect and blit" {
+    let b = Bitmap.new(6, 6, core.Color.white())
+    let ink = core.Color.rgb(0, 0, 255)
+    b.stroke_rect(core.Rect.new(0, 0, 6, 6), 1, ink)
+    assert b.pixel(0, 0) == ink
+    assert b.pixel(5, 5) == ink
+    assert b.pixel(3, 3) == core.Color.white()
+    let src = Bitmap.new(2, 2, core.Color.rgb(0, 255, 0))
+    b.blit(src, 2, 2)
+    assert b.pixel(2, 2) == core.Color.rgb(0, 255, 0)
+    assert b.pixel(3, 3) == core.Color.rgb(0, 255, 0)
+}

@@ -1,0 +1,187 @@
+namespace requestserver
+
+/// RequestServer state: cookie jar access and the per-site cache owned by the Hub.
+/// In production this runs in its own sandboxed process and reaches renderers over IPC.
+@derive(Eq, Show)
+pub struct RequestServer {
+    pub cookies: storage.CookieJar,
+    pub cache: storage.HttpCache,
+    pub requests_served: u64,
+    pub network_enabled: bool,
+}
+
+pub fn RequestServer.new() -> RequestServer {
+    RequestServer { cookies: storage.CookieJar.new(), cache: storage.HttpCache.new(), requests_served: 0, network_enabled: true }
+}
+
+pub fn response(status: u64, content_type: str, body: Vec<u8>) -> net.http.Response {
+    let headers = Vec.new<net.http.Header>()
+    headers.push(net.http.Header { name: "Content-Type", value: content_type.clone() })
+    headers.push(net.http.Header { name: "Content-Length", value: std.text.show(body.len()) })
+    net.http.Response { status, reason: net.http.status_text(status), headers, body: body.clone() }
+}
+
+pub fn error_response(status: u64, message: str) -> net.http.Response {
+    let body = "<!doctype html><meta charset=\"utf-8\"><title>${status}</title><h1>${status} ${net.http.status_text(status)}</h1><p>$message</p>"
+    response(status, "text/html; charset=utf-8", std.bytes.of_str(body))
+}
+
+fn b64_val(b: u8) -> i64 {
+    if b >= 'A' && b <= 'Z' { (b - 'A').to_i64() }
+    else if b >= 'a' && b <= 'z' { (b - 'a').to_i64() + 26 }
+    else if b >= '0' && b <= '9' { (b - '0').to_i64() + 52 }
+    else if b == '+' { 62 }
+    else if b == '/' { 63 }
+    else { -1 }
+}
+
+pub fn base64_decode(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let buf: u32 = 0
+    let bits: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '=' { break }
+        let v = b64_val(b)
+        if v >= 0 {
+            buf = (buf << 6) | v.to_u32()
+            bits += 6
+            if bits >= 8 {
+                bits -= 8
+                out.push_byte(((buf >> bits) & 0xFF).to_u8())
+            }
+        }
+    }
+    out.into_vec()
+}
+
+pub fn content_type_for(path: str) -> str {
+    let lower = unicode.to_lower_ascii(path)
+    if lower.ends_with(".html") || lower.ends_with(".htm") { "text/html; charset=utf-8" }
+    else if lower.ends_with(".css") { "text/css; charset=utf-8" }
+    else if lower.ends_with(".js") { "text/javascript; charset=utf-8" }
+    else if lower.ends_with(".json") { "application/json" }
+    else if lower.ends_with(".txt") { "text/plain; charset=utf-8" }
+    else if lower.ends_with(".svg") { "image/svg+xml" }
+    else if lower.ends_with(".png") { "image/png" }
+    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
+    else if lower.ends_with(".gif") { "image/gif" }
+    else if lower.ends_with(".bmp") { "image/bmp" }
+    else { "application/octet-stream" }
+}
+
+fn serve_data(rs: RequestServer, u: url.Url) -> net.http.Response {
+    let spec = u.path
+    let comma = spec.find(",") ?? u64.MAX
+    if comma == u64.MAX { return error_response(400, "malformed data URL") }
+    let meta = spec[0..comma].trim()
+    let payload: view str = spec[comma + 1..]
+    let is_base64 = meta.ends_with(";base64")
+    let media = if is_base64 { meta[0..meta.len() - 7].trim() } else { meta }
+    let content_type = if media.is_empty() { "text/plain;charset=US-ASCII" } else { media.clone() }
+    let bytes = if is_base64 { base64_decode(payload) } else { url.percent_decode(payload) }
+    response(200, content_type, bytes)
+}
+
+fn serve_about(rs: RequestServer, u: url.Url) -> net.http.Response {
+    if u.path == "blank" {
+        return response(200, "text/html; charset=utf-8", std.bytes.of_str("<!doctype html><title>about:blank</title>"))
+    }
+    if u.path == "version" {
+        let body = "<!doctype html><title>About Redfox</title><h1>Redfox ${core.version()}</h1><p>Ladybird rewritten in Blood.</p>"
+        return response(200, "text/html; charset=utf-8", std.bytes.of_str(body))
+    }
+    error_response(404, "unknown about page")
+}
+
+fn file_path_from_url(u: url.Url) -> str {
+    let p = u.path.clone()
+    if p.len() >= 3 && p.byte(0) == '/' && p.byte(2) == ':' {
+        return p[1..].clone()
+    }
+    p
+}
+
+fn serve_file(rs: RequestServer, u: url.Url) -> net.http.Response needs { std.sys.Fs } {
+    let path = file_path_from_url(u)
+    let result = try { std.sys.Fs.read(path)? }
+    match result {
+        .Ok(bytes) => response(200, content_type_for(path), bytes),
+        .Err(_) => error_response(404, "file not found: $path"),
+    }
+}
+
+/// curl reports proxy tunnels as "HTTP/1.1 200 Connection established" before the real
+/// response; skip that header block when present.
+fn strip_proxy_connect(bytes: Vec<u8>) -> Vec<u8> {
+    let i: u64 = 0
+    let end = u64.MAX
+    while i + 3 < bytes.len() {
+        if bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+            end = i
+            break
+        }
+        i += 1
+    }
+    if end == u64.MAX { return bytes.clone() }
+    let head = std.text.from_utf8_lossy(bytes[0..end])
+    if !head.contains("Connection established") { return bytes.clone() }
+    let out = Vec.with_capacity<u8>(bytes.len() - end - 4)
+    let j = end + 4
+    while j < bytes.len() {
+        out.push(bytes[j])
+        j += 1
+    }
+    out
+}
+
+fn serve_network(mut rs: RequestServer, req: net.http.Request, u: url.Url) -> net.http.Response needs { std.sys.Process } {
+    if !rs.network_enabled { return error_response(502, "network transport disabled") }
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "20")
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, "Redfox/0.1 (Blood)")
+    let cookie_header = rs.cookies.cookie_header(u.host, if u.path.is_empty() { "/" } else { u.path }, u.scheme == "https")
+    if !cookie_header.is_empty() {
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "Cookie: $cookie_header")
+    }
+    std.sys.arg(mut cmd, req.url)
+    let raw = try { std.sys.Process.run(cmd)?.stdout.clone() } catch { std.sys.IoError { .. } => "network transport error", std.sys.Nonzero { output } => output.stdout.clone() }
+    if raw.is_empty() || !raw.contains("HTTP/") { return error_response(502, "network request failed") }
+    let raw_bytes = std.bytes.of_str(raw)
+    let payload = strip_proxy_connect(raw_bytes)
+    let parsed = try { net.http.parse_response(payload)? }
+    match parsed {
+        .Err(_) => error_response(502, "malformed upstream response"),
+        .Ok(resp) => {
+            for h in resp.headers {
+                if unicode.to_lower_ascii(h.name) == "set-cookie" {
+                    let cookie = storage.parse_set_cookie(h.value, u.host)
+                    rs.cookies.set(move cookie)
+                }
+            }
+            resp
+        },
+    }
+}
+
+/// Handles one request: data:, about:, file: and live http(s) through curl as the
+/// transport shim until the native net.http/tls transport lands.
+pub fn RequestServer.handle(mut rs: RequestServer, req: net.http.Request) -> net.http.Response needs { std.sys.Fs, std.sys.Process } {
+    rs.requests_served += 1
+    let parsed = try { url.parse(req.url)? }
+    match parsed {
+        .Err(_) => error_response(400, "invalid URL"),
+        .Ok(u) => {
+            if u.scheme == "data" { return serve_data(rs, u) }
+            if u.scheme == "about" { return serve_about(rs, u) }
+            if u.scheme == "file" { return serve_file(rs, u) }
+            if u.scheme == "http" || u.scheme == "https" { return serve_network(mut rs, req, u) }
+            error_response(400, "unsupported scheme: ${u.scheme}")
+        },
+    }
+}

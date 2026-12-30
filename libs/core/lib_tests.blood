@@ -1,0 +1,47 @@
+namespace core
+
+test "version is set" {
+    assert version() == "0.1.0"
+}
+
+test "roles round-trip" {
+    for r in all_roles() {
+        let name = r.name()
+        let back = Role.from_name(name) ?? r
+        assert back == r
+    }
+    assert Role.WebContent.executable() == "redfox-render"
+    assert Role.RequestServer.executable() == "redfox-net"
+}
+
+test "rect geometry" {
+    let r = Rect.new(10, 20, 100, 50)
+    assert r.right() == 110
+    assert r.bottom() == 70
+    assert r.contains(10, 20)
+    assert !r.contains(110, 20)
+    let i = r.intersect(Rect.new(100, 0, 50, 100))
+    assert i == Rect.new(100, 20, 10, 50)
+    assert r.intersect(Rect.new(200, 200, 10, 10)).is_empty()
+}
+
+test "colors" {
+    let c = Color.rgb(255, 128, 0)
+    assert c.a == 255
+    assert Color.transparent().a == 0
+    assert Color.white().r == 255
+}
+
+test "scheduler fires due timers" {
+    let s = Scheduler.new()
+    let a = s.schedule(10, "a")
+    let b = s.schedule(30, "b")
+    s.advance(15)
+    let fired = s.due()
+    assert fired.len() == 1
+    assert fired[0] == a
+    s.advance(20)
+    let fired2 = s.due()
+    assert fired2.len() == 1
+    assert fired2[0] == b
+}

@@ -1,0 +1,91 @@
+namespace wasm
+
+@derive(Copy, Eq, Show)
+pub enum SectionKind {
+    Custom,
+    Type,
+    Import,
+    Function,
+    Table,
+    Memory,
+    Global,
+    Export,
+    Start,
+    Element,
+    Code,
+    Data,
+    DataCount,
+    Unknown { id: u8 },
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    BadMagic,
+    UnsupportedVersion { version: u32 },
+    Truncated,
+    Malformed { what: str },
+}
+
+@derive(Eq, Show)
+pub struct Module {
+    pub version: u32,
+    pub sections: Vec<SectionKind>,
+}
+
+fn section_kind(id: u8) -> SectionKind {
+    match id {
+        0 => SectionKind.Custom,
+        1 => SectionKind.Type,
+        2 => SectionKind.Import,
+        3 => SectionKind.Function,
+        4 => SectionKind.Table,
+        5 => SectionKind.Memory,
+        6 => SectionKind.Global,
+        7 => SectionKind.Export,
+        8 => SectionKind.Start,
+        9 => SectionKind.Element,
+        10 => SectionKind.Code,
+        11 => SectionKind.Data,
+        12 => SectionKind.DataCount,
+        _ => SectionKind.Unknown { id },
+    }
+}
+
+/// Validates the 8-byte wasm header and returns the binary version.
+pub fn parse_header(bytes: [u8]) -> u32 fails { Error } {
+    if bytes.len() < 8 { fail .Truncated }
+    if !(bytes[0] == 0 && bytes[1] == 0x61 && bytes[2] == 0x73 && bytes[3] == 0x6D) { fail .BadMagic }
+    let v = bytes[4].to_u32() | (bytes[5].to_u32() << 8) | (bytes[6].to_u32() << 16) | (bytes[7].to_u32() << 24)
+    if v != 1 { fail .UnsupportedVersion { version: v } }
+    v
+}
+
+fn read_leb_u32(bytes: [u8], start: u64) -> (u32, u64) fails { Error } {
+    let value: u32 = 0
+    let shift: u32 = 0
+    let i = start
+    while i < bytes.len() {
+        let b = bytes[i]
+        value |= (b & 0x7F).to_u32() << shift
+        i += 1
+        if (b & 0x80) == 0 { return (value, i) }
+        shift += 7
+        if shift >= 35 { fail .Malformed { what: "leb128 too long" } }
+    }
+    fail .Truncated
+}
+
+/// Scans section headers after the magic/version. Section payloads are skipped.
+pub fn decode(bytes: [u8]) -> Module fails { Error } {
+    let version = parse_header(bytes)?
+    let sections = Vec.new<SectionKind>()
+    let i: u64 = 8
+    while i < bytes.len() {
+        let id = bytes[i]
+        let (size, next) = read_leb_u32(bytes, i + 1)?
+        if next + size.to_u64() > bytes.len() { fail .Truncated }
+        sections.push(section_kind(id))
+        i = next + size.to_u64()
+    }
+    Module { version, sections }
+}

@@ -1,0 +1,55 @@
+namespace storage
+
+test "set-cookie parsing and matching" {
+    let jar = CookieJar.new()
+    let c = parse_set_cookie("sid=abc123; Path=/app; Secure; HttpOnly; SameSite=Strict", "Example.COM")
+    assert c.name == "sid"
+    assert c.value == "abc123"
+    assert c.domain == "example.com"
+    assert c.path == "/app"
+    assert c.secure
+    assert c.http_only
+    assert c.same_site == "Strict"
+    jar.set(move c)
+    let c2 = parse_set_cookie("theme=dark", "example.com")
+    jar.set(move c2)
+    assert jar.count() == 2
+    assert jar.cookie_header("example.com", "/app/home", true) == "sid=abc123; theme=dark"
+    assert jar.cookie_header("example.com", "/app/home", false) == "theme=dark"
+    assert jar.cookie_header("example.com", "/other", true) == "theme=dark"
+    assert jar.cookie_header("sub.example.com", "/app/x", true) == "sid=abc123; theme=dark"
+    assert jar.cookie_header("notexample.com", "/app/x", true) == ""
+}
+
+test "web storage is partitioned by origin" {
+    let s = WebStorage.new()
+    s.set("https://a.test", "k", "1")
+    s.set("https://b.test", "k", "2")
+    assert (s.get("https://a.test", "k") ?? "") == "1"
+    assert (s.get("https://b.test", "k") ?? "") == "2"
+    s.set("https://a.test", "k", "3")
+    assert s.count() == 2
+    assert s.remove("https://a.test", "k")
+    assert s.get("https://a.test", "k").is_none()
+    s.clear_origin("https://b.test")
+    assert s.count() == 0
+}
+
+test "http cache put get replace" {
+    let cache = HttpCache.new()
+    cache.put(CachedResponse { url: "https://a.test/x", status: 200, content_type: "text/html", body: b"hi".to_vec(), etag: "v1" })
+    let got = cache.get("https://a.test/x") ?? CachedResponse { url: "", status: 0, content_type: "", body: [], etag: "" }
+    assert got.status == 200
+    assert got.body.len() == 2
+    cache.put(CachedResponse { url: "https://a.test/x", status: 200, content_type: "text/html", body: b"new".to_vec(), etag: "v2" })
+    assert cache.count() == 1
+    assert (cache.get("https://a.test/x") ?? got).etag == "v2"
+    assert cache.get("https://a.test/y").is_none()
+}
+
+test "hub store bundles state" {
+    let hub = HubStore.new()
+    assert hub.cookies.count() == 0
+    assert hub.local.count() == 0
+    assert hub.cache.count() == 0
+}

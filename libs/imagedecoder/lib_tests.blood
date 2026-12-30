@@ -1,0 +1,20 @@
+namespace imagedecoder
+
+test "decodes bmp and reports unsupported formats" {
+    let svc = ImageDecoderService.new()
+    let bmp = gfx.Bitmap.new(2, 2, core.Color.rgb(10, 20, 30))
+    let encoded = gfx.encode_bmp(bmp)
+    let ok = svc.decode(DecodeRequest { id: 7, bytes: encoded })
+    assert ok.id == 7
+    assert ok.error == ""
+    let img = ok.image ?? image.Decoded { width: 0, height: 0, rgba: [] }
+    assert img.width == 2
+    assert img.height == 2
+    assert img.rgba[0] == 10
+    let png: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+    let bad = svc.decode(DecodeRequest { id: 8, bytes: png.to_vec() })
+    assert bad.image.is_none()
+    assert bad.error.contains("unsupported")
+    assert svc.decoded == 1
+    assert svc.failed == 1
+}

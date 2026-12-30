@@ -1,0 +1,62 @@
+namespace url
+
+test "parse absolute url" {
+    let u = parse("https://Example.com:8443/a/b?x=1#frag")?
+    assert u.scheme == "https"
+    assert u.host == "example.com"
+    assert u.port == 8443
+    assert u.path == "/a/b"
+    assert u.query == "x=1"
+    assert u.fragment == "frag"
+    assert serialize(u) == "https://example.com:8443/a/b?x=1#frag"
+    assert origin(u) == "https://example.com:8443"
+}
+
+test "default ports are normalized away" {
+    let u = parse("http://example.com:80")?
+    assert u.port == 0
+    assert u.path == "/"
+    assert serialize(u) == "http://example.com/"
+    assert origin(u) == "http://example.com"
+}
+
+test "file and data urls" {
+    let f = parse("file:///C:/web/index.html")?
+    assert f.scheme == "file"
+    assert f.path == "/C:/web/index.html"
+    assert origin(f) == "file://"
+    let d = parse("data:text/html,<h1>Hi</h1>")?
+    assert d.scheme == "data"
+    assert d.path == "text/html,<h1>Hi</h1>"
+    assert origin(d) == "null"
+}
+
+test "resolve relative references" {
+    let base = "https://example.com/dir/page.html?old=1"
+    let a = resolve(base, "../img/logo.png")?
+    assert serialize(a) == "https://example.com/img/logo.png"
+    let b = resolve(base, "/root.css")?
+    assert serialize(b) == "https://example.com/root.css"
+    let c = resolve(base, "?q=2#top")?
+    assert serialize(c) == "https://example.com/dir/page.html?q=2#top"
+    let d = resolve(base, "https://other.test/x")?
+    assert d.host == "other.test"
+    let e = resolve("https://example.com/a/b/", "c")?
+    assert e.path == "/a/b/c"
+}
+
+test "invalid inputs fail" {
+    let a = try { let _ = parse("")?; false } catch { Error.Empty => true, Error.MissingScheme => false, Error.InvalidScheme => false, Error.InvalidPort => false, Error.InvalidUrl { .. } => false }
+    assert a
+    let b = try { let _ = parse("http://example.com:99999/")?; false } catch { Error.Empty => false, Error.MissingScheme => false, Error.InvalidScheme => false, Error.InvalidPort => true, Error.InvalidUrl { .. } => false }
+    assert b
+    let c = try { let _ = parse("not a url")?; false } catch { Error.Empty => false, Error.MissingScheme => true, Error.InvalidScheme => false, Error.InvalidPort => false, Error.InvalidUrl { .. } => false }
+    assert c
+}
+
+test "percent decode" {
+    let bytes = percent_decode("a%20b%2Fc")
+    assert bytes.len() == 5
+    assert bytes[1] == 32
+    assert bytes[3] == 47
+}

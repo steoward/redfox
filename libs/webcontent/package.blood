@@ -1,0 +1,17 @@
+Package {
+    name: "webcontent"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "core" },
+        Dep { name: "web" },
+        Dep { name: "requests" },
+        Dep { name: "requestserver" },
+        Dep { name: "storage" },
+        Dep { name: "imagedecoder" },
+        Dep { name: "compositor" },
+        Dep { name: "gfx" },
+        Dep { name: "textcodec" },
+        Dep { name: "dom" },
+        Dep { name: "net.http" },
+    ]
+}

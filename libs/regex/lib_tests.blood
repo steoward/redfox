@@ -1,0 +1,21 @@
+namespace regex
+
+test "literal and anchored matches" {
+    let r = compile("hello")?
+    assert is_match(r, "say hello world")
+    assert !is_match(r, "goodbye")
+    let s = compile("^hi")?
+    assert is_match(s, "hi there")
+    assert !is_match(s, "say hi")
+    let e = compile("end$")?
+    assert is_match(e, "the end")
+    assert !is_match(e, "ending")
+    let both = compile("^exact$")?
+    assert is_match(both, "exact")
+    assert !is_match(both, "exactly")
+}
+
+test "metacharacters report unsupported" {
+    let unsupported = try { let _ = compile("a.*b")?; false } catch { Error.Unsupported { .. } => true, Error.Malformed { .. } => false }
+    assert unsupported
+}

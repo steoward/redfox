@@ -1,0 +1,24 @@
+namespace textcodec
+
+test "encoding names" {
+    assert (Encoding.from_name("UTF-8") ?? Encoding.Ascii) == Encoding.Utf8
+    assert (Encoding.from_name("windows-1252") ?? Encoding.Ascii) == Encoding.Windows1252
+    assert Encoding.from_name("nope").is_none()
+    assert Encoding.Utf8.name() == "utf-8"
+}
+
+test "latin1 and windows-1252 decode" {
+    let latin = b"caf\xe9"
+    assert decode(latin, Encoding.Latin1) == "café"
+    assert decode(b"\x80", Encoding.Windows1252) == "€"
+    assert decode(b"\x80", Encoding.Latin1) != "€"
+    assert decode(b"ok", Encoding.Utf8) == "ok"
+    assert decode(b"\xff", Encoding.Ascii) == "\u{FFFD}"
+}
+
+test "sniff charset parameter" {
+    let empty: [u8; 0] = b""
+    assert sniff("text/html; charset=windows-1252", empty) == Encoding.Windows1252
+    assert sniff("text/html", empty) == Encoding.Utf8
+    assert sniff("text/html; charset=\"iso-8859-1\"", empty) == Encoding.Latin1
+}

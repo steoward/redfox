@@ -1,0 +1,26 @@
+namespace tls
+
+test "record detection" {
+    assert is_tls_record(b"\x16\x03\x01\x00\x05")
+    assert is_tls_record(b"\x17\x03\x03\x00")
+    assert !is_tls_record(b"GET / HTTP/1.1")
+    assert !is_tls_record(b"\x16\x02\x01")
+}
+
+test "certificate hostname matching" {
+    assert certificate_matches_host("Example.COM", "example.com")
+    assert certificate_matches_host("*.example.com", "www.example.com")
+    assert !certificate_matches_host("*.example.com", "a.b.example.com")
+    assert !certificate_matches_host("*.example.com", "example.com")
+    assert !certificate_matches_host("other.com", "example.com")
+}
+
+test "client hello prefix is a tls handshake record" {
+    let random = Vec.filled<u8>(32, 7)
+    let hello = client_hello_prefix(random.view_of())?
+    assert hello.len() == 43
+    assert hello[0] == 0x16
+    assert hello[5] == 0x01
+    assert is_tls_record(hello)
+    assert default_config("example.com").verify
+}

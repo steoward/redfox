@@ -1,0 +1,63 @@
+namespace webcontent
+
+@derive(Eq, Show)
+pub enum Error {
+    Fetch { reason: str },
+    Http { status: u64 },
+}
+
+/// WebContent service state: the Hub store mirror, RequestServer connection,
+/// ImageDecoder connection, Compositor connection and page counters. One Session
+/// drives one renderer process in the single-process dev host.
+@derive(Eq, Show)
+pub struct Session {
+    pub hub: storage.HubStore,
+    pub rs: requestserver.RequestServer,
+    pub decoder: imagedecoder.ImageDecoderService,
+    pub compositor: compositor.Compositor,
+    pub pages_loaded: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+pub fn Session.new(width: u64, height: u64) -> Session {
+    let rs = requestserver.RequestServer.new()
+    Session {
+        hub: storage.HubStore.new(),
+        rs,
+        decoder: imagedecoder.ImageDecoderService.new(),
+        compositor: compositor.Compositor.new(width, height),
+        pages_loaded: 0,
+        width,
+        height,
+    }
+}
+
+/// Navigates the renderer to a URL: RequestServer fetch, charset decode, HTML parse,
+/// style/layout/paint, then hands the display list to the compositor.
+pub fn Session.navigate(mut s: Session, url_text: str, width: u64, height: u64) -> web.Page needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let fetched = try { requests.fetch(mut s.rs, url_text)? } catch { requests.FetchError.InvalidUrl { url } => fail .Fetch { reason: "invalid url: $url" }, requests.FetchError.Network { reason } => fail .Fetch { reason }, requests.FetchError.TooManyRedirects => fail .Fetch { reason: "too many redirects" } }
+    let resp = fetched.response.clone()
+    let final_url = fetched.final_url.clone()
+    if resp.status >= 400 { fail .Http { status: resp.status } }
+    let content_type = resp.header("content-type") ?? "text/html; charset=utf-8"
+    let encoding = textcodec.sniff(content_type, resp.body.view_of())
+    let body_text = textcodec.decode(resp.body.view_of(), encoding)
+    let page = web.load_html(final_url, body_text, width, height)
+    s.width = width
+    s.height = height
+    s.compositor = compositor.Compositor.new(width, height)
+    s.compositor.submit(1, 0, page.display_list)
+    s.pages_loaded += 1
+    page
+}
+
+/// Submits a page's display list to the compositor and returns the presented frame.
+pub fn Session.render(mut s: Session, page: web.Page) -> gfx.Bitmap {
+    s.compositor.submit(1, 0, page.display_list)
+    s.compositor.render()
+}
+
+pub fn Session.decode_image(mut s: Session, id: u64, bytes: Vec<u8>) -> imagedecoder.DecodeResponse {
+    s.decoder.decode(imagedecoder.DecodeRequest { id, bytes: bytes.clone() })
+}

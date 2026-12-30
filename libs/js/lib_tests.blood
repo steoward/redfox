@@ -1,0 +1,48 @@
+namespace js
+
+test "tokenizes numbers strings and operators" {
+    let toks = tokenize("let x = 12.5 + \"hi\"; // c")?
+    assert toks.len() >= 7
+    assert toks[0].kind == TokenKind.Keyword
+    assert toks[0].text == "let"
+    assert toks[1].kind == TokenKind.Ident
+    assert toks[2].text == "="
+    assert toks[3].kind == TokenKind.Number
+    assert toks[3].number == 12.5
+    assert toks[4].text == "+"
+    assert toks[5].kind == TokenKind.String
+    assert toks[5].text == "hi"
+}
+
+test "runs arithmetic variables and console.log" {
+    let (out, value) = run_source("let x = 2 + 3 * 4; let name = \"Red\"; console.log(\"x=\", x, name + \"fox\"); x * 2")?
+    assert out.len() == 1
+    assert out[0] == "x= 14 Redfox"
+    assert value == Value.Number(28.0)
+}
+
+test "functions recursion and if" {
+    let src = "function fact(n) { if (n <= 1) { return 1; } return n * fact(n - 1); } function label(n) { if (n > 10) { return \"big\"; } else { return \"small\"; } } console.log(fact(5), label(fact(3)), label(fact(5)));"
+    let (out, _value) = run_source(src)?
+    assert out.len() == 1
+    assert out[0] == "120 small big"
+}
+
+test "while loop and assignment" {
+    let src = "let i = 1; let sum = 0; while (i <= 5) { sum = sum + i; i = i + 1; } console.log(sum, i);"
+    let (out, _value) = run_source(src)?
+    assert out[0] == "15 6"
+}
+
+test "logic comparisons and strings" {
+    let src = "let a = 3; let b = 5; let ok = a < b && b != a; let msg = \"len=\" + \"hello\".length; console.log(ok, !ok, msg, \"a\" < \"b\");"
+    let (out, _value) = run_source(src)?
+    assert out[0] == "true false len=5 true"
+}
+
+test "errors are reported" {
+    let syn = try { let _ = run_source("let = 3;")?; false } catch { Error.Syntax { .. } => true, Error.Runtime { .. } => false, Error.Unsupported { .. } => false }
+    assert syn
+    let run = try { let _ = run_source("console.log(missing);")?; false } catch { Error.Syntax { .. } => false, Error.Runtime { .. } => true, Error.Unsupported { .. } => false }
+    assert run
+}

@@ -1,0 +1,49 @@
+namespace net.http
+
+test "serializes request with host and headers" {
+    let r = Request.new("get", "https://example.com/path?q=1")
+    r.with_header("Accept", "text/html")
+    r.with_header("User-Agent", "Redfox/0.1")
+    let bytes = r.serialize()
+    let text = std.text.from_utf8_lossy(bytes)
+    assert text.starts_with("GET /path?q=1 HTTP/1.1\r\n")
+    assert text.contains("Host: example.com\r\n")
+    assert text.contains("Accept: text/html\r\n")
+    assert text.ends_with("\r\n\r\n")
+}
+
+test "parses response status headers and body" {
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: a=1\r\n\r\n<h1>Hi</h1>"
+    let resp = parse_response(raw)?
+    assert resp.status == 200
+    assert resp.reason == "OK"
+    assert (resp.header("content-type") ?? "") == "text/html; charset=utf-8"
+    assert (resp.header("SET-COOKIE") ?? "") == "a=1"
+    assert resp.text() == "<h1>Hi</h1>"
+    assert !resp.is_redirect()
+}
+
+test "redirect detection" {
+    let raw = b"HTTP/1.1 302 Found\r\nLocation: https://example.com/new\r\n\r\n"
+    let resp = parse_response(raw)?
+    assert resp.is_redirect()
+    assert (resp.location() ?? "") == "https://example.com/new"
+}
+
+test "parse request round trip" {
+    let r = Request.new("POST", "http://example.com/submit")
+    r.with_header("Host", "example.com")
+    r.with_header("Content-Length", "4")
+    r.body = b"data".to_vec()
+    let bytes = r.serialize()
+    let back = parse_request(bytes)?
+    assert back.method == "POST"
+    assert back.url == "http://example.com/submit"
+    assert (back.header("host") ?? "") == "example.com"
+    assert back.body.len() == 4
+}
+
+test "malformed response fails" {
+    let bad = try { let _ = parse_response(b"garbage")?; false } catch { Error.Malformed { .. } => true, Error.Unsupported { .. } => false }
+    assert bad
+}

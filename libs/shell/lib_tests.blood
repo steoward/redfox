@@ -1,0 +1,54 @@
+namespace shell
+
+test "tabs navigation history and compositor frames" {
+    provide { std.sys.Host } {
+        let b = Browser.new(200, 100)
+        let red = "data:text/html,<style>body{background:%23aa0000}</style><h1>One</h1>"
+        let blue = "data:text/html,<style>body{background:%230000aa}</style><h1>Two</h1>"
+        let green = "data:text/html,<style>body{background:%2300aa00}</style><h1>Three</h1>"
+        let id = b.open_tab(red)?
+        assert id == 1
+        assert b.tab_count() == 1
+        let frame = b.render_active()
+        assert frame.pixel(150, 80) == core.Color.rgb(170, 0, 0)
+        b.navigate(blue)?
+        let frame2 = b.render_active()
+        assert frame2.pixel(150, 80) == core.Color.rgb(0, 0, 170)
+        let tab = b.active_tab() ?? Tab { id: 0, url: "", title: "", history: [], history_index: 0 }
+        assert tab.url == blue
+        assert tab.title == blue
+        assert tab.history.len() == 2
+        assert tab.history_index == 1
+        assert b.back()?
+        assert b.active_url() == red
+        assert b.render_active().pixel(150, 80) == core.Color.rgb(170, 0, 0)
+        assert b.forward()?
+        assert b.active_url() == blue
+        assert b.back()?
+        b.navigate(green)?
+        let t3 = b.active_tab() ?? Tab { id: 0, url: "", title: "", history: [], history_index: 0 }
+        assert t3.history.len() == 2
+        assert t3.history_index == 1
+        assert t3.url == green
+        assert !b.forward()?
+        let id2 = b.open_tab(red)?
+        assert id2 == 2
+        assert b.tab_count() == 2
+        b.close_tab(id2)
+        assert b.tab_count() == 1
+        assert b.active == id
+    }
+}
+
+test "closing the last tab clears the active page" {
+    provide { std.sys.Host } {
+        let b = Browser.new(100, 80)
+        let id = b.open_tab("data:text/html,<p>x</p>")?
+        assert b.active_page is .Some(_)
+        b.close_tab(id)
+        assert b.tab_count() == 0
+        assert b.active_page is .None
+        assert b.active_title() == ""
+        assert !b.back()?
+    }
+}

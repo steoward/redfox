@@ -1,0 +1,202 @@
+namespace layout
+
+@derive(Copy, Eq, Show)
+pub enum BoxKind {
+    Block,
+    Inline,
+    Text,
+}
+
+/// One laid-out box. `rect` is the border box in page coordinates; text boxes carry the
+/// wrapped word in `text`. The tree mirrors the DOM for block and inline content.
+pub struct LayoutBox {
+    pub node: u64,
+    pub rect: core.Rect,
+    pub style: css.ComputedStyle,
+    pub kind: BoxKind,
+    pub text: str,
+    pub children: Vec<LayoutBox>,
+}
+
+struct InlineCursor {
+    x: i64,
+    line_y: i64,
+    content_x: i64,
+    content_width: i64,
+    font_size: i64,
+    line_height: i64,
+}
+
+fn line_height(font_size: i64) -> i64 {
+    font_size + 4
+}
+
+fn find_root(doc: dom.Document) -> Option<u64> {
+    for c in doc.nodes[0].children {
+        if doc.tag_name(c) == "html" { return .Some(c) }
+    }
+    for c in doc.nodes[0].children {
+        if doc.is_element(c) { return .Some(c) }
+    }
+    .None
+}
+
+fn is_block_child(doc: dom.Document, sheet: css.StyleSheet, child: u64) -> bool {
+    if !doc.is_element(child) { return false }
+    let st = css.compute(sheet, doc, child)
+    match st.display {
+        .Block | .Flex | .InlineBlock => true,
+        _ => false,
+    }
+}
+
+/// Builds the layout tree for the document. Skeleton algorithm: block flow with
+/// vertical stacking and inline text wrapping using gfx's 5x7 text metrics. Flex/grid,
+/// floats, tables, absolute positioning and real font shaping are Wave-2 work.
+pub fn build(doc: dom.Document, sheet: css.StyleSheet, viewport_width: u64, viewport_height: u64) -> LayoutBox {
+    let vw = viewport_width.to_i64()
+    let vh = viewport_height.to_i64()
+    let root_id = find_root(doc) ?? 0
+    if root_id == 0 {
+        return LayoutBox { node: 0, rect: core.Rect.new(0, 0, vw, vh), style: css.default_style(), kind: BoxKind.Block, text: "", children: [] }
+    }
+    let built = layout_node(doc, sheet, root_id, 0, 0, vw, vh, true)
+    match built {
+        .Some(b) => b,
+        .None => LayoutBox { node: root_id, rect: core.Rect.new(0, 0, vw, vh), style: css.default_style(), kind: BoxKind.Block, text: "", children: [] },
+    }
+}
+
+fn layout_node(doc: dom.Document, sheet: css.StyleSheet, node: u64, x: i64, y: i64, available_width: i64, viewport_h: i64, is_root: bool) -> Option<LayoutBox> {
+    let style = css.compute(sheet, doc, node)
+    if !style.visible || style.display == css.Display.None { return .None }
+    let border_w = style.border_width
+    let outer0 = if style.width > 0 { style.width } else { available_width - style.margin_left - style.margin_right }
+    let outer_w = if outer0 < 0 { 0 } else { outer0 }
+    let border_x = x + style.margin_left
+    let border_y = y + style.margin_top
+    let content_x = border_x + border_w + style.padding_left
+    let content_y = border_y + border_w + style.padding_top
+    let cw0 = outer_w - 2 * border_w - style.padding_left - style.padding_right
+    let content_width = if cw0 < 0 { 0 } else { cw0 }
+    let children = Vec.new<LayoutBox>()
+    let cursor_y = content_y
+    let kids = doc.children_of(node)
+    let i: u64 = 0
+    while i < kids.len() {
+        let child = kids[i]
+        if is_block_child(doc, sheet, child) {
+            let laid = layout_node(doc, sheet, child, content_x, cursor_y, content_width, viewport_h, false)
+            match laid {
+                .Some(bx) => {
+                    cursor_y = bx.rect.bottom() + bx.style.margin_bottom
+                    children.push(move bx)
+                },
+                .None => {},
+            }
+            i += 1
+        } else {
+            let cur = InlineCursor { x: content_x, line_y: cursor_y, content_x, content_width, font_size: style.font_size, line_height: line_height(style.font_size) }
+            let run = Vec.new<LayoutBox>()
+            let j = i
+            while j < kids.len() && !is_block_child(doc, sheet, kids[j]) {
+                flow_inline(doc, sheet, kids[j], style, mut cur, mut run)
+                j += 1
+            }
+            let produced = !run.is_empty()
+            for tb in move run {
+                children.push(move tb)
+            }
+            if produced {
+                cursor_y = cur.line_y + cur.line_height
+            }
+            i = j
+        }
+    }
+    let content_height = cursor_y - content_y
+    let auto_h = content_height + style.padding_top + style.padding_bottom + 2 * border_w
+    let h0 = if style.height > 0 { style.height } else { auto_h }
+    let final_h = if is_root && h0 < viewport_h { viewport_h } else { h0 }
+    .Some(LayoutBox { node, rect: core.Rect.new(border_x, border_y, outer_w, final_h), style, kind: BoxKind.Block, text: "", children })
+}
+
+fn flow_inline(doc: dom.Document, sheet: css.StyleSheet, node: u64, style: css.ComputedStyle, mut cur: InlineCursor, mut out: Vec<LayoutBox>) {
+    match doc.nodes[node].kind {
+        dom.NodeKind.Text { data } => {
+            let text = unicode.normalize_space(data)
+            if text.is_empty() { return }
+            let space_w = gfx.text_width(" ", cur.font_size)
+            for word in text.split(" ") {
+                let w = gfx.text_width(word, cur.font_size)
+                if cur.x > cur.content_x && cur.x + w > cur.content_x + cur.content_width {
+                    cur.x = cur.content_x
+                    cur.line_y += cur.line_height
+                }
+                out.push(LayoutBox { node, rect: core.Rect.new(cur.x, cur.line_y, w, cur.font_size), style, kind: BoxKind.Text, text: word.clone(), children: [] })
+                cur.x += w + space_w
+            }
+        },
+        dom.NodeKind.Element { .. } => {
+            let st = css.compute(sheet, doc, node)
+            if !st.visible || st.display == css.Display.None { return }
+            if st.display == css.Display.Inline {
+                let kids = doc.children_of(node)
+                for c in kids {
+                    flow_inline(doc, sheet, c, st, mut cur, mut out)
+                }
+            } else {
+                let laid = layout_node(doc, sheet, node, cur.x, cur.line_y, cur.content_width, 0, false)
+                match laid {
+                    .Some(bx) => {
+                        let adv = bx.rect.width
+                        if cur.x > cur.content_x && cur.x + adv > cur.content_x + cur.content_width {
+                            cur.x = cur.content_x
+                            cur.line_y += cur.line_height
+                        }
+                        out.push(move bx)
+                        cur.x += adv
+                    },
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn content_rect(b: LayoutBox) -> core.Rect {
+    let bw = b.style.border_width
+    let w = b.rect.width - 2 * bw - b.style.padding_left - b.style.padding_right
+    let h = b.rect.height - 2 * bw - b.style.padding_top - b.style.padding_bottom
+    core.Rect.new(b.rect.x + bw + b.style.padding_left, b.rect.y + bw + b.style.padding_top, if w < 0 { 0 } else { w }, if h < 0 { 0 } else { h })
+}
+
+pub fn count_boxes(b: LayoutBox) -> u64 {
+    let n: u64 = 1
+    for c in b.children {
+        n += count_boxes(c)
+    }
+    n
+}
+
+pub fn count_text_boxes(b: LayoutBox) -> u64 {
+    let n: u64 = if b.kind == BoxKind.Text { 1 } else { 0 }
+    for c in b.children {
+        n += count_text_boxes(c)
+    }
+    n
+}
+
+/// Returns the deepest box node under the point, preferring later-painted children.
+pub fn hit_test(b: LayoutBox, x: i64, y: i64) -> Option<u64> {
+    if !b.rect.contains(x, y) { return .None }
+    let n = b.children.len()
+    let i: u64 = 0
+    while i < n {
+        let idx = n - 1 - i
+        let hit = hit_test(b.children[idx], x, y)
+        if hit is .Some(v) { return .Some(v) }
+        i += 1
+    }
+    if b.kind == BoxKind.Text || b.node != 0 { .Some(b.node) } else { .None }
+}

@@ -1,0 +1,49 @@
+namespace imagedecoder
+
+@derive(Eq, Show)
+pub struct DecodeRequest {
+    pub id: u64,
+    pub bytes: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct DecodeResponse {
+    pub id: u64,
+    pub image: Option<image.Decoded>,
+    pub error: str,
+}
+
+fn describe_error(e: image.Error) -> str {
+    match e {
+        .Unsupported { format } => "unsupported: $format",
+        .Malformed { what } => "malformed: $what",
+        .TooLarge => "too large",
+    }
+}
+
+/// ImageDecoder service: decodes encoded bytes handed over by WebContent and returns
+/// RGBA pixels. Runs in its own sandboxed process in production; in the single-process
+/// dev host it is called in-process through the same request/response types.
+@derive(Eq, Show)
+pub struct ImageDecoderService {
+    pub decoded: u64,
+    pub failed: u64,
+}
+
+pub fn ImageDecoderService.new() -> ImageDecoderService {
+    ImageDecoderService { decoded: 0, failed: 0 }
+}
+
+pub fn ImageDecoderService.decode(mut s: ImageDecoderService, req: DecodeRequest) -> DecodeResponse {
+    let res = try image.decode(req.bytes.view_of())
+    match res {
+        .Ok(img) => {
+            s.decoded += 1
+            DecodeResponse { id: req.id, image: .Some(img), error: "" }
+        },
+        .Err(err) => {
+            s.failed += 1
+            DecodeResponse { id: req.id, image: .None, error: describe_error(err) }
+        },
+    }
+}

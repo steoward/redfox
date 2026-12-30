@@ -1,126 +1,243 @@
 namespace textcodec
 
 /// Encodings the HTML parser and fetch layer can decode into `str`.
+/// `Ascii` and `Latin1` predate Wave 2 and stay as compatibility variants
+/// (non-WHATWG: labels such as "iso-8859-1" and "us-ascii" resolve to
+/// windows-1252 per the WHATWG Encoding Standard). All other variants are the
+/// WHATWG Encoding Standard encodings.
 @derive(Copy, Eq, Show)
 pub enum Encoding {
     Utf8,
     Ascii,
     Latin1,
     Windows1252,
+    Utf16Le,
+    Utf16Be,
+    Ibm866,
+    Iso8859_2,
+    Iso8859_3,
+    Iso8859_4,
+    Iso8859_5,
+    Iso8859_6,
+    Iso8859_7,
+    Iso8859_8,
+    Iso8859_8I,
+    Iso8859_10,
+    Iso8859_13,
+    Iso8859_14,
+    Iso8859_15,
+    Iso8859_16,
+    Koi8R,
+    Koi8U,
+    Macintosh,
+    Windows874,
+    Windows1250,
+    Windows1251,
+    Windows1253,
+    Windows1254,
+    Windows1255,
+    Windows1256,
+    Windows1257,
+    Windows1258,
+    XMacCyrillic,
+    Gbk,
+    Gb18030,
+    Big5,
+    EucJp,
+    Iso2022Jp,
+    ShiftJis,
+    EucKr,
+    Replacement,
+    XUserDefined,
 }
 
+/// The encoding's canonical WHATWG name (ASCII lowercase).
 pub fn Encoding.name(e: Encoding) -> str {
     match e {
         .Utf8 => "utf-8",
         .Ascii => "us-ascii",
         .Latin1 => "iso-8859-1",
         .Windows1252 => "windows-1252",
+        .Utf16Le => "utf-16le",
+        .Utf16Be => "utf-16be",
+        .Ibm866 => "ibm866",
+        .Iso8859_2 => "iso-8859-2",
+        .Iso8859_3 => "iso-8859-3",
+        .Iso8859_4 => "iso-8859-4",
+        .Iso8859_5 => "iso-8859-5",
+        .Iso8859_6 => "iso-8859-6",
+        .Iso8859_7 => "iso-8859-7",
+        .Iso8859_8 => "iso-8859-8",
+        .Iso8859_8I => "iso-8859-8-i",
+        .Iso8859_10 => "iso-8859-10",
+        .Iso8859_13 => "iso-8859-13",
+        .Iso8859_14 => "iso-8859-14",
+        .Iso8859_15 => "iso-8859-15",
+        .Iso8859_16 => "iso-8859-16",
+        .Koi8R => "koi8-r",
+        .Koi8U => "koi8-u",
+        .Macintosh => "macintosh",
+        .Windows874 => "windows-874",
+        .Windows1250 => "windows-1250",
+        .Windows1251 => "windows-1251",
+        .Windows1253 => "windows-1253",
+        .Windows1254 => "windows-1254",
+        .Windows1255 => "windows-1255",
+        .Windows1256 => "windows-1256",
+        .Windows1257 => "windows-1257",
+        .Windows1258 => "windows-1258",
+        .XMacCyrillic => "x-mac-cyrillic",
+        .Gbk => "gbk",
+        .Gb18030 => "gb18030",
+        .Big5 => "big5",
+        .EucJp => "euc-jp",
+        .Iso2022Jp => "iso-2022-jp",
+        .ShiftJis => "shift_jis",
+        .EucKr => "euc-kr",
+        .Replacement => "replacement",
+        .XUserDefined => "x-user-defined",
     }
 }
 
+/// Resolves a WHATWG Encoding label to its encoding ("get an encoding").
+/// Matching is ASCII case-insensitive with surrounding whitespace stripped; the
+/// complete label table (228 labels, generated from encodings.json) is in labels.blood.
 pub fn Encoding.from_name(name: str) -> Option<Encoding> {
     let lower = unicode.to_lower_ascii(name.trim())
-    match lower {
-        "utf-8" | "utf8" | "unicode-1-1-utf-8" => .Some(Encoding.Utf8),
-        "us-ascii" | "ascii" | "ansi_x3.4-1968" => .Some(Encoding.Ascii),
-        "iso-8859-1" | "iso8859-1" | "latin1" | "latin-1" | "l1" => .Some(Encoding.Latin1),
-        "windows-1252" | "cp1252" | "x-cp1252" | "win-1252" => .Some(Encoding.Windows1252),
-        _ => .None,
-    }
+    label_to_encoding(lower)
 }
 
-fn win1252_codepoint(b: u8) -> u32 {
-    match b {
-        0x80 => 0x20AC,
-        0x82 => 0x201A,
-        0x83 => 0x0192,
-        0x84 => 0x201E,
-        0x85 => 0x2026,
-        0x86 => 0x2020,
-        0x87 => 0x2021,
-        0x88 => 0x02C6,
-        0x89 => 0x2030,
-        0x8A => 0x0160,
-        0x8B => 0x2039,
-        0x8C => 0x0152,
-        0x8E => 0x017D,
-        0x91 => 0x2018,
-        0x92 => 0x2019,
-        0x93 => 0x201C,
-        0x94 => 0x201D,
-        0x95 => 0x2022,
-        0x96 => 0x2013,
-        0x97 => 0x2014,
-        0x98 => 0x02DC,
-        0x99 => 0x2122,
-        0x9A => 0x0161,
-        0x9B => 0x203A,
-        0x9C => 0x0153,
-        0x9E => 0x017E,
-        0x9F => 0x0178,
-        _ => b.to_u32(),
+/// Returns the encoding indicated by a leading byte order mark, if any
+/// (WHATWG Encoding Standard "BOM sniff": UTF-8, UTF-16BE, UTF-16LE).
+pub fn sniff_bom(bytes: [u8]) -> Option<Encoding> {
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return .Some(Encoding.Utf8)
     }
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        return .Some(Encoding.Utf16Be)
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        return .Some(Encoding.Utf16Le)
+    }
+    .None
 }
 
 /// Decodes bytes into `str`, replacing malformed sequences with U+FFFD.
+/// Follows the WHATWG "decode" algorithm: a leading BOM overrides `enc` and is
+/// stripped from the stream (UTF-8: EF BB BF; UTF-16BE: FE FF; UTF-16LE: FF FE).
 pub fn decode(bytes: [u8], enc: Encoding) -> str {
-    match enc {
-        .Utf8 => std.text.from_utf8_lossy(bytes),
-        .Ascii => {
-            let out = std.bytes.Bytes.new()
-            for b in bytes {
-                if b < 128 {
-                    out.push_byte(b)
-                } else {
-                    unicode.encode_codepoint(mut out, 0xFFFD)
-                }
-            }
-            out.to_str() ?? ""
-        },
-        .Latin1 => {
-            let out = std.bytes.Bytes.new()
-            for b in bytes {
-                unicode.encode_codepoint(mut out, b.to_u32())
-            }
-            out.to_str() ?? ""
-        },
-        .Windows1252 => {
-            let out = std.bytes.Bytes.new()
-            for b in bytes {
-                unicode.encode_codepoint(mut out, win1252_codepoint(b))
-            }
-            out.to_str() ?? ""
-        },
-    }
-}
-
-/// Picks an encoding from a Content-Type charset parameter, defaulting to UTF-8.
-pub fn sniff(content_type: str, bytes: [u8]) -> Encoding {
-    let lower = unicode.to_lower_ascii(content_type)
-    let idx = lower.find("charset=") ?? u64.MAX
-    if idx != u64.MAX {
-        let rest: view str = lower[idx + 8..]
-        let end = first_of(rest, "; \t")
-        let raw = rest[0..end].trim()
-        let name = if raw.len() >= 2 && (raw.starts_with("\"") || raw.starts_with("'")) { raw[1..raw.len() - 1].trim() } else { raw }
-        if Encoding.from_name(name) is .Some(e) { return e }
-    }
+    let chosen = enc
+    let start: u64 = 0
     if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-        return Encoding.Utf8
+        chosen = Encoding.Utf8
+        start = 3
+    } else if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        chosen = Encoding.Utf16Be
+        start = 2
+    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        chosen = Encoding.Utf16Le
+        start = 2
     }
-    Encoding.Utf8
+    let body = bytes[start..]
+    match chosen {
+        .Utf8 => decode_utf8(body),
+        .Ascii => decode_ascii(body),
+        .Latin1 => decode_latin1(body),
+        .Windows1252 => decode_single_byte(body, SB_WINDOWS_1252),
+        .Utf16Le => decode_utf16(body, false),
+        .Utf16Be => decode_utf16(body, true),
+        .Gbk | .Gb18030 => decode_gb18030(body),
+        .Big5 => decode_big5(body),
+        .EucJp => decode_euc_jp(body),
+        .Iso2022Jp => decode_iso_2022_jp(body),
+        .ShiftJis => decode_shift_jis(body),
+        .EucKr => decode_euc_kr(body),
+        .Replacement => decode_replacement(body),
+        .XUserDefined => decode_x_user_defined(body),
+        _ => decode_single_byte_encoding(body, chosen),
+    }
 }
 
-fn first_of(s: str, chars: str) -> u64 {
-    let best = s.len()
-    for i in 0..chars.len() {
-        let c = chars.byte(i)
-        for j in 0..s.len() {
-            if s.byte(j) == c {
-                if j < best { best = j }
-                break
+/// Picks an encoding for an HTML document (HTML §13.2.3.2 in LibTextCodec order):
+/// BOM -> HTTP Content-Type charset -> `<meta charset>` prescan (first 1024 bytes,
+/// including `http-equiv` pragma and XML declaration fallback) -> windows-1252 default.
+pub fn sniff(content_type: str, bytes: [u8]) -> Encoding {
+    let bom = sniff_bom(bytes)
+    if bom is .Some(e) { return e }
+    let header = sniff_content_type(content_type)
+    if header is .Some(e) { return e }
+    let meta = prescan_meta(bytes)
+    if meta is .Some(e) { return e }
+    Encoding.Windows1252
+}
+
+fn push_numeric_ref(mut out: std.bytes.Bytes, cp: u32) {
+    out.push_str("&#")
+    out.push_u64(cp.to_u64())
+    out.push_str(";")
+}
+
+/// WHATWG windows-1252 encoder (single-byte encoder + "html" error mode):
+/// representable code points map through index windows-1252; others become
+/// decimal numeric character references (`&#N;`).
+fn encode_windows_1252(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for c in text.chars() {
+        if c < 0x80 {
+            out.push_byte(c.to_u8())
+        } else {
+            let found = false
+            let p: u64 = 0
+            while p < 128 {
+                if SB_WINDOWS_1252[p].to_u32() == c {
+                    out.push_byte((p + 0x80).to_u8())
+                    found = true
+                    break
+                }
+                p += 1
+            }
+            if !found {
+                push_numeric_ref(mut out, c)
             }
         }
     }
-    best
+    out.into_vec()
+}
+
+fn encode_latin1(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for c in text.chars() {
+        if c <= 0xFF {
+            out.push_byte(c.to_u8())
+        } else {
+            push_numeric_ref(mut out, c)
+        }
+    }
+    out.into_vec()
+}
+
+fn encode_ascii(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for c in text.chars() {
+        if c < 0x80 {
+            out.push_byte(c.to_u8())
+        } else {
+            push_numeric_ref(mut out, c)
+        }
+    }
+    out.into_vec()
+}
+
+/// Encodes `text` for form submission. UTF-8 (WHATWG UTF-8 encoder) and
+/// windows-1252 (WHATWG single-byte encoder, "html" error mode -> `&#N;`) are
+/// implemented; `Latin1`/`Ascii` are compatibility encoders; all other encodings
+/// currently fall back to UTF-8.
+pub fn encode(text: str, enc: Encoding) -> Vec<u8> {
+    match enc {
+        .Utf8 => std.bytes.of_str(text),
+        .Windows1252 => encode_windows_1252(text),
+        .Latin1 => encode_latin1(text),
+        .Ascii => encode_ascii(text),
+        _ => std.bytes.of_str(text),
+    }
 }

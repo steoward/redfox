@@ -1,0 +1,150 @@
+namespace textcodec
+
+/// WHATWG UTF-8 decoder (Encoding Standard §8.1.1): invalid byte sequences are
+/// replaced with U+FFFD using the maximal-subpart rule (a valid prefix is one
+/// error, and the offending byte is reprocessed in the initial state).
+priv fn decode_utf8(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let cp: u32 = 0
+    let needed: u8 = 0
+    let seen: u8 = 0
+    let lower: u8 = 0x80
+    let upper: u8 = 0xBF
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b = bytes[i]
+        if needed == 0 {
+            if b < 0x80 {
+                out.push_byte(b)
+                i += 1
+            } else if b >= 0xC2 && b <= 0xDF {
+                needed = 1
+                cp = (b & 0x1F).to_u32()
+                i += 1
+            } else if b >= 0xE0 && b <= 0xEF {
+                if b == 0xE0 { lower = 0xA0 }
+                if b == 0xED { upper = 0x9F }
+                needed = 2
+                cp = (b & 0x0F).to_u32()
+                i += 1
+            } else if b >= 0xF0 && b <= 0xF4 {
+                if b == 0xF0 { lower = 0x90 }
+                if b == 0xF4 { upper = 0x8F }
+                needed = 3
+                cp = (b & 0x07).to_u32()
+                i += 1
+            } else {
+                unicode.encode_codepoint(mut out, 0xFFFD)
+                i += 1
+            }
+        } else if b < lower || b > upper {
+            cp = 0
+            needed = 0
+            seen = 0
+            lower = 0x80
+            upper = 0xBF
+            unicode.encode_codepoint(mut out, 0xFFFD)
+        } else {
+            lower = 0x80
+            upper = 0xBF
+            cp = (cp << 6) | (b & 0x3F).to_u32()
+            seen += 1
+            i += 1
+            if seen == needed {
+                let code = cp
+                cp = 0
+                needed = 0
+                seen = 0
+                unicode.encode_codepoint(mut out, code)
+            }
+        }
+    }
+    if needed != 0 {
+        unicode.encode_codepoint(mut out, 0xFFFD)
+    }
+    out.to_str() ?? ""
+}
+
+/// Shared UTF-16LE/BE decoder (Encoding Standard §14.2.1). Lone surrogates and a
+/// dangling byte at end of stream become U+FFFD; an unpaired leading surrogate
+/// followed by another code unit emits U+FFFD and reprocesses that code unit.
+priv fn decode_utf16(bytes: [u8], big_endian: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let lead_surrogate: u32 = 0
+    let i: u64 = 0
+    let n = bytes.len()
+    while i + 1 < n {
+        let b0 = bytes[i]
+        let b1 = bytes[i + 1]
+        let unit: u32 = if big_endian { (b0.to_u32() << 8) | b1.to_u32() } else { (b1.to_u32() << 8) | b0.to_u32() }
+        if lead_surrogate != 0 {
+            if unit >= 0xDC00 && unit <= 0xDFFF {
+                let scalar = ((lead_surrogate - 0xD800) << 10) + (unit - 0xDC00) + 0x10000
+                unicode.encode_codepoint(mut out, scalar)
+                lead_surrogate = 0
+                i += 2
+            } else {
+                unicode.encode_codepoint(mut out, 0xFFFD)
+                lead_surrogate = 0
+            }
+        } else if unit >= 0xD800 && unit <= 0xDBFF {
+            lead_surrogate = unit
+            i += 2
+        } else if unit >= 0xDC00 && unit <= 0xDFFF {
+            unicode.encode_codepoint(mut out, 0xFFFD)
+            i += 2
+        } else {
+            unicode.encode_codepoint(mut out, unit)
+            i += 2
+        }
+    }
+    if i < n || lead_surrogate != 0 {
+        unicode.encode_codepoint(mut out, 0xFFFD)
+    }
+    out.to_str() ?? ""
+}
+
+/// Legacy `us-ascii` decoder kept for compatibility: bytes >= 0x80 become U+FFFD.
+priv fn decode_ascii(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if b < 0x80 {
+            out.push_byte(b)
+        } else {
+            unicode.encode_codepoint(mut out, 0xFFFD)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Legacy `iso-8859-1` decoder kept for compatibility: every byte maps to the
+/// code point of the same value (ISO-8859-1, not WHATWG windows-1252).
+priv fn decode_latin1(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        unicode.encode_codepoint(mut out, b.to_u32())
+    }
+    out.to_str() ?? ""
+}
+
+/// WHATWG x-user-defined decoder: ASCII passes through, 0x80..0xFF map to U+F780..U+F7FF.
+priv fn decode_x_user_defined(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if b < 0x80 {
+            out.push_byte(b)
+        } else {
+            unicode.encode_codepoint(mut out, 0xF780 + (b - 0x80).to_u32())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// WHATWG replacement decoder: a non-empty stream yields exactly one U+FFFD.
+priv fn decode_replacement(bytes: [u8]) -> str {
+    if bytes.len() == 0 {
+        return ""
+    }
+    "\u{FFFD}"
+}

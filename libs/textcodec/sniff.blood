@@ -1,0 +1,442 @@
+namespace textcodec
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 0x09 || b == 0x0A || b == 0x0C || b == 0x0D || b == 0x20
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn append_lower_byte(mut buf: std.bytes.Bytes, b: u8) {
+    let lb = ascii_lower_byte(b)
+    if lb < 0x80 {
+        buf.push_byte(lb)
+    } else {
+        unicode.encode_codepoint(mut buf, lb.to_u32())
+    }
+}
+
+fn find_gt(bytes: [u8], from: u64, limit: u64) -> u64 {
+    let i = from
+    while i < limit {
+        if bytes[i] == '>' { return i }
+        i += 1
+    }
+    u64.MAX
+}
+
+/// Parses the `charset` parameter out of a Content-Type header value.
+/// Handles optional whitespace around `=`, quoted values, and extra parameters.
+pub fn sniff_content_type(content_type: str) -> Option<Encoding> {
+    let n = content_type.len()
+    let i: u64 = 0
+    while i < n && content_type.byte(i) != ';' { i += 1 }
+    while i < n {
+        i += 1
+        while i < n && is_ascii_ws(content_type.byte(i)) { i += 1 }
+        let name_start = i
+        while i < n && content_type.byte(i) != '=' && content_type.byte(i) != ';' { i += 1 }
+        let name = unicode.to_lower_ascii(content_type[name_start..i].trim())
+        if i >= n { break }
+        if content_type.byte(i) == ';' { continue }
+        i += 1
+        while i < n && is_ascii_ws(content_type.byte(i)) { i += 1 }
+        let value = ""
+        if i < n && (content_type.byte(i) == '"' || content_type.byte(i) == '\'') {
+            let quote = content_type.byte(i)
+            i += 1
+            let value_start = i
+            while i < n && content_type.byte(i) != quote { i += 1 }
+            value = content_type[value_start..i].clone()
+            if i < n { i += 1 }
+            while i < n && content_type.byte(i) != ';' { i += 1 }
+        } else {
+            let value_start = i
+            while i < n && content_type.byte(i) != ';' { i += 1 }
+            value = content_type[value_start..i].trim()
+        }
+        if name == "charset" {
+            let found = Encoding.from_name(value)
+            if found is .Some(e) { return .Some(e) }
+        }
+    }
+    .None
+}
+
+fn matches_charset_at(s: str, at: u64) -> bool {
+    let target = "charset"
+    for k in 0..7 {
+        let lb = ascii_lower_byte(s.byte(at + k))
+        if lb != target.byte(k) { return false }
+    }
+    true
+}
+
+/// HTML §2.5.3 "extracting a character encoding from a meta element": finds
+/// `charset=...` inside a `content` attribute value and resolves the label.
+pub fn extract_charset_from_meta(value: str) -> Option<Encoding> {
+    let n = value.len()
+    let pos: u64 = 0
+    while pos < n {
+        let found = u64.MAX
+        let j = pos
+        while j + 7 <= n {
+            if matches_charset_at(value, j) {
+                found = j
+                break
+            }
+            j += 1
+        }
+        if found == u64.MAX { return .None }
+        let p = found + 7
+        while p < n && is_ascii_ws(value.byte(p)) { p += 1 }
+        if p >= n { return .None }
+        if value.byte(p) != '=' {
+            pos = p
+        } else {
+            p += 1
+            while p < n && is_ascii_ws(value.byte(p)) { p += 1 }
+            if p >= n { return .None }
+            let b = value.byte(p)
+            if b == '"' || b == '\'' {
+                p += 1
+                let start = p
+                let end = u64.MAX
+                while p < n {
+                    if value.byte(p) == b {
+                        end = p
+                        break
+                    }
+                    p += 1
+                }
+                if end == u64.MAX { return .None }
+                return Encoding.from_name(value[start..end])
+            }
+            let start = p
+            while p < n && !is_ascii_ws(value.byte(p)) && value.byte(p) != ';' { p += 1 }
+            return Encoding.from_name(value[start..p])
+        }
+    }
+    .None
+}
+
+/// Result of the HTML prescan "get an attribute" algorithm.
+struct ScanAttr {
+    name: str,
+    value: str,
+    pos: u64,
+    found: bool,
+    aborted: bool,
+}
+
+/// HTML prescan "get an attribute" (§13.2.3.2): reads one lowercased attribute
+/// name/value from the `<meta ...>` tag starting at `start`; `aborted` means the
+/// 1024-byte prescan window ran out mid-attribute.
+fn scan_attribute(bytes: [u8], start: u64, limit: u64) -> ScanAttr {
+    let pos = start
+    while pos < limit && (is_ascii_ws(bytes[pos]) || bytes[pos] == '/') { pos += 1 }
+    if pos >= limit {
+        return ScanAttr { name: "", value: "", pos, found: false, aborted: true }
+    }
+    if bytes[pos] == '>' {
+        return ScanAttr { name: "", value: "", pos, found: false, aborted: false }
+    }
+    let name_buf = std.bytes.Bytes.new()
+    let value_buf = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let phase: u8 = 0
+    let done = false
+    let aborted = false
+    while !done && !aborted {
+        if pos >= limit {
+            aborted = true
+        } else {
+            let b = bytes[pos]
+            if phase == 0 {
+                if b == '=' && !name_buf.is_empty() {
+                    pos += 1
+                    phase = 2
+                } else if is_ascii_ws(b) {
+                    phase = 1
+                } else if b == '/' || b == '>' {
+                    done = true
+                } else {
+                    append_lower_byte(mut name_buf, b)
+                    pos += 1
+                }
+            } else if phase == 1 {
+                if is_ascii_ws(b) {
+                    pos += 1
+                } else if b == '=' {
+                    pos += 1
+                    phase = 2
+                } else {
+                    done = true
+                }
+            } else if phase == 2 {
+                if is_ascii_ws(b) {
+                    pos += 1
+                } else if b == '>' {
+                    done = true
+                } else if b == '"' || b == '\'' {
+                    quote = b
+                    pos += 1
+                    phase = 4
+                } else {
+                    phase = 5
+                }
+            } else if phase == 4 {
+                if b == quote {
+                    pos += 1
+                    done = true
+                } else {
+                    append_lower_byte(mut value_buf, b)
+                    pos += 1
+                }
+            } else {
+                if is_ascii_ws(b) || b == '>' {
+                    done = true
+                } else {
+                    append_lower_byte(mut value_buf, b)
+                    pos += 1
+                }
+            }
+        }
+    }
+    if aborted {
+        return ScanAttr { name: "", value: "", pos, found: false, aborted: true }
+    }
+    ScanAttr {
+        name: name_buf.to_str() ?? "",
+        value: value_buf.to_str() ?? "",
+        pos,
+        found: true,
+        aborted: false,
+    }
+}
+
+fn is_meta_start(bytes: [u8], pos: u64) -> bool {
+    let m = ascii_lower_byte(bytes[pos + 1])
+    let e = ascii_lower_byte(bytes[pos + 2])
+    let t = ascii_lower_byte(bytes[pos + 3])
+    let a = ascii_lower_byte(bytes[pos + 4])
+    if m != 'm' || e != 'e' || t != 't' || a != 'a' { return false }
+    let d = bytes[pos + 5]
+    d == 0x09 || d == 0x0A || d == 0x0C || d == 0x0D || d == 0x20 || d == 0x2F
+}
+
+fn is_tag_start(bytes: [u8], pos: u64) -> bool {
+    let b1 = bytes[pos + 1]
+    if (b1 >= 'A' && b1 <= 'Z') || (b1 >= 'a' && b1 <= 'z') { return true }
+    if b1 == '/' {
+        let b2 = bytes[pos + 2]
+        return (b2 >= 'A' && b2 <= 'Z') || (b2 >= 'a' && b2 <= 'z')
+    }
+    false
+}
+
+fn bytes_match_at(bytes: [u8], at: u64, needle: str) -> bool {
+    for k in 0..needle.len() {
+        if bytes[at + k] != needle.byte(k) { return false }
+    }
+    true
+}
+
+/// HTML §13.2.3.2 "get an XML encoding": when the prescan aborts without an
+/// encoding, a leading `<?xml ... encoding="..."?>` declaration is still honored
+/// (UTF-16 results are changed to UTF-8).
+pub fn xml_encoding(bytes: [u8]) -> Option<Encoding> {
+    let n = bytes.len()
+    if n < 5 { return .None }
+    if bytes[0] != '<' || bytes[1] != '?' || bytes[2] != 'x' || bytes[3] != 'm' || bytes[4] != 'l' {
+        return .None
+    }
+    let gt = find_gt(bytes, 1, n)
+    if gt == u64.MAX { return .None }
+    let needle = "encoding"
+    let found = u64.MAX
+    let j: u64 = 0
+    while j + 8 <= gt {
+        if bytes_match_at(bytes, j, needle) {
+            found = j
+            break
+        }
+        j += 1
+    }
+    if found == u64.MAX { return .None }
+    let p = found + 8
+    while p < n && bytes[p] <= 0x20 { p += 1 }
+    if p >= n || bytes[p] != '=' { return .None }
+    p += 1
+    while p < n && bytes[p] <= 0x20 { p += 1 }
+    if p >= n { return .None }
+    let quote = bytes[p]
+    if quote != '"' && quote != '\'' { return .None }
+    p += 1
+    let end = u64.MAX
+    let k = p
+    while k < n {
+        if bytes[k] == quote {
+            end = k
+            break
+        }
+        k += 1
+    }
+    if end == u64.MAX { return .None }
+    let buf = std.bytes.Bytes.new()
+    let m = p
+    while m < end {
+        if bytes[m] <= 0x20 { return .None }
+        buf.push_byte(bytes[m])
+        m += 1
+    }
+    let label = buf.to_str() ?? ""
+    let found_enc = Encoding.from_name(label)
+    if found_enc is .Some(e) {
+        if e == Encoding.Utf16Le || e == Encoding.Utf16Be {
+            return .Some(Encoding.Utf8)
+        }
+        return .Some(e)
+    }
+    .None
+}
+
+/// HTML §13.2.3.2 "prescan a byte stream to determine its encoding", applied to
+/// the first 1024 bytes: handles `<!-- -->` comments, `<meta charset>` and
+/// `<meta http-equiv="Content-Type" content="...; charset=...">` (pragma
+/// required for the content attribute), and the UTF-16 XML declaration prefixes.
+/// Returns null when no declaration is found; falls back to `xml_encoding`.
+pub fn prescan_meta(bytes: [u8]) -> Option<Encoding> {
+    let limit = if bytes.len() < 1024 { bytes.len() } else { 1024 }
+    if limit >= 6 {
+        if bytes[0] == 0x3C && bytes[1] == 0x00 && bytes[2] == 0x3F && bytes[3] == 0x00 && bytes[4] == 0x78 && bytes[5] == 0x00 {
+            return .Some(Encoding.Utf16Le)
+        }
+        if bytes[0] == 0x00 && bytes[1] == 0x3C && bytes[2] == 0x00 && bytes[3] == 0x3F && bytes[4] == 0x00 && bytes[5] == 0x78 {
+            return .Some(Encoding.Utf16Be)
+        }
+    }
+    let pos: u64 = 0
+    while true {
+        if pos >= limit {
+            return xml_encoding(bytes)
+        }
+        if bytes[pos] == '<' {
+            if pos + 5 >= limit {
+                return xml_encoding(bytes)
+            }
+            let b1 = bytes[pos + 1]
+            if b1 == '!' && bytes[pos + 2] == '-' && bytes[pos + 3] == '-' {
+                let found = false
+                let j = pos + 2
+                while j + 2 < limit {
+                    if bytes[j] == '-' && bytes[j + 1] == '-' && bytes[j + 2] == '>' {
+                        pos = j + 2
+                        found = true
+                        break
+                    }
+                    j += 1
+                }
+                if !found {
+                    return xml_encoding(bytes)
+                }
+            } else if is_meta_start(bytes, pos) {
+                let p = pos + 5
+                let got_pragma = false
+                let need_pragma: u8 = 0
+                let charset_state: u8 = 0
+                let charset = Encoding.Windows1252
+                let seen_http_equiv = false
+                let seen_content = false
+                let seen_charset = false
+                let meta_done = false
+                let aborted = false
+                while !meta_done && !aborted {
+                    let a = scan_attribute(bytes, p, limit)
+                    if a.aborted {
+                        aborted = true
+                    } else {
+                        p = a.pos
+                        if !a.found {
+                            meta_done = true
+                        } else if a.name == "http-equiv" {
+                            if !seen_http_equiv {
+                                seen_http_equiv = true
+                                if a.value == "content-type" {
+                                    got_pragma = true
+                                }
+                            }
+                        } else if a.name == "content" {
+                            if !seen_content {
+                                seen_content = true
+                                if charset_state == 0 {
+                                    let extracted = extract_charset_from_meta(a.value)
+                                    if extracted is .Some(e) {
+                                        charset = e
+                                        charset_state = 2
+                                        need_pragma = 2
+                                    }
+                                }
+                            }
+                        } else if a.name == "charset" {
+                            if !seen_charset {
+                                seen_charset = true
+                                let got = Encoding.from_name(a.value)
+                                if got is .Some(e) {
+                                    charset = e
+                                    charset_state = 2
+                                } else {
+                                    charset_state = 1
+                                }
+                                need_pragma = 1
+                            }
+                        }
+                    }
+                }
+                if aborted {
+                    return xml_encoding(bytes)
+                }
+                pos = p
+                if need_pragma != 0 {
+                    if !(need_pragma == 2 && !got_pragma) && charset_state == 2 {
+                        let chosen = charset
+                        if chosen == Encoding.Utf16Le || chosen == Encoding.Utf16Be {
+                            return .Some(Encoding.Utf8)
+                        }
+                        if chosen == Encoding.XUserDefined {
+                            return .Some(Encoding.Windows1252)
+                        }
+                        return .Some(chosen)
+                    }
+                }
+            } else if is_tag_start(bytes, pos) {
+                let p = pos + 1
+                while p < limit && !is_ascii_ws(bytes[p]) && bytes[p] != '>' { p += 1 }
+                if p >= limit {
+                    return xml_encoding(bytes)
+                }
+                let attrs_done = false
+                while !attrs_done {
+                    let a = scan_attribute(bytes, p, limit)
+                    if a.aborted {
+                        return xml_encoding(bytes)
+                    }
+                    p = a.pos
+                    if !a.found {
+                        attrs_done = true
+                    }
+                }
+                pos = p
+            } else if b1 == '!' || b1 == '/' || b1 == '?' {
+                let gt = find_gt(bytes, pos + 1, limit)
+                if gt == u64.MAX {
+                    return xml_encoding(bytes)
+                }
+                pos = gt
+            }
+        }
+        pos += 1
+    }
+    .None
+}

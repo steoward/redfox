@@ -1,0 +1,728 @@
+namespace gfx
+
+const GFX_AA_SUB: u64 = 8
+
+/// Fill rule for path rasterization (SVG / Canvas semantics).
+@derive(Copy, Eq, Show)
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+/// Stroke line cap style.
+@derive(Copy, Eq, Show)
+pub enum LineCap {
+    Butt,
+    Round,
+    Square,
+}
+
+/// Stroke line join style.
+@derive(Copy, Eq, Show)
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// Compositing blend modes (CSS Compositing and Blending Level 1 subset).
+@derive(Copy, Eq, Show)
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    Add,
+}
+
+/// One color stop of a gradient; `offset` is in [0, 1].
+@derive(Copy)
+pub struct GradientStop {
+    pub offset: f64,
+    pub color: core.Color,
+}
+
+/// Linear gradient from (x0, y0) to (x1, y1). Stops are sorted by offset.
+pub struct LinearGradient {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    pub stops: Vec<GradientStop>,
+}
+
+/// Radial gradient centered at (cx, cy) with radius `r`. Stops are sorted by offset.
+pub struct RadialGradient {
+    pub cx: f64,
+    pub cy: f64,
+    pub r: f64,
+    pub stops: Vec<GradientStop>,
+}
+
+/// Paint source: solid color, linear gradient, or radial gradient.
+pub enum Paint {
+    Solid { color: core.Color },
+    Linear { gradient: LinearGradient },
+    Radial { gradient: RadialGradient },
+}
+
+fn rf_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn rf_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn rf_imax(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn rf_imin(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+fn rf_to_u8(v: f64) -> u8 {
+    let x = (v * 255.0 + 0.5).floor()
+    if x <= 0.0 { return 0u8 }
+    if x >= 255.0 { return 255u8 }
+    x.to_i64().to_u8()
+}
+
+fn sort_stops(stops: Vec<GradientStop>) -> Vec<GradientStop> {
+    let s = stops.clone()
+    let n = s.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = s[i]
+        let j = i
+        while j > 0 && s[j - 1].offset > cur.offset {
+            s[j] = s[j - 1]
+            j -= 1
+        }
+        s[j] = cur
+        i += 1
+    }
+    s
+}
+
+pub fn LinearGradient.new(x0: f64, y0: f64, x1: f64, y1: f64, stops: Vec<GradientStop>) -> LinearGradient {
+    LinearGradient { x0, y0, x1, y1, stops: sort_stops(stops) }
+}
+
+pub fn RadialGradient.new(cx: f64, cy: f64, r: f64, stops: Vec<GradientStop>) -> RadialGradient {
+    RadialGradient { cx, cy, r, stops: sort_stops(stops) }
+}
+
+fn lerp_color(a: core.Color, b: core.Color, u: f64) -> core.Color {
+    let ar = a.r.to_f64()
+    let ag = a.g.to_f64()
+    let ab = a.b.to_f64()
+    let aa = a.a.to_f64()
+    let r = ar + (b.r.to_f64() - ar) * u
+    let g = ag + (b.g.to_f64() - ag) * u
+    let bl = ab + (b.b.to_f64() - ab) * u
+    let al = aa + (b.a.to_f64() - aa) * u
+    core.Color { r: rf_to_u8(r / 255.0), g: rf_to_u8(g / 255.0), b: rf_to_u8(bl / 255.0), a: rf_to_u8(al / 255.0) }
+}
+
+/// Samples a sorted gradient stop list at parameter `t` (clamped to [0, 1]).
+pub fn sample_stops(stops: Vec<GradientStop>, t: f64) -> core.Color {
+    let n = stops.len()
+    if n == 0 { return core.Color.transparent() }
+    let tt = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    if tt <= stops[0].offset { return stops[0].color }
+    if tt >= stops[n - 1].offset { return stops[n - 1].color }
+    let i: u64 = 1
+    while i < n {
+        let a = stops[i - 1]
+        let b = stops[i]
+        if tt <= b.offset {
+            let span = b.offset - a.offset
+            let u = if span <= 1e-9 { 1.0 } else { (tt - a.offset) / span }
+            return lerp_color(a.color, b.color, u)
+        }
+        i += 1
+    }
+    stops[n - 1].color
+}
+
+fn paint_at(paint: Paint, x: f64, y: f64) -> core.Color {
+    match paint {
+        .Solid { color } => color,
+        .Linear { gradient } => {
+            let dx = gradient.x1 - gradient.x0
+            let dy = gradient.y1 - gradient.y0
+            let denom = dx * dx + dy * dy
+            let t = if denom <= 1e-12 { 0.0 } else { ((x - gradient.x0) * dx + (y - gradient.y0) * dy) / denom }
+            sample_stops(gradient.stops, t)
+        }
+        .Radial { gradient } => {
+            let ddx = x - gradient.cx
+            let ddy = y - gradient.cy
+            let t = if gradient.r <= 1e-9 { 0.0 } else { (ddx * ddx + ddy * ddy).sqrt() / gradient.r }
+            sample_stops(gradient.stops, t)
+        }
+    }
+}
+
+fn blend_channel(mode: BlendMode, cb: f64, cs: f64) -> f64 {
+    match mode {
+        .Normal => cs,
+        .Multiply => cb * cs,
+        .Screen => cb + cs - cb * cs,
+        .Overlay => if cb <= 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) },
+        .Darken => if cb < cs { cb } else { cs },
+        .Lighten => if cb > cs { cb } else { cs },
+        .Add => {
+            let s = cb + cs
+            if s > 1.0 { 1.0 } else { s }
+        }
+    }
+}
+
+fn blend_pixel_cov(mut b: Bitmap, x: i64, y: i64, src: core.Color, cov: f64, mode: BlendMode) {
+    if x < 0 || y < 0 || x >= b.width.to_i64() || y >= b.height.to_i64() { return }
+    if cov <= 0.0 { return }
+    let c = if cov > 1.0 { 1.0 } else { cov }
+    let idx = (y.to_u64() * b.width + x.to_u64()) * 4
+    let asrc = (src.a.to_f64() / 255.0) * c
+    if asrc <= 0.0 { return }
+    let dr = b.pixels[idx].to_f64() / 255.0
+    let dg = b.pixels[idx + 1].to_f64() / 255.0
+    let db = b.pixels[idx + 2].to_f64() / 255.0
+    let dab = b.pixels[idx + 3].to_f64() / 255.0
+    let ao = asrc + dab * (1.0 - asrc)
+    if ao <= 0.0 {
+        b.pixels[idx] = 0
+        b.pixels[idx + 1] = 0
+        b.pixels[idx + 2] = 0
+        b.pixels[idx + 3] = 0
+        return
+    }
+    let sr = src.r.to_f64() / 255.0
+    let sg = src.g.to_f64() / 255.0
+    let sb = src.b.to_f64() / 255.0
+    let br = blend_channel(mode, dr, sr)
+    let bg = blend_channel(mode, dg, sg)
+    let bb = blend_channel(mode, db, sb)
+    let csr = (1.0 - dab) * sr + dab * br
+    let csg = (1.0 - dab) * sg + dab * bg
+    let csb = (1.0 - dab) * sb + dab * bb
+    let outr = (asrc * csr + dab * dr * (1.0 - asrc)) / ao
+    let outg = (asrc * csg + dab * dg * (1.0 - asrc)) / ao
+    let outb = (asrc * csb + dab * db * (1.0 - asrc)) / ao
+    b.pixels[idx] = rf_to_u8(outr)
+    b.pixels[idx + 1] = rf_to_u8(outg)
+    b.pixels[idx + 2] = rf_to_u8(outb)
+    b.pixels[idx + 3] = rf_to_u8(ao)
+}
+
+/// Composites a single pixel with the given blend mode and coverage in [0, 1].
+pub fn blend_pixel(mut b: Bitmap, x: i64, y: i64, c: core.Color, mode: BlendMode) {
+    blend_pixel_cov(mut b, x, y, c, 1.0, mode)
+}
+
+/// Fills an axis-aligned rectangle using a blend mode (no anti-aliasing needed).
+pub fn fill_rect_blend(mut b: Bitmap, rect: core.Rect, c: core.Color, mode: BlendMode) {
+    let x0 = if rect.x < 0 { 0 } else { rect.x }
+    let y0 = if rect.y < 0 { 0 } else { rect.y }
+    let bw = b.width.to_i64()
+    let bh = b.height.to_i64()
+    let x1 = if rect.x + rect.width > bw { bw } else { rect.x + rect.width }
+    let y1 = if rect.y + rect.height > bh { bh } else { rect.y + rect.height }
+    if x1 <= x0 || y1 <= y0 { return }
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            blend_pixel_cov(mut b, x, y, c, 1.0, mode)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Fills a rectangle intersected with `clip`.
+pub fn fill_rect_clipped(mut b: Bitmap, rect: core.Rect, clip: core.Rect, color: core.Color) {
+    let r = rect.intersect(clip)
+    if r.is_empty() { return }
+    b.fill_rect(r, color)
+}
+
+/// Copies `src` onto `dst` at (dx, dy), restricted to `clip` (uses normal alpha blending).
+pub fn blit_clipped(mut dst: Bitmap, src: Bitmap, dx: i64, dy: i64, clip: core.Rect) {
+    let y: i64 = 0
+    while y < src.height.to_i64() {
+        let x: i64 = 0
+        while x < src.width.to_i64() {
+            let px = dx + x
+            let py = dy + y
+            if clip.contains(px, py) {
+                let c = src.pixel(x, y)
+                if c.a > 0 { dst.set_pixel(px, py, c) }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+@derive(Copy)
+struct Edge {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    dir: i32,
+}
+
+fn build_edges(flat: FlatPath) -> Vec<Edge> {
+    let edges = Vec.new<Edge>()
+    for contour in flat.contours {
+        let n = contour.points.len()
+        if n < 2 { continue }
+        let i: u64 = 0
+        while i < n {
+            let p = contour.points[i]
+            let q = if i + 1 < n { contour.points[i + 1] } else { contour.points[0] }
+            if p.y != q.y {
+                let dir: i32 = if q.y > p.y { 1 } else { -1 }
+                edges.push(Edge { x0: p.x, y0: p.y, x1: q.x, y1: q.y, dir })
+            }
+            i += 1
+        }
+    }
+    edges
+}
+
+fn add_span(mut row: Vec<f64>, rx0: i64, rx1: i64, xa: f64, xb: f64) {
+    let a = if xa < rx0.to_f64() { rx0.to_f64() } else { xa }
+    let b = if xb > rx1.to_f64() { rx1.to_f64() } else { xb }
+    if b <= a { return }
+    let first = a.floor().to_i64()
+    let last = b.ceil().to_i64()
+    let p = first
+    while p < last {
+        let l = if a > p.to_f64() { a } else { p.to_f64() }
+        let r = if b < (p + 1).to_f64() { b } else { (p + 1).to_f64() }
+        if r > l {
+            let idx = (p - rx0).to_u64()
+            row[idx] = row[idx] + (r - l)
+        }
+        p += 1
+    }
+}
+
+fn fill_flat_clipped(mut b: Bitmap, flat: FlatPath, paint: Paint, rule: FillRule, clip: core.Rect) {
+    let edges = build_edges(flat)
+    if edges.len() == 0 { return }
+    let bw = b.width.to_i64()
+    let bh = b.height.to_i64()
+    let cx0 = if clip.x > 0 { clip.x } else { 0 }
+    let cy0 = if clip.y > 0 { clip.y } else { 0 }
+    let cx1 = if clip.x + clip.width < bw { clip.x + clip.width } else { bw }
+    let cy1 = if clip.y + clip.height < bh { clip.y + clip.height } else { bh }
+    if cx1 <= cx0 || cy1 <= cy0 { return }
+    let bmin_x = rf_min(edges[0].x0, edges[0].x1)
+    let bmax_x = rf_max(edges[0].x0, edges[0].x1)
+    let bmin_y = rf_min(edges[0].y0, edges[0].y1)
+    let bmax_y = rf_max(edges[0].y0, edges[0].y1)
+    for e in edges {
+        bmin_x = rf_min(bmin_x, rf_min(e.x0, e.x1))
+        bmax_x = rf_max(bmax_x, rf_max(e.x0, e.x1))
+        bmin_y = rf_min(bmin_y, rf_min(e.y0, e.y1))
+        bmax_y = rf_max(bmax_y, rf_max(e.y0, e.y1))
+    }
+    let rx0 = rf_imax(bmin_x.floor().to_i64(), cx0)
+    let rx1 = rf_imin(bmax_x.ceil().to_i64(), cx1)
+    let ry0 = rf_imax(bmin_y.floor().to_i64(), cy0)
+    let ry1 = rf_imin(bmax_y.ceil().to_i64(), cy1)
+    if rx1 <= rx0 || ry1 <= ry0 { return }
+    let rw = (rx1 - rx0).to_u64()
+    let row = Vec.new<f64>()
+    let zi: u64 = 0
+    while zi < rw {
+        row.push(0.0)
+        zi += 1
+    }
+    let sub_n = GFX_AA_SUB.to_f64()
+    let y = ry0
+    while y < ry1 {
+        let k: u64 = 0
+        while k < rw {
+            row[k] = 0.0
+            k += 1
+        }
+        let s: u64 = 0
+        while s < GFX_AA_SUB {
+            let ys = y.to_f64() + (s.to_f64() + 0.5) / sub_n
+            let xs = Vec.new<f64>()
+            let dirs = Vec.new<i32>()
+            for e in edges {
+                if (e.y0 <= ys && e.y1 > ys) || (e.y1 <= ys && e.y0 > ys) {
+                    let x = e.x0 + (ys - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0)
+                    let m = xs.len()
+                    xs.push(x)
+                    dirs.push(e.dir)
+                    let j = m
+                    while j > 0 && xs[j - 1] > x {
+                        xs[j] = xs[j - 1]
+                        dirs[j] = dirs[j - 1]
+                        j -= 1
+                    }
+                    xs[j] = x
+                    dirs[j] = e.dir
+                }
+            }
+            let winding: i32 = 0
+            let cnt = xs.len()
+            let i: u64 = 0
+            while i + 1 < cnt {
+                winding += dirs[i]
+                let inside = match rule {
+                    .NonZero => winding != 0,
+                    .EvenOdd => (winding & 1) != 0,
+                }
+                if inside {
+                    let xa = xs[i]
+                    let xb = xs[i + 1]
+                    if xb > xa { add_span(mut row, rx0, rx1, xa, xb) }
+                }
+                i += 1
+            }
+            s += 1
+        }
+        let px = rx0
+        while px < rx1 {
+            let cov = row[(px - rx0).to_u64()] / sub_n
+            if cov > 0.0001 {
+                let color = paint_at(paint, px.to_f64() + 0.5, y.to_f64() + 0.5)
+                blend_pixel_cov(mut b, px, y, color, cov, BlendMode.Normal)
+            }
+            px += 1
+        }
+        y += 1
+    }
+}
+
+/// Fills a path with a paint source, using anti-aliased coverage (8x vertical
+/// supersampling with analytic horizontal coverage) and the given fill rule.
+pub fn fill_path_paint_clipped(mut b: Bitmap, path: Path, paint: Paint, rule: FillRule, clip: core.Rect) {
+    let flat = flatten_path(path)
+    fill_flat_clipped(mut b, flat, paint, rule, clip)
+}
+
+/// Fills a path with a paint source, using the full bitmap bounds as clip.
+pub fn fill_path_paint(mut b: Bitmap, path: Path, paint: Paint, rule: FillRule) {
+    let clip = core.Rect.new(0, 0, b.width.to_i64(), b.height.to_i64())
+    fill_path_paint_clipped(mut b, path, paint, rule, clip)
+}
+
+/// Fills a path with a solid color, clipped to `clip`.
+pub fn fill_path_clipped(mut b: Bitmap, path: Path, color: core.Color, rule: FillRule, clip: core.Rect) {
+    fill_path_paint_clipped(mut b, path, Paint.Solid { color }, rule, clip)
+}
+
+/// Fills a path with a solid color using anti-aliasing.
+pub fn fill_path(mut b: Bitmap, path: Path, color: core.Color, rule: FillRule) {
+    let clip = core.Rect.new(0, 0, b.width.to_i64(), b.height.to_i64())
+    fill_path_clipped(mut b, path, color, rule, clip)
+}
+
+/// Fills a rectangle with a linear gradient (path-based, anti-aliased edges).
+pub fn fill_rect_linear_gradient(mut b: Bitmap, rect: core.Rect, gradient: LinearGradient) {
+    let p = Path.new()
+    p.rect(rect.x.to_f64(), rect.y.to_f64(), rect.width.to_f64(), rect.height.to_f64())
+    fill_path_paint(mut b, p, Paint.Linear { gradient: gradient.clone() }, FillRule.NonZero)
+}
+
+/// Fills a rectangle with a radial gradient (path-based, anti-aliased edges).
+pub fn fill_rect_radial_gradient(mut b: Bitmap, rect: core.Rect, gradient: RadialGradient) {
+    let p = Path.new()
+    p.rect(rect.x.to_f64(), rect.y.to_f64(), rect.width.to_f64(), rect.height.to_f64())
+    fill_path_paint(mut b, p, Paint.Radial { gradient: gradient.clone() }, FillRule.NonZero)
+}
+
+/// Builds a rounded-rectangle path.
+pub fn rounded_rect_path(x: f64, y: f64, w: f64, h: f64, radius: f64) -> Path {
+    let p = Path.new()
+    p.rounded_rect(x, y, w, h, radius)
+    p
+}
+
+/// Fills a rounded rectangle with a paint source.
+pub fn fill_rect_rounded_paint(mut b: Bitmap, rect: core.Rect, radius: f64, paint: Paint) {
+    if rect.is_empty() { return }
+    if radius <= 0.0 {
+        match paint {
+            .Solid { color } => { b.fill_rect(rect, color) }
+            _ => {
+                let p = Path.new()
+                p.rect(rect.x.to_f64(), rect.y.to_f64(), rect.width.to_f64(), rect.height.to_f64())
+                fill_path_paint(mut b, p, paint, FillRule.NonZero)
+            }
+        }
+        return
+    }
+    let p = rounded_rect_path(rect.x.to_f64(), rect.y.to_f64(), rect.width.to_f64(), rect.height.to_f64(), radius)
+    fill_path_paint(mut b, p, paint, FillRule.NonZero)
+}
+
+/// Fills a rounded rectangle with a solid color, anti-aliased.
+pub fn fill_rect_rounded(mut b: Bitmap, rect: core.Rect, radius: f64, color: core.Color) {
+    fill_rect_rounded_paint(mut b, rect, radius, Paint.Solid { color })
+}
+
+/// Fills a rounded rectangle with a linear gradient.
+pub fn fill_rect_rounded_linear_gradient(mut b: Bitmap, rect: core.Rect, radius: f64, gradient: LinearGradient) {
+    fill_rect_rounded_paint(mut b, rect, radius, Paint.Linear { gradient: gradient.clone() })
+}
+
+/// Strokes a rounded rectangle outline with a solid color.
+pub fn stroke_rect_rounded(mut b: Bitmap, rect: core.Rect, radius: f64, width: f64, color: core.Color) {
+    let p = rounded_rect_path(rect.x.to_f64(), rect.y.to_f64(), rect.width.to_f64(), rect.height.to_f64(), radius)
+    stroke_path(mut b, p, width, color)
+}
+
+/// Fills a circle with a solid color, anti-aliased.
+pub fn fill_circle(mut b: Bitmap, cx: f64, cy: f64, r: f64, color: core.Color) {
+    let p = Path.new()
+    p.circle(cx, cy, r)
+    fill_path(mut b, p, color, FillRule.NonZero)
+}
+
+fn circle_poly(cx: f64, cy: f64, r: f64, segs: u64) -> Vec<Pt> {
+    let pts = Vec.new<Pt>()
+    let n = if segs < 8 { 8 } else { segs }
+    let i: u64 = 0
+    while i < n {
+        let a = 2.0 * GFX_PI * i.to_f64() / n.to_f64()
+        pts.push(Pt { x: cx + r * a.cos(), y: cy + r * a.sin() })
+        i += 1
+    }
+    pts
+}
+
+fn push_polygon(mut out: Vec<PathOp>, pts: Vec<Pt>) {
+    let n = pts.len()
+    if n < 3 { return }
+    let area2: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let a = pts[i]
+        let b = if i + 1 < n { pts[i + 1] } else { pts[0] }
+        area2 += a.x * b.y - b.x * a.y
+        i += 1
+    }
+    if area2 == 0.0 { return }
+    if area2 > 0.0 {
+        out.push(PathOp.MoveTo { x: pts[0].x, y: pts[0].y })
+        let j: u64 = 1
+        while j < n {
+            out.push(PathOp.LineTo { x: pts[j].x, y: pts[j].y })
+            j += 1
+        }
+    } else {
+        out.push(PathOp.MoveTo { x: pts[n - 1].x, y: pts[n - 1].y })
+        let j = n - 1
+        while j > 0 {
+            j -= 1
+            out.push(PathOp.LineTo { x: pts[j].x, y: pts[j].y })
+        }
+    }
+    out.push(PathOp.Close)
+}
+
+fn emit_segment_quad(mut ops: Vec<PathOp>, p: Pt, q: Pt, hw: f64) {
+    let dx = q.x - p.x
+    let dy = q.y - p.y
+    let len = (dx * dx + dy * dy).sqrt()
+    if len <= 1e-9 { return }
+    let nx = -dy / len * hw
+    let ny = dx / len * hw
+    let poly = Vec.new<Pt>()
+    poly.push(Pt { x: p.x + nx, y: p.y + ny })
+    poly.push(Pt { x: p.x - nx, y: p.y - ny })
+    poly.push(Pt { x: q.x - nx, y: q.y - ny })
+    poly.push(Pt { x: q.x + nx, y: q.y + ny })
+    push_polygon(mut ops, poly)
+}
+
+fn emit_bevel(mut ops: Vec<PathOp>, v: Pt, a: Pt, b: Pt) {
+    let poly = Vec.new<Pt>()
+    poly.push(v)
+    poly.push(a)
+    poly.push(b)
+    push_polygon(mut ops, poly)
+}
+
+fn emit_join(mut ops: Vec<PathOp>, prev: Pt, v: Pt, next: Pt, hw: f64, join: LineJoin) {
+    match join {
+        .Round => {
+            let poly = circle_poly(v.x, v.y, hw, 16)
+            push_polygon(mut ops, poly)
+        }
+        .Bevel => {
+            let d0x = v.x - prev.x
+            let d0y = v.y - prev.y
+            let d1x = next.x - v.x
+            let d1y = next.y - v.y
+            let l0 = (d0x * d0x + d0y * d0y).sqrt()
+            let l1 = (d1x * d1x + d1y * d1y).sqrt()
+            if l0 <= 1e-9 || l1 <= 1e-9 { return }
+            let u0x = d0x / l0
+            let u0y = d0y / l0
+            let u1x = d1x / l1
+            let u1y = d1y / l1
+            let cross = u0x * u1y - u0y * u1x
+            if cross.abs() < 1e-6 { return }
+            let s = if cross > 0.0 { -1.0 } else { 1.0 }
+            let a = Pt { x: v.x + s * (-u0y) * hw, y: v.y + s * u0x * hw }
+            let b = Pt { x: v.x + s * (-u1y) * hw, y: v.y + s * u1x * hw }
+            emit_bevel(mut ops, v, a, b)
+        }
+        .Miter => {
+            let d0x = v.x - prev.x
+            let d0y = v.y - prev.y
+            let d1x = next.x - v.x
+            let d1y = next.y - v.y
+            let l0 = (d0x * d0x + d0y * d0y).sqrt()
+            let l1 = (d1x * d1x + d1y * d1y).sqrt()
+            if l0 <= 1e-9 || l1 <= 1e-9 { return }
+            let u0x = d0x / l0
+            let u0y = d0y / l0
+            let u1x = d1x / l1
+            let u1y = d1y / l1
+            let cross = u0x * u1y - u0y * u1x
+            if cross.abs() < 1e-6 { return }
+            let s = if cross > 0.0 { -1.0 } else { 1.0 }
+            let n0x = -u0y
+            let n0y = u0x
+            let n1x = -u1y
+            let n1y = u1x
+            let a = Pt { x: v.x + s * n0x * hw, y: v.y + s * n0y * hw }
+            let b = Pt { x: v.x + s * n1x * hw, y: v.y + s * n1y * hw }
+            let bx = (n0x + n1x) * s
+            let by = (n0y + n1y) * s
+            let blen = (bx * bx + by * by).sqrt()
+            if blen <= 1e-9 {
+                emit_bevel(mut ops, v, a, b)
+            } else {
+                let ux = bx / blen
+                let uy = by / blen
+                let cos_half = ux * (n0x * s) + uy * (n0y * s)
+                if cos_half < 0.25 {
+                    emit_bevel(mut ops, v, a, b)
+                } else {
+                    let dist = hw / cos_half
+                    let m = Pt { x: v.x + ux * dist, y: v.y + uy * dist }
+                    let poly = Vec.new<Pt>()
+                    poly.push(v)
+                    poly.push(a)
+                    poly.push(m)
+                    poly.push(b)
+                    push_polygon(mut ops, poly)
+                }
+            }
+        }
+    }
+}
+
+fn emit_cap(mut ops: Vec<PathOp>, p: Pt, other: Pt, hw: f64, cap: LineCap) {
+    match cap {
+        .Butt => {}
+        .Round => {
+            let poly = circle_poly(p.x, p.y, hw, 16)
+            push_polygon(mut ops, poly)
+        }
+        .Square => {
+            let dx = p.x - other.x
+            let dy = p.y - other.y
+            let len = (dx * dx + dy * dy).sqrt()
+            if len <= 1e-9 { return }
+            let ux = dx / len
+            let uy = dy / len
+            let nx = -uy * hw
+            let ny = ux * hw
+            let poly = Vec.new<Pt>()
+            poly.push(Pt { x: p.x + nx, y: p.y + ny })
+            poly.push(Pt { x: p.x - nx, y: p.y - ny })
+            poly.push(Pt { x: p.x - nx + ux * hw, y: p.y - ny + uy * hw })
+            poly.push(Pt { x: p.x + nx + ux * hw, y: p.y + ny + uy * hw })
+            push_polygon(mut ops, poly)
+        }
+    }
+}
+
+fn stroke_flat_clipped(mut b: Bitmap, flat: FlatPath, width: f64, color: core.Color, cap: LineCap, join: LineJoin, clip: core.Rect) {
+    if width <= 0.0 { return }
+    let hw = width * 0.5
+    let ops = Vec.new<PathOp>()
+    for contour in flat.contours {
+        let n = contour.points.len()
+        if n < 2 { continue }
+        let closed = contour.closed
+        let seg_count = if closed { n } else { n - 1 }
+        let i: u64 = 0
+        while i < seg_count {
+            let p = contour.points[i]
+            let q = if i + 1 < n { contour.points[i + 1] } else { contour.points[0] }
+            emit_segment_quad(mut ops, p, q, hw)
+            i += 1
+        }
+        let j: u64 = 1
+        while j < seg_count {
+            let prev = contour.points[j - 1]
+            let v = contour.points[j]
+            let next = if j + 1 < n { contour.points[j + 1] } else { contour.points[0] }
+            emit_join(mut ops, prev, v, next, hw, join)
+            j += 1
+        }
+        if closed {
+            if n >= 2 {
+                let prev = contour.points[n - 1]
+                let v = contour.points[0]
+                let next = contour.points[1]
+                emit_join(mut ops, prev, v, next, hw, join)
+            }
+        } else {
+            emit_cap(mut ops, contour.points[0], contour.points[1], hw, cap)
+            emit_cap(mut ops, contour.points[n - 1], contour.points[n - 2], hw, cap)
+        }
+    }
+    let out_path = Path { ops }
+    let out_flat = flatten_path(out_path)
+    fill_flat_clipped(mut b, out_flat, Paint.Solid { color }, FillRule.NonZero, clip)
+}
+
+/// Strokes a path with explicit cap and join styles, clipped to `clip`.
+pub fn stroke_path_styled_clipped(mut b: Bitmap, path: Path, width: f64, color: core.Color, cap: LineCap, join: LineJoin, clip: core.Rect) {
+    let flat = flatten_path(path)
+    stroke_flat_clipped(mut b, flat, width, color, cap, join, clip)
+}
+
+/// Strokes a path with explicit cap and join styles (round joins approximate curves
+/// with polygons; anti-aliased via the path rasterizer).
+pub fn stroke_path_styled(mut b: Bitmap, path: Path, width: f64, color: core.Color, cap: LineCap, join: LineJoin) {
+    let clip = core.Rect.new(0, 0, b.width.to_i64(), b.height.to_i64())
+    stroke_path_styled_clipped(mut b, path, width, color, cap, join, clip)
+}
+
+/// Strokes a path with default style: butt caps and round joins.
+pub fn stroke_path(mut b: Bitmap, path: Path, width: f64, color: core.Color) {
+    stroke_path_styled(mut b, path, width, color, LineCap.Butt, LineJoin.Round)
+}
+
+/// Strokes a path with default style, clipped to `clip`.
+pub fn stroke_path_clipped(mut b: Bitmap, path: Path, width: f64, color: core.Color, clip: core.Rect) {
+    stroke_path_styled_clipped(mut b, path, width, color, LineCap.Butt, LineJoin.Round, clip)
+}
+
+/// Strokes a dashed path (butt caps, round joins). `dashes` is an on/off pattern in pixels.
+pub fn stroke_path_dashed(mut b: Bitmap, path: Path, width: f64, color: core.Color, dashes: [f64], offset: f64) {
+    let dashed = dash_path(path, dashes, offset)
+    stroke_path(mut b, dashed, width, color)
+}

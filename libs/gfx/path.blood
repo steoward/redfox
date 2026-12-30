@@ -1,0 +1,448 @@
+namespace gfx
+
+const GFX_PI: f64 = 3.141592653589793
+const GFX_FLATTEN_TOL: f64 = 0.2
+
+/// A 2D point in floating-point coordinates (x right, y down).
+@derive(Copy)
+pub struct Pt {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// One path command. Coordinates are in device-independent pixels.
+@derive(Copy)
+pub enum PathOp {
+    MoveTo { x: f64, y: f64 },
+    LineTo { x: f64, y: f64 },
+    QuadTo { cx: f64, cy: f64, x: f64, y: f64 },
+    CubicTo { c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64 },
+    Close,
+}
+
+/// A vector path: a sequence of move/line/quadratic/cubic/close commands.
+pub struct Path {
+    pub ops: Vec<PathOp>,
+}
+
+/// One flattened contour: a polyline. `closed` records whether the source path
+/// contained a Close command after the contour's points.
+pub struct Contour {
+    pub points: Vec<Pt>,
+    pub closed: bool,
+}
+
+/// A path converted to polylines with a bounded flatness tolerance.
+pub struct FlatPath {
+    pub contours: Vec<Contour>,
+}
+
+/// Builder-style path construction. Mirrors the methods on `Path`.
+pub struct PathBuilder {
+    pub path: Path,
+}
+
+pub fn Path.new() -> Path {
+    Path { ops: Vec.new<PathOp>() }
+}
+
+pub fn Path.is_empty(p: Path) -> bool {
+    p.ops.len() == 0
+}
+
+pub fn Path.move_to(mut p: Path, x: f64, y: f64) {
+    p.ops.push(PathOp.MoveTo { x, y })
+}
+
+pub fn Path.line_to(mut p: Path, x: f64, y: f64) {
+    p.ops.push(PathOp.LineTo { x, y })
+}
+
+pub fn Path.quad_to(mut p: Path, cx: f64, cy: f64, x: f64, y: f64) {
+    p.ops.push(PathOp.QuadTo { cx, cy, x, y })
+}
+
+pub fn Path.cubic_to(mut p: Path, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) {
+    p.ops.push(PathOp.CubicTo { c1x, c1y, c2x, c2y, x, y })
+}
+
+pub fn Path.close(mut p: Path) {
+    p.ops.push(PathOp.Close)
+}
+
+/// Adds an axis-aligned rectangle subpath.
+pub fn Path.rect(mut p: Path, x: f64, y: f64, w: f64, h: f64) {
+    p.move_to(x, y)
+    p.line_to(x + w, y)
+    p.line_to(x + w, y + h)
+    p.line_to(x, y + h)
+    p.close()
+}
+
+/// Current point of the path (end of the last open subpath command), if any.
+pub fn Path.current_point(p: Path) -> Option<Pt> {
+    let i = p.ops.len()
+    while i > 0 {
+        i -= 1
+        match p.ops[i] {
+            .MoveTo { x, y } => return .Some(Pt { x, y }),
+            .LineTo { x, y } => return .Some(Pt { x, y }),
+            .QuadTo { cx: _, cy: _, x, y } => return .Some(Pt { x, y }),
+            .CubicTo { c1x: _, c1y: _, c2x: _, c2y: _, x, y } => return .Some(Pt { x, y }),
+            .Close => return .None,
+        }
+    }
+    .None
+}
+
+/// Appends an elliptical arc as cubic Bezier segments (at most 90 degrees each).
+/// If the path has a current point, a line connects it to the arc start.
+/// `start_rad`/`sweep_rad` are in radians; sweep is clamped to [-2pi, 2pi].
+pub fn Path.arc(mut p: Path, cx: f64, cy: f64, rx: f64, ry: f64, start_rad: f64, sweep_rad: f64) {
+    if rx <= 0.0 || ry <= 0.0 { return }
+    let mut_sweep = sweep_rad
+    if mut_sweep > 2.0 * GFX_PI { mut_sweep = 2.0 * GFX_PI }
+    if mut_sweep < -2.0 * GFX_PI { mut_sweep = -2.0 * GFX_PI }
+    if mut_sweep == 0.0 { return }
+    let sx = cx + rx * start_rad.cos()
+    let sy = cy + ry * start_rad.sin()
+    let cp = p.current_point()
+    match cp {
+        .Some(_) => { p.line_to(sx, sy) }
+        .None => { p.move_to(sx, sy) }
+    }
+    let segs0 = (mut_sweep.abs() / (GFX_PI * 0.5)).ceil().to_i64()
+    let segs: u64 = if segs0 < 1 { 1 } else { segs0.to_u64() }
+    let delta = mut_sweep / segs.to_f64()
+    let k = 4.0 / 3.0 * (delta / 4.0).tan()
+    let a0 = start_rad
+    let i: u64 = 0
+    while i < segs {
+        let a1 = a0 + delta
+        let c0 = a0.cos()
+        let s0 = a0.sin()
+        let c1 = a1.cos()
+        let s1 = a1.sin()
+        let x0 = cx + rx * c0
+        let y0 = cy + ry * s0
+        let x3 = cx + rx * c1
+        let y3 = cy + ry * s1
+        let x1 = x0 - k * rx * s0
+        let y1 = y0 + k * ry * c0
+        let x2 = x3 + k * rx * s1
+        let y2 = y3 - k * ry * c1
+        p.cubic_to(x1, y1, x2, y2, x3, y3)
+        a0 = a1
+        i += 1
+    }
+}
+
+/// Adds a full ellipse as a closed subpath.
+pub fn Path.ellipse(mut p: Path, cx: f64, cy: f64, rx: f64, ry: f64) {
+    if rx <= 0.0 || ry <= 0.0 { return }
+    p.move_to(cx + rx, cy)
+    p.arc(cx, cy, rx, ry, 0.0, 2.0 * GFX_PI)
+    p.close()
+}
+
+/// Adds a full circle as a closed subpath.
+pub fn Path.circle(mut p: Path, cx: f64, cy: f64, r: f64) {
+    p.ellipse(cx, cy, r, r)
+}
+
+/// Adds a rounded rectangle subpath; `radius` is clamped to half the smaller side.
+pub fn Path.rounded_rect(mut p: Path, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let maxr = if w < h { w * 0.5 } else { h * 0.5 }
+    let r = if radius > maxr { maxr } else { radius }
+    if r <= 0.0 {
+        p.rect(x, y, w, h)
+        return
+    }
+    let k = r * 0.5522847498307936
+    p.move_to(x + r, y)
+    p.line_to(x + w - r, y)
+    p.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r)
+    p.line_to(x + w, y + h - r)
+    p.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h)
+    p.line_to(x + r, y + h)
+    p.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r)
+    p.line_to(x, y + r)
+    p.cubic_to(x, y + r - k, x + r - k, y, x + r, y)
+    p.close()
+}
+
+pub fn PathBuilder.new() -> PathBuilder {
+    PathBuilder { path: Path.new() }
+}
+
+pub fn PathBuilder.move_to(mut b: PathBuilder, x: f64, y: f64) {
+    b.path.move_to(x, y)
+}
+
+pub fn PathBuilder.line_to(mut b: PathBuilder, x: f64, y: f64) {
+    b.path.line_to(x, y)
+}
+
+pub fn PathBuilder.quad_to(mut b: PathBuilder, cx: f64, cy: f64, x: f64, y: f64) {
+    b.path.quad_to(cx, cy, x, y)
+}
+
+pub fn PathBuilder.cubic_to(mut b: PathBuilder, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) {
+    b.path.cubic_to(c1x, c1y, c2x, c2y, x, y)
+}
+
+pub fn PathBuilder.arc(mut b: PathBuilder, cx: f64, cy: f64, rx: f64, ry: f64, start_rad: f64, sweep_rad: f64) {
+    b.path.arc(cx, cy, rx, ry, start_rad, sweep_rad)
+}
+
+pub fn PathBuilder.close(mut b: PathBuilder) {
+    b.path.close()
+}
+
+pub fn PathBuilder.rect(mut b: PathBuilder, x: f64, y: f64, w: f64, h: f64) {
+    b.path.rect(x, y, w, h)
+}
+
+pub fn PathBuilder.rounded_rect(mut b: PathBuilder, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+    b.path.rounded_rect(x, y, w, h, radius)
+}
+
+pub fn PathBuilder.circle(mut b: PathBuilder, cx: f64, cy: f64, r: f64) {
+    b.path.circle(cx, cy, r)
+}
+
+pub fn PathBuilder.build(move b: PathBuilder) -> Path {
+    b.path
+}
+
+fn flatten_quad_rec(x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64, tol: f64, depth: u64, mut out: Vec<Pt>) {
+    let dx = x0 - 2.0 * cx + x1
+    let dy = y0 - 2.0 * cy + y1
+    if depth >= 12 || dx * dx + dy * dy <= 16.0 * tol * tol {
+        out.push(Pt { x: x1, y: y1 })
+        return
+    }
+    let ax = (x0 + cx) * 0.5
+    let ay = (y0 + cy) * 0.5
+    let bx = (cx + x1) * 0.5
+    let by = (cy + y1) * 0.5
+    let mx = (ax + bx) * 0.5
+    let my = (ay + by) * 0.5
+    flatten_quad_rec(x0, y0, ax, ay, mx, my, tol, depth + 1, mut out)
+    flatten_quad_rec(mx, my, bx, by, x1, y1, tol, depth + 1, mut out)
+}
+
+fn cubic_is_flat(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, tol: f64) -> bool {
+    let dx = x3 - x0
+    let dy = y3 - y0
+    let len2 = dx * dx + dy * dy
+    if len2 <= 1e-18 {
+        let e1x = x1 - x0
+        let e1y = y1 - y0
+        let e2x = x2 - x0
+        let e2y = y2 - y0
+        return e1x * e1x + e1y * e1y <= tol * tol && e2x * e2x + e2y * e2y <= tol * tol
+    }
+    let d1 = ((x1 - x0) * dy - (y1 - y0) * dx).abs()
+    let d2 = ((x2 - x0) * dy - (y2 - y0) * dx).abs()
+    d1 * d1 <= tol * tol * len2 && d2 * d2 <= tol * tol * len2
+}
+
+fn flatten_cubic_rec(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, tol: f64, depth: u64, mut out: Vec<Pt>) {
+    if depth >= 12 || cubic_is_flat(x0, y0, x1, y1, x2, y2, x3, y3, tol) {
+        out.push(Pt { x: x3, y: y3 })
+        return
+    }
+    let ax = (x0 + x1) * 0.5
+    let ay = (y0 + y1) * 0.5
+    let bx = (x1 + x2) * 0.5
+    let by = (y1 + y2) * 0.5
+    let cx = (x2 + x3) * 0.5
+    let cy = (y2 + y3) * 0.5
+    let dx = (ax + bx) * 0.5
+    let dy = (ay + by) * 0.5
+    let ex = (bx + cx) * 0.5
+    let ey = (by + cy) * 0.5
+    let mx = (dx + ex) * 0.5
+    let my = (dy + ey) * 0.5
+    flatten_cubic_rec(x0, y0, ax, ay, dx, dy, mx, my, tol, depth + 1, mut out)
+    flatten_cubic_rec(mx, my, ex, ey, cx, cy, x3, y3, tol, depth + 1, mut out)
+}
+
+/// Converts a path to polylines using adaptive subdivision (tolerance 0.2 px).
+pub fn flatten_path(p: Path) -> FlatPath {
+    let contours = Vec.new<Contour>()
+    let cur = Vec.new<Pt>()
+    let has = false
+    let cur_x: f64 = 0.0
+    let cur_y: f64 = 0.0
+    let start_x: f64 = 0.0
+    let start_y: f64 = 0.0
+    let was_closed = false
+    for op in p.ops {
+        match op {
+            .MoveTo { x, y } => {
+                if cur.len() >= 2 {
+                    contours.push(Contour { points: cur, closed: was_closed })
+                    cur = Vec.new<Pt>()
+                } else {
+                    cur = Vec.new<Pt>()
+                }
+                cur.push(Pt { x, y })
+                cur_x = x
+                cur_y = y
+                start_x = x
+                start_y = y
+                has = true
+                was_closed = false
+            }
+            .LineTo { x, y } => {
+                if !has {
+                    cur = Vec.new<Pt>()
+                    cur.push(Pt { x, y })
+                    start_x = x
+                    start_y = y
+                    has = true
+                    was_closed = false
+                }
+                cur.push(Pt { x, y })
+                cur_x = x
+                cur_y = y
+            }
+            .QuadTo { cx, cy, x, y } => {
+                if !has {
+                    cur = Vec.new<Pt>()
+                    cur.push(Pt { x, y })
+                    start_x = x
+                    start_y = y
+                    cur_x = x
+                    cur_y = y
+                    has = true
+                    was_closed = false
+                } else {
+                    flatten_quad_rec(cur_x, cur_y, cx, cy, x, y, GFX_FLATTEN_TOL, 0, mut cur)
+                    cur_x = x
+                    cur_y = y
+                }
+            }
+            .CubicTo { c1x, c1y, c2x, c2y, x, y } => {
+                if !has {
+                    cur = Vec.new<Pt>()
+                    cur.push(Pt { x, y })
+                    start_x = x
+                    start_y = y
+                    cur_x = x
+                    cur_y = y
+                    has = true
+                    was_closed = false
+                } else {
+                    flatten_cubic_rec(cur_x, cur_y, c1x, c1y, c2x, c2y, x, y, GFX_FLATTEN_TOL, 0, mut cur)
+                    cur_x = x
+                    cur_y = y
+                }
+            }
+            .Close => {
+                if has && cur.len() >= 2 {
+                    contours.push(Contour { points: cur, closed: true })
+                    cur = Vec.new<Pt>()
+                    cur.push(Pt { x: start_x, y: start_y })
+                    cur_x = start_x
+                    cur_y = start_y
+                    was_closed = false
+                } else if has {
+                    cur = Vec.new<Pt>()
+                    cur.push(Pt { x: start_x, y: start_y })
+                    cur_x = start_x
+                    cur_y = start_y
+                    was_closed = false
+                }
+            }
+        }
+    }
+    if cur.len() >= 2 {
+        contours.push(Contour { points: cur, closed: was_closed })
+    }
+    FlatPath { contours }
+}
+
+/// Cuts a path into dashed subpaths according to an on/off pattern in user units.
+/// Odd-length patterns repeat; zero/negative entries are ignored.
+pub fn dash_path(path: Path, dashes: [f64], offset: f64) -> Path {
+    let out = Path.new()
+    let pat = Vec.new<f64>()
+    for d in dashes {
+        if d > 0.0 { pat.push(d) }
+    }
+    let n = pat.len()
+    if n == 0 { return out }
+    let total: f64 = 0.0
+    for d in pat { total += d }
+    if total <= 0.0 { return out }
+    let flat = flatten_path(path)
+    for contour in flat.contours {
+        let npts = contour.points.len()
+        if npts < 2 { continue }
+        let closed = contour.closed
+        let seg_count = if closed { npts } else { npts - 1 }
+        // initial dash state after applying the offset
+        let off0 = std.f64.rem_euclid(offset, total)
+        let pi: u64 = 0
+        let rem: f64 = pat[0]
+        let off = off0
+        let adv_guard: u64 = 0
+        while off > 0.0 && adv_guard <= n + 2 {
+            if off >= rem {
+                off -= rem
+                pi = (pi + 1) % n
+                rem = pat[pi]
+            } else {
+                rem -= off
+                off = 0.0
+            }
+            adv_guard += 1
+        }
+        let on = (pi & 1) == 0
+        let piece_open = false
+        let i: u64 = 0
+        while i < seg_count {
+            let a = contour.points[i]
+            let b = if i + 1 < npts { contour.points[i + 1] } else { contour.points[0] }
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let seg_len = (dx * dx + dy * dy).sqrt()
+            if seg_len > 1e-9 {
+                let ux = dx / seg_len
+                let uy = dy / seg_len
+                let pos: f64 = 0.0
+                let step_guard: u64 = 0
+                while pos < seg_len - 1e-9 && step_guard < 4096 {
+                    let avail = seg_len - pos
+                    let step = if rem < avail { rem } else { avail }
+                    if on {
+                        let sx = a.x + ux * pos
+                        let sy = a.y + uy * pos
+                        let ex = a.x + ux * (pos + step)
+                        let ey = a.y + uy * (pos + step)
+                        if !piece_open {
+                            out.move_to(sx, sy)
+                            piece_open = true
+                        }
+                        out.line_to(ex, ey)
+                    }
+                    pos += step
+                    rem -= step
+                    if rem <= 1e-9 {
+                        piece_open = false
+                        pi = (pi + 1) % n
+                        rem = pat[pi]
+                        on = (pi & 1) == 0
+                    }
+                    step_guard += 1
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}

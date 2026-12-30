@@ -1,5 +1,6 @@
 namespace url
 
+/// Failure modes for URL parsing and resolution.
 @derive(Eq, Show)
 pub enum Error {
     Empty,
@@ -9,7 +10,14 @@ pub enum Error {
     InvalidUrl { input: str },
 }
 
-/// Parsed WHATWG-style URL. `port` is 0 when the scheme default applies.
+/// Parsed WHATWG URL.
+///
+/// The spine fields (`scheme`, `username`, `password`, `host`, `port`, `path`, `query`,
+/// `fragment`) keep their original meaning: `port` is 0 when the scheme default applies or
+/// when no port was given, `query`/`fragment` are the empty string when absent. The extra
+/// `has_*`/`opaque` fields preserve the WHATWG component distinction needed for exact
+/// serialization (`?` vs no query, `#` vs no fragment, explicit `:0`, opaque paths, and
+/// authority-less URLs).
 @derive(Eq, Show)
 pub struct Url {
     pub scheme: str,
@@ -20,6 +28,16 @@ pub struct Url {
     pub path: str,
     pub query: str,
     pub fragment: str,
+    /// True when the serialization includes an authority (`//host[:port]`).
+    pub has_authority: bool,
+    /// True when an explicit port is present (including `:0`).
+    pub has_port: bool,
+    /// True when `?` is present (even with an empty query).
+    pub has_query: bool,
+    /// True when `#` is present (even with an empty fragment).
+    pub has_fragment: bool,
+    /// True when the path is an opaque path (`data:`, `about:`, `mailto:`, `blob:`, ...).
+    pub opaque: bool,
 }
 
 pub fn default_port(scheme: str) -> u64 {
@@ -40,6 +58,8 @@ pub fn is_special(scheme: str) -> bool {
     }
 }
 
+/// Returns whether `s` starts with a valid URL scheme followed by `:` (WHATWG scheme syntax:
+/// ASCII alpha, then ASCII alphanumeric / `+` / `-` / `.`).
 pub fn has_scheme(s: str) -> bool {
     let colon = s.find(":") ?? u64.MAX
     if colon == u64.MAX || colon == 0 { return false }
@@ -53,115 +73,200 @@ pub fn has_scheme(s: str) -> bool {
     true
 }
 
-fn parse_port(s: str) -> u64 fails { Error } {
-    if s.is_empty() { return 0 }
+fn blank_url() -> Url {
+    Url {
+        scheme: "", username: "", password: "", host: "", port: 0, path: "", query: "", fragment: "",
+        has_authority: false, has_port: false, has_query: false, has_fragment: false, opaque: false,
+    }
+}
+
+fn valid_port_digits(s: str) -> bool {
+    if s.is_empty() { return false }
     let v: u64 = 0
     for i in 0..s.len() {
         let b = s.byte(i)
-        if b < '0' || b > '9' { fail .InvalidPort }
+        if b < '0' || b > '9' { return false }
         v = v * 10 + (b - '0').to_u64()
-        if v > 65535 { fail .InvalidPort }
+        if v > 65535 { return false }
     }
-    v
-}
-
-fn first_of(s: str, chars: str) -> u64 {
-    let best = s.len()
-    for i in 0..chars.len() {
-        let c = chars.byte(i)
-        for j in 0..s.len() {
-            if s.byte(j) == c {
-                if j < best { best = j }
-                break
-            }
-        }
-    }
-    best
+    true
 }
 
 fn rfind_byte(s: str, ch: u8) -> u64 {
-    for i in 0..s.len() {
+    if s.is_empty() { return u64.MAX }
+    let i: u64 = 0
+    while i < s.len() {
         let idx = s.len() - 1 - i
         if s.byte(idx) == ch { return idx }
+        i += 1
     }
     u64.MAX
 }
 
-pub fn parse(input: str) -> Url fails { Error } {
-    let s = input.trim()
-    if s.is_empty() { fail .Empty }
-    if !has_scheme(s) { fail .MissingScheme }
+/// Returns whether the authority section of `s` carries a syntactically invalid or out-of-range
+/// port (used to report `Error.InvalidPort` when the WHATWG parser fails).
+fn authority_port_invalid(s: str) -> bool {
     let colon = s.find(":") ?? u64.MAX
-    let scheme = unicode.to_lower_ascii(s[0..colon])
-    let rest: view str = s[colon + 1..]
-    let u = Url { scheme: scheme.clone(), username: "", password: "", host: "", port: 0, path: "", query: "", fragment: "" }
-    if rest.starts_with("//") {
-        let after: view str = rest[2..]
-        let end = first_of(after, "/?#")
-        let authority: view str = after[0..end]
-        let tail: view str = after[end..]
-        let at = authority.find("@") ?? u64.MAX
-        let hostport: view str = if at != u64.MAX {
-            let userinfo: view str = authority[0..at]
-            let c2 = userinfo.find(":") ?? u64.MAX
-            if c2 != u64.MAX {
-                u.username = userinfo[0..c2].clone()
-                u.password = userinfo[c2 + 1..].clone()
-            } else {
-                u.username = userinfo.to_owned()
-            }
-            authority[at + 1..]
-        } else {
-            authority
-        }
-        if hostport.starts_with("[") {
-            let close = hostport.find("]") ?? u64.MAX
-            if close == u64.MAX { fail .InvalidUrl { input: input.clone() } }
-            u.host = unicode.to_lower_ascii(hostport[0..close + 1])
-            if close + 1 < hostport.len() && hostport.byte(close + 1) == ':' {
-                let p = parse_port(hostport[close + 2..])?
-                if p != default_port(scheme) { u.port = p }
-            }
-        } else {
-            let pc = hostport.find(":") ?? u64.MAX
-            if pc != u64.MAX {
-                u.host = unicode.to_lower_ascii(hostport[0..pc])
-                let p = parse_port(hostport[pc + 1..])?
-                if p != default_port(scheme) { u.port = p }
-            } else {
-                u.host = unicode.to_lower_ascii(hostport)
-            }
-        }
-        let hash = tail.find("#") ?? u64.MAX
-        let before_hash: view str = if hash != u64.MAX { tail[0..hash] } else { tail }
-        if hash != u64.MAX { u.fragment = tail[hash + 1..].clone() }
-        let q = before_hash.find("?") ?? u64.MAX
-        let path_part: view str = if q != u64.MAX { before_hash[0..q] } else { before_hash }
-        if q != u64.MAX { u.query = before_hash[q + 1..].clone() }
-        if path_part.is_empty() && is_special(scheme) && scheme != "file" {
-            u.path = "/"
-        } else {
-            u.path = path_part.to_owned()
-        }
-    } else {
-        let hash = rest.find("#") ?? u64.MAX
-        if hash != u64.MAX {
-            u.path = rest[0..hash].clone()
-            u.fragment = rest[hash + 1..].clone()
-        } else {
-            u.path = rest.to_owned()
-        }
+    if colon == u64.MAX { return false }
+    let rest = s[colon + 1..].clone()
+    let n = rest.len()
+    let i: u64 = 0
+    while i < n && (rest.byte(i) == '/' || rest.byte(i) == '\\') { i += 1 }
+    let end: u64 = n
+    let j = i
+    while j < n {
+        let b = rest.byte(j)
+        if b == '/' || b == '\\' || b == '?' || b == '#' { end = j; break }
+        j += 1
     }
-    u
+    let authority = rest[i..end].clone()
+    let at = rfind_byte(authority.clone(), '@')
+    let hostport = if at != u64.MAX { authority[at + 1..].clone() } else { authority.clone() }
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") ?? u64.MAX
+        if close == u64.MAX { return false }
+        if close + 1 >= hostport.len() { return false }
+        if hostport.byte(close + 1) != ':' { return true }
+        let ps = hostport[close + 2..].clone()
+        if ps.is_empty() { return false }
+        return !valid_port_digits(ps)
+    }
+    let pc = rfind_byte(hostport.clone(), ':')
+    if pc == u64.MAX { return false }
+    let host = hostport[0..pc].clone()
+    if host.contains(":") { return true }
+    let ps = hostport[pc + 1..].clone()
+    if ps.is_empty() { return false }
+    !valid_port_digits(ps)
 }
 
+fn classify_failure(input: str) -> Error {
+    let s = input.trim()
+    if s.is_empty() { return .Empty }
+    if !has_scheme(s) {
+        if s.contains("://") { return .InvalidScheme }
+        return .MissingScheme
+    }
+    if authority_port_invalid(s.clone()) { return .InvalidPort }
+    .InvalidUrl { input: input.clone() }
+}
+
+fn classify_relative_failure(rel: str) -> Error {
+    let s = rel.trim()
+    if s.is_empty() { return .Empty }
+    if has_scheme(s) { return classify_failure(rel) }
+    .InvalidUrl { input: rel.clone() }
+}
+
+/// Converts a parsed `std.url.Url` into the seam's `Url` shape, preserving every WHATWG
+/// component distinction.
+fn from_std(s: std.url.Url) -> Url {
+    let href = std.url.Url.href(s)
+    let colon = href.find(":") ?? 0
+    let after = if colon + 1 <= href.len() { href[colon + 1..].clone() } else { "" }
+    let scheme = s.scheme.clone()
+    let has_authority = after.starts_with("//")
+    let opaque = !has_authority && !is_special(scheme.clone()) && !after.is_empty() && !after.starts_with("/")
+    let ui = s.userinfo.clone()
+    let ui_colon = ui.find(":") ?? u64.MAX
+    let username = ""
+    let password = ""
+    if ui_colon == u64.MAX {
+        username = ui.clone()
+    } else {
+        username = ui[0..ui_colon].clone()
+        password = ui[ui_colon + 1..].clone()
+    }
+    let port: u64 = 0
+    let has_port = false
+    if s.port is .Some(pv) {
+        port = pv.to_u64()
+        has_port = true
+    }
+    let query = ""
+    let has_query = false
+    match s.query {
+        .Some(q) => {
+            has_query = true
+            query = q.clone()
+        },
+        .None => {},
+    }
+    let fragment = ""
+    let has_fragment = false
+    match s.fragment {
+        .Some(f) => {
+            has_fragment = true
+            fragment = f.clone()
+        },
+        .None => {},
+    }
+    Url {
+        scheme, username, password, host: s.host.clone(), port, path: s.path.clone(), query, fragment,
+        has_authority, has_port, has_query, has_fragment, opaque,
+    }
+}
+
+/// Parses `input` as an absolute WHATWG URL (no base URL).
+///
+/// Handles all special and non-special schemes, backslash normalization, credentials, IPv4
+/// number forms, IPv6 literals, IDNA host mapping, dot-segment normalization (including `%2e`),
+/// and the WHATWG percent-encode sets. Fails with `Error.Empty` for blank input,
+/// `Error.MissingScheme`/`Error.InvalidScheme` for schemeless input, `Error.InvalidPort` for
+/// invalid ports, and `Error.InvalidUrl` for every other parse failure.
+pub fn parse(input: str) -> Url fails { Error } {
+    let parsed = try { std.url.parse(input)? } catch { std.Malformed { .. } => fail classify_failure(input) }
+    from_std(parsed)
+}
+
+/// Parses `input` against `base` per the WHATWG URL parser.
+pub fn parse_with_base(base: str, input: str) -> Url fails { Error } {
+    resolve(base, input)?
+}
+
+/// Resolves `rel` against absolute URL `base` per the WHATWG URL parser.
+pub fn resolve(base: str, rel: str) -> Url fails { Error } {
+    let b = parse(base)?
+    resolve_url(b, rel)?
+}
+
+/// Resolves `rel` against an already parsed base URL.
+pub fn resolve_url(base: Url, rel: str) -> Url fails { Error } {
+    let base_text = serialize(base)
+    let parsed = try { std.url.resolve(base_text, rel)? } catch { std.Malformed { .. } => fail classify_relative_failure(rel) }
+    from_std(parsed)
+}
+
+/// Parses `input`, returning `None` instead of a failure.
+pub fn try_parse(input: str) -> Option<Url> {
+    let r: Option<Url> = try { .Some(parse(input)?) } catch { Error.Empty => .None, Error.MissingScheme => .None, Error.InvalidScheme => .None, Error.InvalidPort => .None, Error.InvalidUrl { .. } => .None }
+    r
+}
+
+/// Resolves `rel` against `base`, returning `None` instead of a failure.
+pub fn try_resolve(base: str, rel: str) -> Option<Url> {
+    let r: Option<Url> = try { .Some(resolve(base, rel)?) } catch { Error.Empty => .None, Error.MissingScheme => .None, Error.InvalidScheme => .None, Error.InvalidPort => .None, Error.InvalidUrl { .. } => .None }
+    r
+}
+
+fn domain_to_ascii_opt(domain: str) -> Option<str> {
+    let r: Option<str> = try { .Some(domain_to_ascii(domain)?) } catch { Error.Empty => .None, Error.MissingScheme => .None, Error.InvalidScheme => .None, Error.InvalidPort => .None, Error.InvalidUrl { .. } => .None }
+    r
+}
+
+fn parse_host_opt(input: str) -> Option<str> {
+    let r: Option<str> = try { .Some(parse_host(input)?) } catch { Error.Empty => .None, Error.MissingScheme => .None, Error.InvalidScheme => .None, Error.InvalidPort => .None, Error.InvalidUrl { .. } => .None }
+    r
+}
+
+/// Serializes `u` to its canonical WHATWG URL string (`href`).
 pub fn serialize(u: Url) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str(u.scheme)
     out.push_byte(':')
-    if is_special(u.scheme) || !u.host.is_empty() {
+    if u.has_authority {
         out.push_str("//")
-        if !u.username.is_empty() {
+        if !u.username.is_empty() || !u.password.is_empty() {
             out.push_str(u.username)
             if !u.password.is_empty() {
                 out.push_byte(':')
@@ -170,120 +275,202 @@ pub fn serialize(u: Url) -> str {
             out.push_byte('@')
         }
         out.push_str(u.host)
-        if u.port != 0 && u.port != default_port(u.scheme) {
+        if u.has_port {
             out.push_byte(':')
             out.push_u64(u.port)
         }
     }
-    out.push_str(u.path)
-    if !u.query.is_empty() {
+    if u.opaque {
+        out.push_str(u.path)
+    } else {
+        if !u.has_authority && u.path.starts_with("//") {
+            out.push_str("/.")
+        }
+        out.push_str(u.path)
+    }
+    if u.has_query {
         out.push_byte('?')
         out.push_str(u.query)
     }
-    if !u.fragment.is_empty() {
+    if u.has_fragment {
         out.push_byte('#')
         out.push_str(u.fragment)
     }
     out.to_str() ?? ""
 }
 
+fn tuple_origin(u: Url) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(u.scheme)
+    out.push_str("://")
+    out.push_str(u.host)
+    if u.has_port {
+        out.push_byte(':')
+        out.push_u64(u.port)
+    }
+    out.to_str() ?? "null"
+}
+
+/// Returns the parsed URL inside a `blob:` URL (`blob:<inner>`), or `None` when `u` is not a
+/// blob URL or its path is not itself a valid absolute URL.
+pub fn blob_inner(u: Url) -> Option<Url> {
+    if u.scheme != "blob" { return .None }
+    try_parse(u.path)
+}
+
+pub fn is_blob(u: Url) -> bool {
+    u.scheme == "blob"
+}
+
+/// Returns the WHATWG origin serialization of `u`.
+///
+/// `http`, `https`, `ws`, `wss` and `ftp` yield the tuple origin `scheme://host[:port]`.
+/// `blob:` yields the origin of its inner URL when that inner URL is `http`/`https`, else
+/// `"null"`. `file:` yields the seam's file origin `"file://"` (the HTML file-origin policy;
+/// the URL Standard itself treats it as opaque). Every other scheme (`data:`, `about:`,
+/// `javascript:`, `mailto:`, non-special schemes, ...) yields the opaque origin `"null"`.
 pub fn origin(u: Url) -> str {
-    if is_special(u.scheme) && u.scheme != "file" {
-        let out = std.bytes.Bytes.new()
-        out.push_str(u.scheme)
-        out.push_str("://")
-        out.push_str(u.host)
-        if u.port != 0 && u.port != default_port(u.scheme) {
-            out.push_byte(':')
-            out.push_u64(u.port)
-        }
-        out.to_str() ?? "null"
-    } else if u.scheme == "file" {
-        "file://"
-    } else {
-        "null"
-    }
-}
-
-fn merge_paths(base_path: str, rel: str) -> str {
-    let slash = rfind_byte(base_path, '/')
-    let out = std.bytes.Bytes.new()
-    if slash != u64.MAX { out.push_str(base_path[0..slash + 1]) }
-    out.push_str(rel)
-    out.to_str() ?? ""
-}
-
-fn normalize_path(path: str) -> str {
-    let absolute = path.starts_with("/")
-    let trailing = path.ends_with("/")
-    let parts = path.split("/")
-    let stack = Vec.new<str>()
-    for p in parts {
-        if p == ".." {
-            if !stack.is_empty() {
-                let _dropped = stack.pop() ?? ""
+    match u.scheme {
+        "http" | "https" | "ws" | "wss" | "ftp" => tuple_origin(u),
+        "blob" => {
+            let inner_opt = blob_inner(u)
+            match inner_opt {
+                .Some(inner) => {
+                    if inner.scheme == "http" || inner.scheme == "https" {
+                        tuple_origin(inner)
+                    } else {
+                        "null"
+                    }
+                },
+                .None => "null",
             }
-        } else if !p.is_empty() && p != "." {
-            stack.push(p.clone())
-        }
+        },
+        "file" => "file://",
+        _ => "null",
     }
-    let out = std.bytes.Bytes.new()
-    if absolute { out.push_byte('/') }
-    for i in 0..stack.len() {
-        if i > 0 { out.push_byte('/') }
-        out.push_str(stack[i])
-    }
-    if trailing && !stack.is_empty() { out.push_byte('/') }
-    out.to_str() ?? ""
 }
 
-/// Resolves `rel` against absolute URL `base` (RFC 3986 relative resolution subset).
-pub fn resolve(base: str, rel: str) -> Url fails { Error } {
-    let r = rel.trim()
-    if has_scheme(r) { return parse(r)? }
-    let b = parse(base)?
-    if r.is_empty() { return b }
-    if r.starts_with("//") {
-        return parse("${b.scheme}:$r")?
-    }
-    if r.starts_with("#") {
-        b.fragment = r[1..].clone()
-        return b
-    }
-    let hash = r.find("#") ?? u64.MAX
-    let no_frag = if hash != u64.MAX { r[0..hash].clone() } else { r.clone() }
-    if hash != u64.MAX { b.fragment = r[hash + 1..].clone() } else { b.fragment = "" }
-    if r.starts_with("?") {
-        b.query = no_frag[1..].clone()
-        return b
-    }
-    let qm = no_frag.find("?") ?? u64.MAX
-    let rel_path = if qm != u64.MAX { no_frag[0..qm].clone() } else { no_frag.clone() }
-    if qm != u64.MAX {
-        b.query = no_frag[qm + 1..].clone()
-    } else {
-        b.query = ""
-    }
-    if rel_path.starts_with("/") {
-        b.path = normalize_path(rel_path)
-    } else if rel_path.is_empty() {
-        // same document with a new query
-    } else {
-        let merged = merge_paths(b.path, rel_path)
-        b.path = normalize_path(merged)
-    }
-    b
+/// Returns whether `u` has an opaque origin (serialized as `"null"`).
+pub fn origin_is_opaque(u: Url) -> bool {
+    origin(u) == "null"
 }
 
+/// Tuple origin `(scheme, host, port)` with the effective port (explicit or scheme default).
+@derive(Eq, Show)
+pub struct OriginTuple {
+    pub scheme: str,
+    pub host: str,
+    pub port: u64,
+}
+
+fn effective_port(u: Url) -> u64 {
+    if u.has_port { u.port } else { default_port(u.scheme.clone()) }
+}
+
+/// Returns the tuple origin `(scheme, host, port)` of `u`, or `None` for opaque origins.
+///
+/// `http`, `https`, `ws`, `wss` and `ftp` have tuple origins; `blob:` inherits the tuple origin
+/// of an inner `http`/`https` URL. `file:`, `data:`, `about:`, `javascript:` and non-special
+/// schemes are opaque (`None`). `origin(u)` still serializes `file:` as the seam's `"file://"`
+/// policy string.
+pub fn origin_tuple(u: Url) -> Option<OriginTuple> {
+    match u.scheme {
+        "http" | "https" | "ws" | "wss" | "ftp" => .Some(OriginTuple { scheme: u.scheme.clone(), host: u.host.clone(), port: effective_port(u) }),
+        "blob" => {
+            let inner_opt = blob_inner(u)
+            match inner_opt {
+                .Some(inner) => {
+                    if inner.scheme == "http" || inner.scheme == "https" {
+                        .Some(OriginTuple { scheme: inner.scheme.clone(), host: inner.host.clone(), port: effective_port(inner) })
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn Url.origin_tuple(u: Url) -> Option<OriginTuple> { origin_tuple(u) }
+
+/// Returns whether `a` and `b` have the same non-opaque origin. Opaque origins never compare
+/// same-origin, even against themselves.
+pub fn same_origin(a: Url, b: Url) -> bool {
+    let oa = origin(a)
+    if oa == "null" { return false }
+    oa == origin(b)
+}
+
+/// Returns `host[:port]` with the port omitted when absent/default.
 pub fn host_port(u: Url) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str(u.host)
-    if u.port != 0 && u.port != default_port(u.scheme) {
+    if u.has_port {
         out.push_byte(':')
         out.push_u64(u.port)
     }
     out.to_str() ?? ""
 }
+
+/// Returns a copy of `u` with its fragment replaced. A leading `#` is stripped; the value is
+/// percent-encoded with the WHATWG fragment percent-encode set. An empty fragment clears the
+/// fragment (no `#` in the serialization).
+pub fn Url.with_fragment(u: Url, fragment: str) -> Url {
+    let out = u.clone()
+    let f = fragment.clone()
+    if f.starts_with("#") { f = f[1..].clone() }
+    if f.is_empty() {
+        out.fragment = ""
+        out.has_fragment = false
+    } else {
+        out.fragment = percent_encode(f, .Fragment)
+        out.has_fragment = true
+    }
+    out
+}
+
+/// Returns a copy of `u` with its query replaced. A leading `?` is stripped; the value is
+/// percent-encoded with the WHATWG special-query/query set. An empty query clears it.
+pub fn Url.with_query(u: Url, query: str) -> Url {
+    let out = u.clone()
+    let q = query.clone()
+    if q.starts_with("?") { q = q[1..].clone() }
+    if q.is_empty() {
+        out.query = ""
+        out.has_query = false
+    } else {
+        let set: PercentEncodeSet = if is_special(u.scheme.clone()) { .SpecialQuery } else { .Query }
+        out.query = percent_encode(q, set)
+        out.has_query = true
+    }
+    out
+}
+
+/// Returns `"?query"` when `u` has a query, else `""` (JS `URL.search`).
+pub fn Url.search(u: Url) -> str {
+    if !u.has_query { return "" }
+    "?${u.query}"
+}
+
+/// Returns `"#fragment"` when `u` has a fragment, else `""` (JS `URL.hash`).
+pub fn Url.hash(u: Url) -> str {
+    if !u.has_fragment { return "" }
+    "#${u.fragment}"
+}
+
+/// Parses `u`'s query string into `URLSearchParams`.
+pub fn Url.search_params(u: Url) -> SearchParams {
+    if !u.has_query { return SearchParams.new() }
+    SearchParams.parse(u.query.clone())
+}
+
+pub fn Url.serialize(u: Url) -> str { serialize(u) }
+pub fn Url.origin(u: Url) -> str { origin(u) }
+pub fn Url.origin_is_opaque(u: Url) -> bool { origin_is_opaque(u) }
+pub fn Url.host_port(u: Url) -> str { host_port(u) }
+pub fn Url.same_origin(a: Url, b: Url) -> bool { same_origin(a, b) }
 
 fn hex_val(b: u8) -> i64 {
     if b >= '0' && b <= '9' { (b - '0').to_i64() }
@@ -292,7 +479,25 @@ fn hex_val(b: u8) -> i64 {
     else { -1 }
 }
 
-/// Percent-decodes a URL component into raw bytes.
+fn hex_digit_upper(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+fn hex_digit_lower(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'a' + (v - 10) }
+}
+
+fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn hex_val_u32(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+    else { (b - 'A').to_u32() + 10 }
+}
+
+/// Percent-decodes a URL component into raw bytes. Invalid `%` sequences are kept literally.
 pub fn percent_decode(s: str) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -315,4 +520,803 @@ pub fn percent_decode(s: str) -> Vec<u8> {
         }
     }
     out.into_vec()
+}
+
+/// Percent-decodes `s` and UTF-8-decodes the bytes with replacement characters on malformed
+/// sequences.
+pub fn percent_decode_utf8(s: str) -> str {
+    let bytes = percent_decode(s)
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// WHATWG percent-encode sets.
+@derive(Eq, Show)
+pub enum PercentEncodeSet {
+    C0Control,
+    Fragment,
+    Query,
+    SpecialQuery,
+    Path,
+    Userinfo,
+    Component,
+}
+
+fn in_encode_set(b: u8, set: PercentEncodeSet) -> bool {
+    if b < 0x20 || b > 0x7E { return true }
+    let query_common = b == ' ' || b == '"' || b == '#' || b == '<' || b == '>'
+    match set {
+        .C0Control => false,
+        .Fragment => b == ' ' || b == '"' || b == '<' || b == '>' || b == '`',
+        .Query => query_common,
+        .SpecialQuery => query_common || b == '\'',
+        .Path => query_common || b == '?' || b == '^' || b == '`' || b == '{' || b == '}',
+        .Userinfo => query_common || b == '?' || b == '^' || b == '`' || b == '{' || b == '}' || b == '/' || b == ':' || b == ';' || b == '=' || b == '@' || (b >= '[' && b <= '^') || b == '|',
+        .Component => query_common || b == '?' || b == '^' || b == '`' || b == '{' || b == '}' || b == '/' || b == ':' || b == ';' || b == '=' || b == '@' || (b >= '[' && b <= '^') || b == '|' || b == '$' || b == '%' || b == '&' || b == '+' || b == ',',
+    }
+}
+
+/// Percent-encodes `input` using the given WHATWG percent-encode set.
+pub fn percent_encode(input: str, set: PercentEncodeSet) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if in_encode_set(b, set) {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper(b >> 4))
+            out.push_byte(hex_digit_upper(b & 0x0F))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Percent-encodes raw bytes using the given WHATWG percent-encode set.
+pub fn percent_encode_bytes(input: [u8], set: PercentEncodeSet) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..input.len() {
+        let b = input[i]
+        if in_encode_set(b, set) {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper(b >> 4))
+            out.push_byte(hex_digit_upper(b & 0x0F))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn form_safe(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '*' || b == '-' || b == '.' || b == '_'
+}
+
+/// Decodes an `application/x-www-form-urlencoded` component (`+` to space, percent-decoding,
+/// UTF-8 decode with replacement).
+pub fn form_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' && i + 2 < n {
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte((hi * 16 + lo).to_u8())
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+/// Encodes a string for `application/x-www-form-urlencoded` (space becomes `+`, only
+/// `A-Z a-z 0-9 * - . _` stay literal, everything else is `%XX` uppercase).
+pub fn form_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' {
+            out.push_byte('+')
+        } else if form_safe(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper(b >> 4))
+            out.push_byte(hex_digit_upper(b & 0x0F))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// One `URLSearchParams` entry.
+@derive(Eq, Show)
+pub struct Param {
+    pub key: str,
+    pub value: str,
+}
+
+/// WHATWG `URLSearchParams`: an ordered list of name-value pairs parsed from and serialized to
+/// `application/x-www-form-urlencoded`.
+@derive(Eq, Show)
+pub struct SearchParams {
+    pub entries: Vec<Param>,
+}
+
+pub fn SearchParams.new() -> SearchParams {
+    SearchParams { entries: Vec.new<Param>() }
+}
+
+/// Parses `application/x-www-form-urlencoded` text (a leading `?` is stripped).
+pub fn parse_search_params(query: str) -> SearchParams {
+    SearchParams.parse(query)
+}
+
+pub fn SearchParams.parse(query: str) -> SearchParams {
+    let out = SearchParams.new()
+    let q = query.clone()
+    if q.starts_with("?") { q = q[1..].clone() }
+    if q.is_empty() { return out }
+    for part in q.split("&") {
+        let seq = part.clone()
+        if seq.is_empty() { continue }
+        let eq = seq.find("=") ?? u64.MAX
+        let key = ""
+        let value = ""
+        if eq == u64.MAX {
+            key = form_decode(seq.clone())
+        } else {
+            key = form_decode(seq[0..eq].clone())
+            value = form_decode(seq[eq + 1..].clone())
+        }
+        out.entries.push(Param { key, value })
+    }
+    out
+}
+
+/// Serializes the params as `application/x-www-form-urlencoded`.
+pub fn SearchParams.serialize(p: SearchParams) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..p.entries.len() {
+        if i > 0 { out.push_byte('&') }
+        out.push_str(form_encode(p.entries[i].key.clone()))
+        out.push_byte('=')
+        out.push_str(form_encode(p.entries[i].value.clone()))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn SearchParams.to_string(p: SearchParams) -> str {
+    SearchParams.serialize(p)
+}
+
+pub fn SearchParams.len(p: SearchParams) -> u64 {
+    p.entries.len()
+}
+
+pub fn SearchParams.is_empty(p: SearchParams) -> bool {
+    p.entries.len() == 0
+}
+
+pub fn SearchParams.append(mut p: SearchParams, key: str, value: str) {
+    p.entries.push(Param { key: key.clone(), value: value.clone() })
+}
+
+/// Replaces the first entry named `key` with `value` and removes any later duplicates, or
+/// appends a new entry when `key` is absent.
+pub fn SearchParams.set(mut p: SearchParams, key: str, value: str) {
+    let out = Vec.new<Param>()
+    let placed = false
+    for i in 0..p.entries.len() {
+        let e = p.entries[i].clone()
+        if e.key == key {
+            if !placed {
+                out.push(Param { key: e.key.clone(), value: value.clone() })
+                placed = true
+            }
+        } else {
+            out.push(e)
+        }
+    }
+    if !placed {
+        out.push(Param { key: key.clone(), value: value.clone() })
+    }
+    p.entries = out
+}
+
+pub fn SearchParams.get(p: SearchParams, key: str) -> Option<str> {
+    for i in 0..p.entries.len() {
+        if p.entries[i].key == key { return .Some(p.entries[i].value.clone()) }
+    }
+    .None
+}
+
+pub fn SearchParams.get_all(p: SearchParams, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..p.entries.len() {
+        if p.entries[i].key == key { out.push(p.entries[i].value.clone()) }
+    }
+    out
+}
+
+pub fn SearchParams.has(p: SearchParams, key: str) -> bool {
+    for i in 0..p.entries.len() {
+        if p.entries[i].key == key { return true }
+    }
+    false
+}
+
+pub fn SearchParams.has_value(p: SearchParams, key: str, value: str) -> bool {
+    for i in 0..p.entries.len() {
+        if p.entries[i].key == key && p.entries[i].value == value { return true }
+    }
+    false
+}
+
+pub fn SearchParams.delete(mut p: SearchParams, key: str) {
+    let out = Vec.new<Param>()
+    for i in 0..p.entries.len() {
+        let e = p.entries[i].clone()
+        if e.key != key { out.push(e) }
+    }
+    p.entries = out
+}
+
+pub fn SearchParams.delete_value(mut p: SearchParams, key: str, value: str) {
+    let out = Vec.new<Param>()
+    for i in 0..p.entries.len() {
+        let e = p.entries[i].clone()
+        if !(e.key == key && e.value == value) { out.push(e) }
+    }
+    p.entries = out
+}
+
+pub fn SearchParams.clear(mut p: SearchParams) {
+    p.entries = Vec.new<Param>()
+}
+
+pub fn SearchParams.items(p: SearchParams) -> Vec<Param> {
+    let out = Vec.new<Param>()
+    for i in 0..p.entries.len() {
+        out.push(p.entries[i].clone())
+    }
+    out
+}
+
+pub fn SearchParams.keys(p: SearchParams) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..p.entries.len() {
+        out.push(p.entries[i].key.clone())
+    }
+    out
+}
+
+pub fn SearchParams.values(p: SearchParams) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..p.entries.len() {
+        out.push(p.entries[i].value.clone())
+    }
+    out
+}
+
+/// Compares two strings by UTF-16 code units (the `URLSearchParams.sort` ordering).
+fn utf16_less(a: str, b: str) -> bool {
+    let ua = std.utf16.utf8_to_utf16(a)
+    let ub = std.utf16.utf8_to_utf16(b)
+    let n = if ua.len() < ub.len() { ua.len() } else { ub.len() }
+    for i in 0..n {
+        if ua[i] < ub[i] { return true }
+        if ua[i] > ub[i] { return false }
+    }
+    ua.len() < ub.len()
+}
+
+/// Stable-sorts the entries by key, comparing UTF-16 code units.
+pub fn SearchParams.sort(mut p: SearchParams) {
+    let sorted = Vec.new<Param>()
+    for i in 0..p.entries.len() {
+        let cur = p.entries[i].clone()
+        let pos = sorted.len()
+        let k: u64 = 0
+        while k < sorted.len() {
+            if utf16_less(cur.key, sorted[k].key) {
+                pos = k
+                break
+            }
+            k += 1
+        }
+        let next = Vec.new<Param>()
+        for m in 0..pos {
+            next.push(sorted[m].clone())
+        }
+        next.push(cur)
+        for m in pos..sorted.len() {
+            next.push(sorted[m].clone())
+        }
+        sorted = next
+    }
+    p.entries = sorted
+}
+
+// ---------------------------------------------------------------------------
+// Host parsing: IPv4, IPv6, IDNA
+// ---------------------------------------------------------------------------
+
+/// Parses a WHATWG IPv4 number (decimal, `0x` hex, leading-`0` octal) into a `u64`.
+fn ipv4_number(part: str) -> Option<u64> {
+    if part.is_empty() { return .None }
+    let mut_base: u64 = 10
+    let digits = part.clone()
+    if part.len() >= 2 && (part.starts_with("0x") || part.starts_with("0X")) {
+        mut_base = 16
+        digits = part[2..].clone()
+    } else if part.len() >= 2 && part.byte(0) == '0' {
+        mut_base = 8
+        digits = part[1..].clone()
+    }
+    if digits.is_empty() { return .Some(0) }
+    let v: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let d: u64 = 0
+        if b >= '0' && b <= '9' { d = (b - '0').to_u64() }
+        else if b >= 'a' && b <= 'f' { d = (b - 'a').to_u64() + 10 }
+        else if b >= 'A' && b <= 'F' { d = (b - 'A').to_u64() + 10 }
+        else { return .None }
+        if d >= mut_base { return .None }
+        v = v * mut_base + d
+        if v > 4294967295 { return .None }
+    }
+    .Some(v)
+}
+
+fn pow256(e: u64) -> u64 {
+    let r: u64 = 1
+    let i: u64 = 0
+    while i < e {
+        r = r * 256
+        i += 1
+    }
+    r
+}
+
+/// Parses a WHATWG IPv4 host (1-4 parts, decimal/octal/hex, shorthand and trailing dot allowed)
+/// and returns the canonical dotted-quad form, or `None` when parsing fails.
+pub fn parse_ipv4(input: str) -> Option<str> {
+    let parts = input.split(".")
+    let n = parts.len()
+    let count = if n > 1 && parts[n - 1].is_empty() { n - 1 } else { n }
+    if count == 0 || count > 4 { return .None }
+    let nums = Vec.new<u64>()
+    for i in 0..count {
+        let p = parts[i].clone()
+        if p.is_empty() { return .None }
+        match ipv4_number(p) {
+            .Some(v) => nums.push(v),
+            .None => return .None,
+        }
+    }
+    let len = nums.len()
+    let last_idx = len - 1
+    for i in 0..last_idx {
+        if nums[i] > 255 { return .None }
+    }
+    let limit = pow256(5 - len)
+    if nums[last_idx] >= limit { return .None }
+    let ipv4: u64 = nums[last_idx]
+    for i in 0..last_idx {
+        ipv4 += nums[i] * pow256(3 - i)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u64((ipv4 >> 24) & 255)
+    out.push_byte('.')
+    out.push_u64((ipv4 >> 16) & 255)
+    out.push_byte('.')
+    out.push_u64((ipv4 >> 8) & 255)
+    out.push_byte('.')
+    out.push_u64(ipv4 & 255)
+    .Some(out.to_str() ?? "")
+}
+
+fn push_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    let started = false
+    let shift: u16 = 4u16
+    while shift > 0u16 {
+        shift -= 1u16
+        let bits = shift * 4u16
+        let nib = ((v >> bits) & 0xFu16).to_u8()
+        if nib != 0u8 || started || shift == 0u16 {
+            out.push_byte(hex_digit_lower(nib))
+            started = true
+        }
+    }
+}
+
+fn join_pieces(pieces: [u16; 8], from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = from
+    while i < to {
+        if i > from { out.push_byte(':') }
+        push_hex_u16(mut out, pieces[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Serializes eight 16-bit IPv6 pieces per RFC 5952 / WHATWG: lowercase hex, no leading zeros,
+/// and the longest run (length >= 2, first on ties) of zero pieces compressed to `::`.
+pub fn serialize_ipv6(pieces: [u16; 8]) -> str {
+    let best_start: u64 = 8
+    let best_len: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        if pieces[i] == 0u16 {
+            let j = i
+            while j < 8 && pieces[j] == 0u16 { j += 1 }
+            if j - i > best_len {
+                best_len = j - i
+                best_start = i
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    if best_len < 2 {
+        best_len = 0
+        best_start = 8
+    }
+    if best_len >= 2 {
+        let left = join_pieces(pieces, 0, best_start)
+        let right = join_pieces(pieces, best_start + best_len, 8)
+        let out = std.bytes.Bytes.new()
+        out.push_str(left)
+        out.push_str("::")
+        out.push_str(right)
+        out.to_str() ?? ""
+    } else {
+        join_pieces(pieces, 0, 8)
+    }
+}
+
+/// Parses a WHATWG IPv6 address (without brackets) into eight 16-bit pieces.
+pub fn parse_ipv6(input: str) -> Option<[u16; 8]> {
+    let address: [u16; 8] = [0u16; 8]
+    let piece_index: u64 = 0
+    let compress: Option<u64> = .None
+    let pointer: u64 = 0
+    let n = input.len()
+    if n == 0 { return .None }
+    if input.byte(0) == ':' {
+        if n < 2 || input.byte(1) != ':' { return .None }
+        pointer = 1
+    }
+    while pointer < n {
+        if piece_index == 8 { return .None }
+        if input.byte(pointer) == ':' {
+            if compress.is_some() { return .None }
+            pointer += 1
+            piece_index += 1
+            compress = .Some(piece_index)
+            continue
+        }
+        let value: u32 = 0
+        let length: u64 = 0
+        while length < 4 && pointer < n && is_hex_byte(input.byte(pointer)) {
+            value = value * 16 + hex_val_u32(input.byte(pointer))
+            pointer += 1
+            length += 1
+        }
+        if pointer < n && input.byte(pointer) == '.' {
+            if length == 0 { return .None }
+            pointer -= length
+            if piece_index > 6 { return .None }
+            let numbers_seen: u64 = 0
+            while pointer < n {
+                let ipv4_piece: Option<u32> = .None
+                if numbers_seen > 0 {
+                    if input.byte(pointer) == '.' && numbers_seen < 4 {
+                        pointer += 1
+                    } else {
+                        return .None
+                    }
+                }
+                if pointer >= n { return .None }
+                let b0 = input.byte(pointer)
+                if b0 < '0' || b0 > '9' { return .None }
+                while pointer < n {
+                    let b = input.byte(pointer)
+                    if b < '0' || b > '9' { break }
+                    let number = (b - '0').to_u32()
+                    match ipv4_piece {
+                        .None => { ipv4_piece = .Some(number) },
+                        .Some(v) => {
+                            if v == 0 { return .None }
+                            let nv = v * 10 + number
+                            if nv > 255 { return .None }
+                            ipv4_piece = .Some(nv)
+                        },
+                    }
+                    pointer += 1
+                }
+                let piece_val = ipv4_piece ?? 0
+                address[piece_index] = (address[piece_index].to_u32() * 0x100 + piece_val).to_u16()
+                numbers_seen += 1
+                if numbers_seen == 2 || numbers_seen == 4 { piece_index += 1 }
+            }
+            if numbers_seen != 4 { return .None }
+            break
+        } else if pointer < n && input.byte(pointer) == ':' {
+            pointer += 1
+            if pointer >= n { return .None }
+        } else if pointer < n {
+            return .None
+        }
+        address[piece_index] = value.to_u16()
+        piece_index += 1
+    }
+    if compress is .Some(ci) {
+        let swaps = piece_index - ci
+        piece_index = 7
+        while piece_index != 0 && swaps > 0 {
+            let other = ci + swaps - 1
+            let tmp = address[piece_index]
+            address[piece_index] = address[other]
+            address[other] = tmp
+            piece_index -= 1
+            swaps -= 1
+        }
+    } else if piece_index != 8 {
+        return .None
+    }
+    .Some(address)
+}
+
+fn has_forbidden_domain_codepoint(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20 || b == 0x7F || b == '%' || b == '#' || b == '/' || b == ':' || b == '<' || b == '>' || b == '?' || b == '@' || b == '[' || b == '\\' || b == ']' || b == '^' || b == '|' {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns whether the last non-empty dot-separated label of `input` looks like an IPv4 number
+/// (all ASCII digits, or `0x`/`0X` followed by hex digits).
+pub fn ends_in_number(input: str) -> bool {
+    let parts = input.split(".")
+    let n = parts.len()
+    if n == 0 { return false }
+    let count = if parts[n - 1].is_empty() {
+        if n == 1 { return false }
+        n - 1
+    } else { n }
+    if count == 0 { return false }
+    let last = parts[count - 1].clone()
+    if last.is_empty() { return false }
+    let all_digits = true
+    for i in 0..last.len() {
+        let b = last.byte(i)
+        if b < '0' || b > '9' {
+            all_digits = false
+            break
+        }
+    }
+    if all_digits { return true }
+    if last.len() >= 2 && (last.starts_with("0x") || last.starts_with("0X")) {
+        let all_hex = true
+        for i in 2..last.len() {
+            if !is_hex_byte(last.byte(i)) {
+                all_hex = false
+                break
+            }
+        }
+        if all_hex { return true }
+    }
+    false
+}
+
+/// Converts a domain to ASCII (UTS #46 / IDNA, WHATWG non-strict options: DNS length and
+/// hyphen checks disabled). Fails on invalid domains.
+pub fn domain_to_ascii(domain: str) -> str fails { Error } {
+    // WHATWG domain-to-ASCII with beStrict=false: ASCII domains without empty labels are
+    // ASCII-lowercased and returned without Punycode validation.
+    if unicode.is_ascii(domain.clone()) {
+        let parts = domain.split(".")
+        let has_empty = false
+        for i in 0..parts.len() {
+            if parts[i].is_empty() {
+                has_empty = true
+                break
+            }
+        }
+        if !has_empty {
+            return unicode.to_lower_ascii(domain.clone())
+        }
+    }
+    let opts = std.url.IdnaOptions { verify_dns_length: false, use_std3_ascii_rules: false, check_hyphens: false }
+    let r = try { std.url.domain_to_ascii_with(domain.clone(), opts)? } catch { std.Malformed { .. } => fail .InvalidUrl { input: domain.clone() } }
+    r
+}
+
+/// Converts a Punycode/ASCII domain back to Unicode.
+pub fn domain_to_unicode(domain: str) -> str fails { Error } {
+    let opts = std.url.IdnaOptions { verify_dns_length: false, use_std3_ascii_rules: false, check_hyphens: false }
+    let r = try { std.url.domain_to_unicode_with(domain.clone(), opts)? } catch { std.Malformed { .. } => fail .InvalidUrl { input: domain.clone() } }
+    r
+}
+
+/// Parses a host per the WHATWG host parser for special schemes: IPv6 literals (`[::1]`),
+/// IPv4 number forms (`0x7f.1` -> `127.0.0.1`), percent-decoding, IDNA mapping, forbidden domain
+/// code point checks, and ASCII lowercasing. Fails on invalid or empty hosts.
+pub fn parse_host(input: str) -> str fails { Error } {
+    let host = input.clone()
+    if host.is_empty() { fail .InvalidUrl { input: input.clone() } }
+    if host.starts_with("[") {
+        if !host.ends_with("]") || host.len() < 2 { fail .InvalidUrl { input: input.clone() } }
+        let inner = host[1..host.len() - 1].clone()
+        match parse_ipv6(inner) {
+            .Some(pieces) => {
+                let out = std.bytes.Bytes.new()
+                out.push_byte('[')
+                out.push_str(serialize_ipv6(pieces))
+                out.push_byte(']')
+                out.to_str() ?? ""
+            },
+            .None => fail .InvalidUrl { input: input.clone() },
+        }
+    } else {
+        let decoded = std.text.from_utf8_lossy(percent_decode(host))
+        let ascii_opt = domain_to_ascii_opt(decoded)
+        match ascii_opt {
+            .None => fail .InvalidUrl { input: input.clone() },
+            .Some(ascii) => {
+                if has_forbidden_domain_codepoint(ascii) { fail .InvalidUrl { input: input.clone() } }
+                if ends_in_number(ascii) {
+                    match parse_ipv4(ascii) {
+                        .Some(ip) => ip,
+                        .None => fail .InvalidUrl { input: input.clone() },
+                    }
+                } else {
+                    ascii
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Suffix List
+// ---------------------------------------------------------------------------
+
+fn count_labels(s: str) -> u64 {
+    s.split(".").len()
+}
+
+fn ends_with_label_suffix(host: str, suffix: str) -> bool {
+    if host == suffix { return true }
+    if host.len() > suffix.len() && host.ends_with(suffix) {
+        return host.byte(host.len() - suffix.len() - 1) == '.'
+    }
+    false
+}
+
+fn is_ipv4_literal(h: str) -> bool {
+    let parts = h.split(".")
+    if parts.len() != 4 { return false }
+    for i in 0..4 {
+        let p = parts[i].clone()
+        if p.is_empty() || p.len() > 3 { return false }
+        let v: u64 = 0
+        for j in 0..p.len() {
+            let b = p.byte(j)
+            if b < '0' || b > '9' { return false }
+            v = v * 10 + (b - '0').to_u64()
+        }
+        if v > 255 { return false }
+    }
+    true
+}
+
+fn is_ip_host(h: str) -> bool {
+    if h.contains(":") { return true }
+    is_ipv4_literal(h)
+}
+
+fn normalize_domain(host: str) -> str {
+    let h = unicode.to_lower_ascii(host.trim())
+    if h.len() > 1 && h.ends_with(".") {
+        h = h[0..h.len() - 1].clone()
+    }
+    if !h.is_empty() && !unicode.is_ascii(h.clone()) {
+        let a_opt = domain_to_ascii_opt(h.clone())
+        match a_opt {
+            .Some(a) => { h = a },
+            .None => {},
+        }
+    }
+    h
+}
+
+fn join_last_labels(labels: Vec<str>, n: u64) -> str {
+    let total = labels.len()
+    if n == 0 || n > total { return "" }
+    let out = std.bytes.Bytes.new()
+    let start = total - n
+    for i in start..total {
+        if i > start { out.push_byte('.') }
+        out.push_str(labels[i].clone())
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns the public suffix of `host` per the Public Suffix List algorithm using the embedded
+/// PSL subset: exception rules take priority, otherwise the matching rule with the most labels
+/// (wildcard `*` matches one label), falling back to the implicit `*` rule (the last label).
+/// IP literals and empty hosts return `""`.
+pub fn public_suffix(host: str) -> str {
+    let h = normalize_domain(host)
+    if h.is_empty() { return "" }
+    if is_ip_host(h) { return "" }
+    let labels = h.split(".")
+    let n = labels.len()
+    for rule in PSL_RULES_TEXT.split("\n") {
+        let r = rule.clone()
+        if r.starts_with("!") {
+            let body = r[1..].clone()
+            if ends_with_label_suffix(h, body) {
+                let first_dot = body.find(".") ?? u64.MAX
+                if first_dot != u64.MAX { return body[first_dot + 1..].clone() }
+                return ""
+            }
+        }
+    }
+    let best_len: u64 = 1
+    for rule in PSL_RULES_TEXT.split("\n") {
+        let r = rule.clone()
+        if r.is_empty() || r.starts_with("!") { continue }
+        if r.starts_with("*.") {
+            let suffix = r[2..].clone()
+            if h.len() > suffix.len() + 1 && h.ends_with(suffix) && h.byte(h.len() - suffix.len() - 1) == '.' {
+                let rl = count_labels(suffix) + 1
+                if rl > best_len { best_len = rl }
+            }
+        } else if ends_with_label_suffix(h, r) {
+            let rl = count_labels(r)
+            if rl > best_len { best_len = rl }
+        }
+    }
+    let take = if best_len > n { n } else { best_len }
+    join_last_labels(labels, take)
+}
+
+/// Returns whether `host` is itself a public suffix (so it has no registrable domain).
+pub fn is_public_suffix(host: str) -> bool {
+    let h = normalize_domain(host)
+    if h.is_empty() || is_ip_host(h) { return false }
+    public_suffix(h) == h
+}
+
+/// Returns the registrable domain (public suffix plus one label) of `host`, or `None` when
+/// `host` is a public suffix, an IP literal, or otherwise has no registrable domain.
+pub fn registrable_domain(host: str) -> Option<str> {
+    let h = normalize_domain(host)
+    if h.is_empty() || is_ip_host(h) { return .None }
+    let ps = public_suffix(h)
+    if ps.is_empty() { return .None }
+    let suffix_len = count_labels(ps)
+    let labels = h.split(".")
+    if labels.len() <= suffix_len { return .None }
+    .Some(join_last_labels(labels, suffix_len + 1))
 }

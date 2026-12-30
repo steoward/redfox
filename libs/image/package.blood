@@ -1,5 +1,5 @@
 Package {
     name: "image"
     version: "0.1.0"
-    deps: [Dep { name: "core" }, Dep { name: "gfx" }, Dep { name: "compress" }]
+    deps: [Dep { name: "core" }, Dep { name: "gfx" }, Dep { name: "compress" }, Dep { name: "blood_image" }]
 }

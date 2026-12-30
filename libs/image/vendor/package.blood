@@ -1,0 +1,9 @@
+/// Vendored copy of Blood's official `image` package (v0.0.25, MIT License,
+/// Copyright (c) 2026 Anomaly; see LICENSE in this folder), renamed to `blood_image`
+/// so it can coexist with Redfox's `image` seam package.
+Package {
+    name: "blood_image"
+    version: "0.0.25"
+    src: "."
+    caps: []
+}

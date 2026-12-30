@@ -1,5 +1,17 @@
 namespace image
 
+/// Maximum accepted width or height, in pixels, for any decoded image.
+pub const MAX_DIMENSION: u64 = 16384
+
+/// Maximum accepted pixel count (width * height) for any decoded image.
+pub const MAX_PIXELS: u64 = 32_000_000
+
+/// Maximum number of frames returned by `decode_gif_frames`.
+pub const MAX_FRAMES: u64 = 1024
+
+/// Maximum total pixel count across all frames of an animation.
+pub const MAX_ANIMATION_PIXELS: u64 = 128_000_000
+
 @derive(Copy, Eq, Show)
 pub enum Format {
     Png,
@@ -26,6 +38,35 @@ pub enum Error {
     TooLarge,
 }
 
+/// GIF frame disposal method from the graphic control extension.
+@derive(Copy, Eq, Show)
+pub enum GifDisposal {
+    Unspecified,
+    Keep,
+    Background,
+    Previous,
+}
+
+/// One composited frame of an animated GIF.
+@derive(Eq, Show)
+pub struct GifFrame {
+    pub width: u64,
+    pub height: u64,
+    pub rgba: Vec<u8>,
+    pub delay_ms: u64,
+    pub disposal: GifDisposal,
+}
+
+/// A decoded GIF animation: logical screen size, loop count (0 = forever) and frames.
+@derive(Eq, Show)
+pub struct GifAnimation {
+    pub width: u64,
+    pub height: u64,
+    pub loop_count: Option<u64>,
+    pub frames: Vec<GifFrame>,
+}
+
+/// Identifies the container format from its magic bytes.
 pub fn sniff(bytes: [u8]) -> Format {
     if bytes.len() >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
         return Format.Png
@@ -68,12 +109,226 @@ fn u16_le(bytes: [u8], at: u64) -> u16 {
     bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
 }
 
+fn u16_be(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+}
+
+fn u24_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16)
+}
+
 fn u32_le(bytes: [u8], at: u64) -> u32 {
     bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
 }
 
 fn u32_be(bytes: [u8], at: u64) -> u32 {
     (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) | (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
+}
+
+fn is_png_signature(bytes: [u8]) -> bool {
+    bytes.len() >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A
+}
+
+fn png_header_size(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 24 || !is_png_signature(bytes) { return .None }
+    if !(bytes[12] == 'I' && bytes[13] == 'H' && bytes[14] == 'D' && bytes[15] == 'R') { return .None }
+    if u32_be(bytes, 8) != 13 { return .None }
+    let w = u32_be(bytes, 16).to_u64()
+    let h = u32_be(bytes, 20).to_u64()
+    if w == 0 || h == 0 { return .None }
+    .Some((w, h))
+}
+
+/// Scans JPEG marker segments up to the first start-of-frame (SOFn) marker.
+fn jpeg_header_size(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 { return .None }
+    let at: u64 = 2
+    while at + 1 < bytes.len() {
+        if bytes[at] != 0xFF { return .None }
+        let marker = bytes[at + 1]
+        let p = at + 2
+        let m = marker
+        while m == 0xFF && p < bytes.len() {
+            m = bytes[p]
+            p += 1
+        }
+        if m == 0x01 || (m >= 0xD0 && m <= 0xD7) {
+            at = p
+            continue
+        }
+        if m == 0xD9 || m == 0xDA { return .None }
+        if p + 2 > bytes.len() { return .None }
+        let len = u16_be(bytes, p).to_u64()
+        if len < 2 || p + len > bytes.len() { return .None }
+        let is_sof = m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC
+        if is_sof {
+            if len < 7 { return .None }
+            let h = u16_be(bytes, p + 3).to_u64()
+            let w = u16_be(bytes, p + 5).to_u64()
+            if w == 0 || h == 0 { return .None }
+            return .Some((w, h))
+        }
+        at = p + len
+    }
+    .None
+}
+
+fn gif_header_size(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 10 { return .None }
+    if !(bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8') { return .None }
+    if !(bytes[4] == '7' || bytes[4] == '9') || bytes[5] != 'a' { return .None }
+    let w = u16_le(bytes, 6).to_u64()
+    let h = u16_le(bytes, 8).to_u64()
+    if w == 0 || h == 0 { return .None }
+    .Some((w, h))
+}
+
+fn bmp_header_size(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 26 { return .None }
+    if !(bytes[0] == 'B' && bytes[1] == 'M') { return .None }
+    let dib = u32_le(bytes, 14).to_u64()
+    if dib == 12 {
+        let w = u16_le(bytes, 18).to_u64()
+        let h = u16_le(bytes, 20).to_u64()
+        if w == 0 || h == 0 { return .None }
+        return .Some((w, h))
+    }
+    if dib < 40 || bytes.len() < 54 { return .None }
+    let w = u32_le(bytes, 18).to_i32().to_i64()
+    let h = u32_le(bytes, 22).to_i32().to_i64()
+    let aw = if w < 0 { -w } else { w }
+    let ah = if h < 0 { -h } else { h }
+    if aw <= 0 || ah <= 0 { return .None }
+    .Some((aw.to_u64(), ah.to_u64()))
+}
+
+fn webp_header_size(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 16 { return .None }
+    if !(bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') { return .None }
+    let at: u64 = 12
+    while at + 8 <= bytes.len() {
+        let c0 = bytes[at]
+        let c1 = bytes[at + 1]
+        let c2 = bytes[at + 2]
+        let c3 = bytes[at + 3]
+        let size = u32_le(bytes, at + 4).to_u64()
+        let payload = at + 8
+        if payload + size > bytes.len() { return .None }
+        if c0 == 'V' && c1 == 'P' && c2 == '8' && c3 == 'X' {
+            if size < 10 { return .None }
+            let w = u24_le(bytes, payload + 4).to_u64() + 1
+            let h = u24_le(bytes, payload + 7).to_u64() + 1
+            if w == 0 || h == 0 { return .None }
+            return .Some((w, h))
+        }
+        if c0 == 'V' && c1 == 'P' && c2 == '8' && c3 == ' ' {
+            if size < 10 { return .None }
+            if !(bytes[payload + 3] == 0x9D && bytes[payload + 4] == 0x01 && bytes[payload + 5] == 0x2A) { return .None }
+            let w = u16_le(bytes, payload + 6).to_u64() & 0x3FFF
+            let h = u16_le(bytes, payload + 8).to_u64() & 0x3FFF
+            if w == 0 || h == 0 { return .None }
+            return .Some((w, h))
+        }
+        if c0 == 'V' && c1 == 'P' && c2 == '8' && c3 == 'L' {
+            if size < 5 || bytes[payload] != 0x2F { return .None }
+            let bits = u32_le(bytes, payload + 1)
+            let w = (bits & 0x3FFF).to_u64() + 1
+            let h = ((bits >> 14) & 0x3FFF).to_u64() + 1
+            if w == 0 || h == 0 { return .None }
+            return .Some((w, h))
+        }
+        at = payload + size + (size & 1)
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+struct IcoEntry {
+    width: u64,
+    height: u64,
+    bit_count: u64,
+    size: u64,
+    offset: u64,
+}
+
+fn ico_entry_at(bytes: [u8], index: u64) -> Option<IcoEntry> {
+    let base = 6 + index * 16
+    if base + 16 > bytes.len() { return .None }
+    let wb = bytes[base]
+    let hb = bytes[base + 1]
+    let w = if wb == 0 { 256u64 } else { wb.to_u64() }
+    let h = if hb == 0 { 256u64 } else { hb.to_u64() }
+    let bit_count = u16_le(bytes, base + 6).to_u64()
+    let size = u32_le(bytes, base + 8).to_u64()
+    let offset = u32_le(bytes, base + 12).to_u64()
+    if size == 0 || offset > bytes.len() || size > bytes.len() - offset { return .None }
+    .Some(IcoEntry { width: w, height: h, bit_count: bit_count, size: size, offset: offset })
+}
+
+/// Picks the largest icon entry, preferring higher bit depth on ties.
+fn ico_pick(bytes: [u8]) -> Option<IcoEntry> {
+    if bytes.len() < 6 { return .None }
+    if !(bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 1 && bytes[3] == 0) { return .None }
+    let count = u16_le(bytes, 4).to_u64()
+    if count == 0 || count > 64 { return .None }
+    if 6 + count * 16 > bytes.len() { return .None }
+    let best: Option<IcoEntry> = .None
+    let i: u64 = 0
+    while i < count {
+        let entry = match ico_entry_at(bytes, i) {
+            .Some(e) => e,
+            .None => { return .None },
+        }
+        let take = match best {
+            .Some(b) => {
+                let area_e = entry.width * entry.height
+                let area_b = b.width * b.height
+                if area_e > area_b {
+                    true
+                } else if area_e == area_b && entry.bit_count > b.bit_count {
+                    true
+                } else {
+                    false
+                }
+            },
+            .None => true,
+        }
+        if take { best = .Some(entry) }
+        i += 1
+    }
+    best
+}
+
+fn header_size(bytes: [u8], format: Format) -> Option<(u64, u64)> {
+    match format {
+        .Png => png_header_size(bytes),
+        .Jpeg => jpeg_header_size(bytes),
+        .Gif => gif_header_size(bytes),
+        .Bmp => bmp_header_size(bytes),
+        .Webp => webp_header_size(bytes),
+        .Ico => match ico_pick(bytes) {
+            .Some(e) => .Some((e.width, e.height)),
+            .None => .None,
+        },
+        .Pbm => .None,
+        .Unknown => .None,
+    }
+}
+
+/// Returns the image dimensions from the container header without decoding pixels.
+/// Returns None when the header is malformed, the format is unsupported, or the
+/// dimensions exceed the decode caps (`MAX_DIMENSION`, `MAX_PIXELS`).
+pub fn dimensions(bytes: [u8]) -> Option<core.Size> {
+    let format = sniff(bytes)
+    let dims = header_size(bytes, format)
+    match dims {
+        .Some(d) => {
+            let (w, h) = d
+            if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION || w > MAX_PIXELS / h { return .None }
+            .Some(core.Size { width: w.to_i64(), height: h.to_i64() })
+        },
+        .None => .None,
+    }
 }
 
 /// Reads width/height from a PNG IHDR chunk without decoding the image.
@@ -85,48 +340,283 @@ pub fn png_dimensions(bytes: [u8]) -> Option<core.Size> {
     .Some(core.Size { width: w.to_i64(), height: h.to_i64() })
 }
 
-/// Decodes an uncompressed 24- or 32-bit BMP into RGBA8.
+fn require_format(bytes: [u8], want: Format) fails { Error } {
+    let actual = sniff(bytes)
+    if actual != want {
+        fail .Unsupported { format: actual.name() }
+    }
+}
+
+fn check_dims(w: u64, h: u64, what: str) fails { Error } {
+    if w == 0 || h == 0 { fail .Malformed { what: what.clone() } }
+    if w > MAX_DIMENSION || h > MAX_DIMENSION { fail .TooLarge }
+    if w > MAX_PIXELS / h { fail .TooLarge }
+}
+
+fn has_png_ihdr(bytes: [u8]) -> bool {
+    bytes.len() >= 24 && bytes[12] == 'I' && bytes[13] == 'H' && bytes[14] == 'D' && bytes[15] == 'R' && u32_be(bytes, 8) == 13
+}
+
+fn checked_dims(bytes: [u8], format: Format, what: str) -> (u64, u64) fails { Error } {
+    require_format(bytes, format)?
+    let dims = header_size(bytes, format)
+    match dims {
+        .Some(d) => {
+            let (w, h) = d
+            check_dims(w, h, what)?
+            (w, h)
+        },
+        .None => {
+            // Backward compatibility: a bare PNG signature without an IHDR chunk used to be
+            // the "PNG is unsupported" probe in imagedecoder; keep reporting Unsupported.
+            if format == Format.Png && is_png_signature(bytes) && !has_png_ihdr(bytes) {
+                fail .Unsupported { format: "png" }
+            }
+            fail .Malformed { what: what.clone() }
+        },
+    }
+}
+
+fn map_codec_error(e: blood_image.Error, what: str) -> Error {
+    match e {
+        .Malformed => Error.Malformed { what: what.clone() },
+        .Unsupported => Error.Unsupported { format: what.clone() },
+        .PixelLimit { .. } => Error.TooLarge,
+    }
+}
+
+fn codec_decode(bytes: [u8], what: str) -> Decoded fails { Error } {
+    let caps = blood_image.Caps { max_pixels: MAX_PIXELS }
+    let result = try blood_image.decode(bytes, caps)
+    match result {
+        .Ok(img) => {
+            let pixels = std.mem.take(mut img.pixels)
+            Decoded { width: img.w.to_u64(), height: img.h.to_u64(), rgba: pixels }
+        },
+        .Err(e) => fail map_codec_error(e, what),
+    }
+}
+
+/// Decodes a PNG (all colour types, bit depths 1/2/4/8/16, filters 0-4, tRNS, Adam7) to RGBA8.
+pub fn decode_png(bytes: [u8]) -> Decoded fails { Error } {
+    let _ = checked_dims(bytes, Format.Png, "png")?
+    codec_decode(bytes, "png")?
+}
+
+/// Decodes a JPEG (baseline or progressive Huffman, gray/YCbCr/RGB/CMYK) to RGBA8.
+pub fn decode_jpeg(bytes: [u8]) -> Decoded fails { Error } {
+    let _ = checked_dims(bytes, Format.Jpeg, "jpeg")?
+    codec_decode(bytes, "jpeg")?
+}
+
+/// Decodes the first frame of a GIF to RGBA8.
+pub fn decode_gif(bytes: [u8]) -> Decoded fails { Error } {
+    let _ = checked_dims(bytes, Format.Gif, "gif")?
+    codec_decode(bytes, "gif")?
+}
+
+/// Decodes a WebP (VP8 lossy, VP8L lossless, ALPH; first frame of an animation) to RGBA8.
+pub fn decode_webp(bytes: [u8]) -> Decoded fails { Error } {
+    let _ = checked_dims(bytes, Format.Webp, "webp")?
+    codec_decode(bytes, "webp")?
+}
+
+/// Decodes an uncompressed, RLE or bitfield BMP (1/4/8/16/24/32-bit) to RGBA8.
 pub fn decode_bmp(bytes: [u8]) -> Decoded fails { Error } {
-    if sniff(bytes) != Format.Bmp || bytes.len() < 54 { fail .Malformed { what: "bmp header" } }
-    let offset = u32_le(bytes, 10).to_u64()
-    let w = u32_le(bytes, 18).to_i64()
-    let raw_h = u32_le(bytes, 22).to_i32()
-    let top_down = raw_h < 0
-    let h = if top_down { -raw_h } else { raw_h }
-    if w <= 0 || h <= 0 { fail .Malformed { what: "bmp dimensions" } }
-    let bpp = u16_le(bytes, 28).to_u64()
-    let compression = u32_le(bytes, 30)
-    if compression != 0 { fail .Unsupported { format: "compressed bmp" } }
-    if bpp != 24 && bpp != 32 { fail .Unsupported { format: "bmp bit depth" } }
-    let width = w.to_u64()
-    let height = h.to_u64()
-    if width > 16384 || height > 16384 { fail .TooLarge }
-    let stride = ((width * bpp + 31) / 32) * 4
-    if offset + stride * height > bytes.len() { fail .Malformed { what: "bmp pixel data" } }
-    let rgba = Vec.with_capacity<u8>(width * height * 4)
+    let _ = checked_dims(bytes, Format.Bmp, "bmp")?
+    codec_decode(bytes, "bmp")?
+}
+
+fn map_disposal(d: blood_image.GifDisposal) -> GifDisposal {
+    match d {
+        .Unspecified => GifDisposal.Unspecified,
+        .Keep => GifDisposal.Keep,
+        .Background => GifDisposal.Background,
+        .Previous => GifDisposal.Previous,
+    }
+}
+
+/// Decodes every composited frame of an animated GIF, with delays, disposal and loop count.
+pub fn decode_gif_frames(bytes: [u8]) -> GifAnimation fails { Error } {
+    let (w, h) = checked_dims(bytes, Format.Gif, "gif")?
+    let caps = blood_image.Caps { max_pixels: MAX_PIXELS }
+    let opened = try blood_image.gif_open(bytes, caps)
+    let reader = match opened {
+        .Ok(r) => r,
+        .Err(e) => fail map_codec_error(e, "gif"),
+    }
+    let frames = Vec.new<GifFrame>()
+    let used: u64 = 0
+    let more = true
+    let loop_count: Option<u64> = .None
+    while more {
+        let step_res = try blood_image.gif_next(bytes, mut reader)
+        let step = match step_res {
+            .Ok(s) => s,
+            .Err(e) => fail map_codec_error(e, "gif"),
+        }
+        match step {
+            .Some(frame) => {
+                if frames.len() >= MAX_FRAMES { fail .TooLarge }
+                let canvas = reader.frame()
+                let fw = canvas.w.to_u64()
+                let fh = canvas.h.to_u64()
+                check_dims(fw, fh, "gif")?
+                let area = fw * fh
+                if area > MAX_ANIMATION_PIXELS - used { fail .TooLarge }
+                used += area
+                frames.push(GifFrame {
+                    width: fw,
+                    height: fh,
+                    rgba: std.slice.to_vec(canvas.pixels),
+                    delay_ms: frame.delay_ms.to_u64(),
+                    disposal: map_disposal(frame.disposal),
+                })
+            },
+            .None => { more = false },
+        }
+    }
+    if frames.len() == 0 { fail .Malformed { what: "gif frames" } }
+    match reader.loop_count() {
+        .Some(n) => { loop_count = .Some(n.to_u64()) },
+        .None => {},
+    }
+    GifAnimation { width: w, height: h, loop_count: loop_count, frames: frames }
+}
+
+fn decode_ico_dib(dib: [u8], entry_w: u64, entry_h: u64) -> Decoded fails { Error } {
+    if dib.len() < 40 { fail .Malformed { what: "ico dib header" } }
+    let dib_size = u32_le(dib, 0).to_u64()
+    if dib_size < 40 || dib_size > dib.len() { fail .Malformed { what: "ico dib header" } }
+    let raw_w = u32_le(dib, 4).to_i32().to_i64()
+    let raw_h = u32_le(dib, 8).to_i32().to_i64()
+    if raw_w <= 0 || raw_h <= 0 { fail .Malformed { what: "ico dib dimensions" } }
+    if raw_h % 2 != 0 { fail .Malformed { what: "ico dib height" } }
+    let w = raw_w.to_u64()
+    let h = (raw_h / 2).to_u64()
+    if w != entry_w || h != entry_h { fail .Malformed { what: "ico dib size mismatch" } }
+    check_dims(w, h, "ico")?
+    let bpp = u16_le(dib, 14).to_u64()
+    let compression = u32_le(dib, 16).to_u64()
+    if compression != 0 { fail .Unsupported { format: "ico compression" } }
+    if !(bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24 || bpp == 32) { fail .Unsupported { format: "ico bit depth" } }
+    let clr_used = u32_le(dib, 32).to_u64()
+    let palette_entries = if bpp <= 8 {
+        if clr_used > 0 { clr_used } else { 1u64 << bpp }
+    } else if clr_used > 0 {
+        clr_used
+    } else {
+        0u64
+    }
+    if palette_entries > 256 { fail .Malformed { what: "ico palette" } }
+    let palette_at = dib_size
+    let palette_bytes = palette_entries * 4
+    if palette_at + palette_bytes > dib.len() { fail .Malformed { what: "ico palette" } }
+    let xor_stride = ((w * bpp + 31) / 32) * 4
+    let xor_at = palette_at + palette_bytes
+    let xor_bytes = xor_stride * h
+    if xor_at + xor_bytes > dib.len() { fail .Malformed { what: "ico xor bitmap" } }
+    let and_stride = ((w + 31) / 32) * 4
+    let and_at = xor_at + xor_bytes
+    let and_bytes = and_stride * h
+    let has_and = and_at + and_bytes <= dib.len()
+    if bpp < 32 && !has_and { fail .Malformed { what: "ico and mask" } }
+    let any_alpha = false
+    if bpp == 32 {
+        let yy: u64 = 0
+        while yy < h && !any_alpha {
+            let rr = xor_at + yy * xor_stride
+            let xx: u64 = 0
+            while xx < w {
+                if dib[rr + xx * 4 + 3] != 0 { any_alpha = true }
+                xx += 1
+            }
+            yy += 1
+        }
+    }
+    let use_mask = has_and && (bpp < 32 || !any_alpha)
+    let rgba = Vec.with_capacity<u8>(w * h * 4)
     let y: u64 = 0
-    while y < height {
-        let src_row = if top_down { y } else { height - 1 - y }
-        let row_start = offset + src_row * stride
+    while y < h {
+        let src_row = h - 1 - y
+        let row = xor_at + src_row * xor_stride
+        let mask_row = and_at + src_row * and_stride
         let x: u64 = 0
-        while x < width {
-            let p = row_start + x * (bpp / 8)
-            rgba.push(bytes[p + 2])
-            rgba.push(bytes[p + 1])
-            rgba.push(bytes[p])
-            if bpp == 32 { rgba.push(bytes[p + 3]) } else { rgba.push(255) }
+        while x < w {
+            let r: u8 = 0
+            let g: u8 = 0
+            let b: u8 = 0
+            let a: u8 = 255
+            if bpp == 32 {
+                let p = row + x * 4
+                b = dib[p]
+                g = dib[p + 1]
+                r = dib[p + 2]
+                a = dib[p + 3]
+            } else if bpp == 24 {
+                let p = row + x * 3
+                b = dib[p]
+                g = dib[p + 1]
+                r = dib[p + 2]
+            } else {
+                let bit = x * bpp
+                let byte_at = row + bit / 8
+                let shift = 8 - bpp - (bit % 8)
+                let idx = (dib[byte_at].to_u64() >> shift) & ((1u64 << bpp) - 1)
+                if idx >= palette_entries { fail .Malformed { what: "ico palette index" } }
+                let pp = palette_at + idx * 4
+                b = dib[pp]
+                g = dib[pp + 1]
+                r = dib[pp + 2]
+            }
+            if use_mask {
+                let mb = dib[mask_row + x / 8]
+                let transparent = ((mb.to_u64() >> (7 - (x % 8))) & 1) != 0
+                if transparent { a = 0 }
+            }
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(a)
             x += 1
         }
         y += 1
     }
-    Decoded { width, height, rgba }
+    Decoded { width: w, height: h, rgba: rgba }
 }
 
-/// Decodes encoded image bytes. BMP is live; other codecs report Unsupported until
-/// their seam work lands (PNG needs inflate, JPEG/WebP/GIF have dedicated decoders).
+/// Decodes a Windows icon (.ico, type 1): DIB payloads (1/4/8/24/32-bit, AND mask) and
+/// embedded PNG payloads. Selects the largest entry, preferring higher bit depth.
+pub fn decode_ico(bytes: [u8]) -> Decoded fails { Error } {
+    require_format(bytes, Format.Ico)?
+    let entry = match ico_pick(bytes) {
+        .Some(e) => e,
+        .None => fail .Malformed { what: "ico directory" },
+    }
+    check_dims(entry.width, entry.height, "ico")?
+    let start = entry.offset
+    let end = entry.offset + entry.size
+    let payload = bytes[start..end]
+    if is_png_signature(payload) {
+        let img = decode_png(payload)?
+        if img.width != entry.width || img.height != entry.height {
+            fail .Malformed { what: "ico png size" }
+        }
+        return img
+    }
+    decode_ico_dib(payload, entry.width, entry.height)?
+}
+
+/// Decodes encoded image bytes to straight RGBA8. Supports PNG, JPEG, GIF (first frame),
+/// WebP, BMP and ICO; PBM and unknown formats fail with Unsupported. Dimensions are
+/// capped before any pixel allocation (`MAX_DIMENSION`, `MAX_PIXELS`).
 pub fn decode(bytes: [u8]) -> Decoded fails { Error } {
     let format = sniff(bytes)
+    if format == Format.Png { return decode_png(bytes)? }
+    if format == Format.Jpeg { return decode_jpeg(bytes)? }
+    if format == Format.Gif { return decode_gif(bytes)? }
     if format == Format.Bmp { return decode_bmp(bytes)? }
-    if format == Format.Unknown { fail .Unsupported { format: "unknown" } }
+    if format == Format.Ico { return decode_ico(bytes)? }
+    if format == Format.Webp { return decode_webp(bytes)? }
     fail .Unsupported { format: format.name() }
 }

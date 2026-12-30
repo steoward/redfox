@@ -1,0 +1,15 @@
+[package]
+name = "redfox-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Redfox Rust security core C ABI (staticlib + cdylib) linked by Blood via FFI."
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+redfox-crypto = { path = "../redfox-crypto" }
+redfox-tls = { path = "../redfox-tls" }
+redfox-sandbox = { path = "../redfox-sandbox" }

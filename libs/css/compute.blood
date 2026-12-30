@@ -1,0 +1,989 @@
+namespace css
+
+@derive(Eq, Show)
+struct Candidate {
+    name: str,
+    value: str,
+    important: bool,
+    origin: u8,
+    spec_a: u64,
+    spec_b: u64,
+    spec_c: u64,
+    order: u64,
+}
+
+fn cand_before(a: Candidate, b: Candidate) -> bool {
+    if a.important != b.important { return !a.important }
+    if a.origin != b.origin { return a.origin < b.origin }
+    if a.spec_a != b.spec_a { return a.spec_a < b.spec_a }
+    if a.spec_b != b.spec_b { return a.spec_b < b.spec_b }
+    if a.spec_c != b.spec_c { return a.spec_c < b.spec_c }
+    a.order < b.order
+}
+
+fn cand_push(mut out: Vec<Candidate>, decl: Declaration, origin: u8, spec: (u64, u64, u64), order: u64) {
+    let name = if decl.name.starts_with("--") { decl.name.clone() } else { unicode.to_lower_ascii(decl.name) }
+    out.push(Candidate { name, value: decl.value.clone(), important: decl.important, origin, spec_a: spec.0, spec_b: spec.1, spec_c: spec.2, order })
+}
+
+fn collect_rules(rules: Vec<Rule>, doc: dom.Document, node: u64, ctx: Context, origin: u8, order_in: u64, mut out: Vec<Candidate>) -> u64 {
+    let order = order_in
+    for r in rules {
+        if r.at_rule == "" {
+            let matched = false
+            let spec: (u64, u64, u64) = (0, 0, 0)
+            if !r.selectors.is_empty() {
+                for s in r.selectors {
+                    if sel_match_complex(s, doc, node, ctx) {
+                        let sp = sel_specificity_complex(s)
+                        if !matched || sel_spec_gt(sp, spec) { spec = sp }
+                        matched = true
+                    }
+                }
+            } else if !r.selector.is_empty() {
+                let sels = parse_selector_list(r.selector)
+                for s in sels {
+                    if sel_match_complex(s, doc, node, ctx) {
+                        let sp = sel_specificity_complex(s)
+                        if !matched || sel_spec_gt(sp, spec) { spec = sp }
+                        matched = true
+                    }
+                }
+            }
+            if matched {
+                for d in r.declarations {
+                    cand_push(mut out, d, origin, spec, order)
+                }
+            }
+            order += 1
+        } else if r.at_rule == "@media" {
+            if media_matches(r.prelude, ctx) {
+                order = collect_rules(r.children, doc, node, ctx, origin, order, mut out)
+            }
+        } else if r.at_rule == "@supports" {
+            if supports_matches(r.prelude) {
+                order = collect_rules(r.children, doc, node, ctx, origin, order, mut out)
+            }
+        } else if r.at_rule == "@layer" {
+            order = collect_rules(r.children, doc, node, ctx, origin, order, mut out)
+        }
+    }
+    order
+}
+
+fn sort_candidates(mut v: Vec<Candidate>) {
+    let j: u64 = 1
+    while j < v.len() {
+        let key = v[j].clone()
+        let pos = j
+        while pos > 0 && cand_before(key, v[pos - 1]) {
+            v[pos] = v[pos - 1].clone()
+            pos -= 1
+        }
+        v[pos] = key
+        j += 1
+    }
+}
+
+fn base_from_parent(tag: str, parent: ComputedStyle) -> ComputedStyle {
+    let st = default_style()
+    st.display = default_display(tag)
+    st.color = parent.color
+    st.font_size = parent.font_size
+    st.font_weight = parent.font_weight
+    st.font_style = parent.font_style
+    st.font_family = parent.font_family
+    st.line_height = parent.line_height
+    st.line_height_factor = parent.line_height_factor
+    st.text_align = parent.text_align
+    st.visible = parent.visible
+    st.white_space = parent.white_space
+    st.list_style_type = parent.list_style_type
+    st.list_style_position = parent.list_style_position
+    st
+}
+
+fn compute_element_style(ua_rules: Vec<Rule>, sheet: StyleSheet, doc: dom.Document, node: u64, parent: ComputedStyle, ctx: Context, inherited_customs: Map<str, str>) -> (ComputedStyle, Map<str, str>) {
+    let candidates = Vec.new<Candidate>()
+    let order: u64 = 0
+    order = collect_rules(ua_rules, doc, node, ctx, 0, order, mut candidates)
+    order = collect_rules(sheet.rules, doc, node, ctx, 1, order, mut candidates)
+    let inline_text = doc.attribute(node, "style") ?? ""
+    if !inline_text.is_empty() {
+        let decls = parse_inline_style(inline_text)
+        for d in decls {
+            cand_push(mut candidates, d, 2, (1, 0, 0), order)
+            order += 1
+        }
+    }
+    sort_candidates(mut candidates)
+    let customs = inherited_customs.clone()
+    for c in candidates {
+        if c.name.starts_with("--") {
+            let low = unicode.to_lower_ascii(c.value.trim())
+            if low == "initial" {
+                let _ = customs.remove(c.name.clone())
+            } else if low == "inherit" || low == "unset" || low == "revert" {
+                // keep the inherited custom property value
+            } else {
+                customs.insert(c.name.clone(), c.value.trim().clone())
+            }
+        }
+    }
+    let expanded = Vec.new<(str, str)>()
+    for c in candidates {
+        if c.name.starts_with("--") { continue }
+        let resolved = resolve_vars(c.value, customs, 0)
+        if resolved is .None { continue }
+        let rv = (resolved ?? "").trim()
+        if rv.is_empty() { continue }
+        let pairs = expand_shorthand(c.name, rv)
+        for pr in pairs {
+            expanded.push((pr.0.clone(), pr.1.clone()))
+        }
+    }
+    let st = base_from_parent(doc.tag_name(node), parent)
+    for e in expanded {
+        if e.0 == "font-size" {
+            apply_longhand(mut st, e.0, e.1, parent, ctx)
+        }
+    }
+    for e in expanded {
+        if e.0 == "color" {
+            apply_longhand(mut st, e.0, e.1, parent, ctx)
+        }
+    }
+    for e in expanded {
+        if e.0 != "font-size" && e.0 != "color" {
+            apply_longhand(mut st, e.0, e.1, parent, ctx)
+        }
+    }
+    if st.line_height_factor > 0 {
+        st.line_height = val_round(st.font_size.to_f64() * st.line_height_factor.to_f64() / 1000.0)
+    }
+    let bw = st.border_top_width
+    let max_bw = bw
+    if st.border_right_width > max_bw { max_bw = st.border_right_width }
+    if st.border_bottom_width > max_bw { max_bw = st.border_bottom_width }
+    if st.border_left_width > max_bw { max_bw = st.border_left_width }
+    st.border_width = max_bw
+    if st.border_top_width > 0 {
+        st.border_color = st.border_top_color
+    } else if st.border_right_width > 0 {
+        st.border_color = st.border_right_color
+    } else if st.border_bottom_width > 0 {
+        st.border_color = st.border_bottom_color
+    } else if st.border_left_width > 0 {
+        st.border_color = st.border_left_color
+    } else {
+        st.border_color = st.border_top_color
+    }
+    (st, customs)
+}
+
+fn compute_chain(sheet: StyleSheet, doc: dom.Document, node: u64, start_parent: ComputedStyle, ctx: Context, start_customs: Map<str, str>) -> (ComputedStyle, Map<str, str>, Context) {
+    let chain = Vec.new<u64>()
+    let current = node
+    let guard: u64 = 0
+    while guard < 1024 {
+        chain.push(current)
+        let parent_opt = doc.parent_of(current)
+        if parent_opt is .None { break }
+        let parent = parent_opt ?? 0
+        if parent == current { break }
+        current = parent
+        guard += 1
+    }
+    let rev = Vec.new<u64>()
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        rev.push(chain[k])
+    }
+    let ua = ua_stylesheet()
+    let st = start_parent
+    let customs = start_customs.clone()
+    let eff_ctx = ctx
+    let first = true
+    for id in rev {
+        if doc.is_element(id) {
+            let (next_st, next_customs) = compute_element_style(ua.rules, sheet, doc, id, st, eff_ctx, customs)
+            st = next_st
+            customs = next_customs
+            if first {
+                eff_ctx.root_font_size = st.font_size
+                first = false
+            }
+        }
+    }
+    (st, customs, eff_ctx)
+}
+
+/// Computes the cascaded/computed style for a DOM node using the default
+/// context (800x600 viewport, light colour scheme, no interaction state).
+/// Walks the ancestor chain so inherited properties, descendant selectors and
+/// custom properties resolve correctly.
+pub fn compute(sheet: StyleSheet, doc: dom.Document, node: u64) -> ComputedStyle {
+    let empty = Map.new<str, str>()
+    let (st, _customs, _ctx) = compute_chain(sheet, doc, node, default_style(), default_context(), empty)
+    st
+}
+
+/// Like `compute`, with an explicit viewport / colour-scheme / interaction
+/// context for media queries, viewport units and `:hover`/`:focus`/`:active`/
+/// `:visited`.
+pub fn compute_with(sheet: StyleSheet, doc: dom.Document, node: u64, ctx: Context) -> ComputedStyle {
+    let empty = Map.new<str, str>()
+    let (st, _customs, _ctx) = compute_chain(sheet, doc, node, default_style(), ctx, empty)
+    st
+}
+
+/// Computes the style of one element starting from an explicit parent computed
+/// style (for incremental restyle / recursive layout callers). Ancestor custom
+/// properties are not consulted; use `compute`/`compute_with` for those.
+pub fn compute_with_parent(sheet: StyleSheet, doc: dom.Document, node: u64, parent: ComputedStyle) -> ComputedStyle {
+    compute_with_parent_ctx(sheet, doc, node, parent, default_context())
+}
+
+pub fn compute_with_parent_ctx(sheet: StyleSheet, doc: dom.Document, node: u64, parent: ComputedStyle, ctx: Context) -> ComputedStyle {
+    let ua = ua_stylesheet()
+    let empty = Map.new<str, str>()
+    let (st, _customs) = compute_element_style(ua.rules, sheet, doc, node, parent, ctx, empty)
+    st
+}
+
+/// Computes the style of the `::before`/`::after` pseudo-element originating
+/// from `node` (rules whose subject carries the matching pseudo-element, with
+/// declarations applied over the originating element's inherited style).
+pub fn compute_pseudo(sheet: StyleSheet, doc: dom.Document, node: u64, pseudo: str) -> ComputedStyle {
+    let ctx = default_context()
+    let empty = Map.new<str, str>()
+    let (elem, customs, eff_ctx) = compute_chain(sheet, doc, node, default_style(), ctx, empty)
+    let want = unicode.to_lower_ascii(pseudo.trim())
+    let ua = ua_stylesheet()
+    let candidates = Vec.new<Candidate>()
+    let order: u64 = 0
+    order = collect_pseudo_rules(ua.rules, doc, node, want, eff_ctx, 0, order, mut candidates)
+    order = collect_pseudo_rules(sheet.rules, doc, node, want, eff_ctx, 1, order, mut candidates)
+    sort_candidates(mut candidates)
+    let expanded = Vec.new<(str, str)>()
+    for c in candidates {
+        if c.name.starts_with("--") { continue }
+        let resolved = resolve_vars(c.value, customs, 0)
+        if resolved is .None { continue }
+        let rv = (resolved ?? "").trim()
+        if rv.is_empty() { continue }
+        let pairs = expand_shorthand(c.name, rv)
+        for pr in pairs {
+            expanded.push((pr.0.clone(), pr.1.clone()))
+        }
+    }
+    let st = base_from_parent("", elem)
+    st.display = Display.Inline
+    for e in expanded {
+        if e.0 == "font-size" {
+            apply_longhand(mut st, e.0, e.1, elem, eff_ctx)
+        }
+    }
+    for e in expanded {
+        if e.0 == "color" {
+            apply_longhand(mut st, e.0, e.1, elem, eff_ctx)
+        }
+    }
+    for e in expanded {
+        if e.0 != "font-size" && e.0 != "color" {
+            apply_longhand(mut st, e.0, e.1, elem, eff_ctx)
+        }
+    }
+    if st.line_height_factor > 0 {
+        st.line_height = val_round(st.font_size.to_f64() * st.line_height_factor.to_f64() / 1000.0)
+    }
+    let max_bw = st.border_top_width
+    if st.border_right_width > max_bw { max_bw = st.border_right_width }
+    if st.border_bottom_width > max_bw { max_bw = st.border_bottom_width }
+    if st.border_left_width > max_bw { max_bw = st.border_left_width }
+    st.border_width = max_bw
+    st.border_color = st.border_top_color
+    st
+}
+
+fn collect_pseudo_rules(rules: Vec<Rule>, doc: dom.Document, node: u64, want: str, ctx: Context, origin: u8, order_in: u64, mut out: Vec<Candidate>) -> u64 {
+    let order = order_in
+    for r in rules {
+        if r.at_rule == "" {
+            let matched = false
+            let spec: (u64, u64, u64) = (0, 0, 0)
+            if !r.selectors.is_empty() {
+                let count = r.selectors.len()
+                for k in 0..count {
+                    let s = r.selectors[k]
+                    let ccount = s.compounds.len()
+                    if ccount == 0 { continue }
+                    let last = ccount - 1
+                    if s.compounds[last].pseudo_element != want { continue }
+                    if sel_match_at(s, last, doc, node, ctx, last.to_i64()) {
+                        let sp = sel_specificity_complex(s)
+                        if !matched || sel_spec_gt(sp, spec) { spec = sp }
+                        matched = true
+                    }
+                }
+            } else if !r.selector.is_empty() {
+                let sels = parse_selector_list(r.selector)
+                for s in sels {
+                    let ccount = s.compounds.len()
+                    if ccount == 0 { continue }
+                    let last = ccount - 1
+                    if s.compounds[last].pseudo_element != want { continue }
+                    if sel_match_at(s, last, doc, node, ctx, last.to_i64()) {
+                        let sp = sel_specificity_complex(s)
+                        if !matched || sel_spec_gt(sp, spec) { spec = sp }
+                        matched = true
+                    }
+                }
+            }
+            if matched {
+                for d in r.declarations {
+                    cand_push(mut out, d, origin, spec, order)
+                }
+            }
+            order += 1
+        } else if r.at_rule == "@media" {
+            if media_matches(r.prelude, ctx) {
+                order = collect_pseudo_rules(r.children, doc, node, want, ctx, origin, order, mut out)
+            }
+        } else if r.at_rule == "@supports" {
+            if supports_matches(r.prelude) {
+                order = collect_pseudo_rules(r.children, doc, node, want, ctx, origin, order, mut out)
+            }
+        } else if r.at_rule == "@layer" {
+            order = collect_pseudo_rules(r.children, doc, node, want, ctx, origin, order, mut out)
+        }
+    }
+    order
+}
+
+/// Resolved custom properties on a node (inherited from ancestors, with
+/// `var()` references left intact as specified values).
+pub fn custom_properties(sheet: StyleSheet, doc: dom.Document, node: u64) -> Vec<(str, str)> {
+    let empty = Map.new<str, str>()
+    let (_st, customs, _ctx) = compute_chain(sheet, doc, node, default_style(), default_context(), empty)
+    let out = Vec.new<(str, str)>()
+    let keys = customs.keys()
+    for k in keys {
+        if customs.lookup(k) is .Some(v) {
+            out.push((k.clone(), v))
+        }
+    }
+    out
+}
+
+/// Looks up one resolved custom property on a node.
+pub fn custom_property(sheet: StyleSheet, doc: dom.Document, node: u64, name: str) -> Option<str> {
+    let empty = Map.new<str, str>()
+    let (_st, customs, _ctx) = compute_chain(sheet, doc, node, default_style(), default_context(), empty)
+    customs.lookup(name)
+}
+
+fn prop_inherited(name: str) -> bool {
+    match name {
+        "color" | "font-size" | "font-weight" | "font-style" | "font-family" | "line-height" | "text-align" | "visibility" | "white-space" | "list-style-type" | "list-style-position" => true,
+        _ => false,
+    }
+}
+
+fn apply_inherit(mut st: ComputedStyle, name: str, parent: ComputedStyle) {
+    match name {
+        "display" => st.display = parent.display,
+        "color" => st.color = parent.color,
+        "background" | "background-color" => st.background = parent.background,
+        "font-size" => st.font_size = parent.font_size,
+        "font-weight" => st.font_weight = parent.font_weight,
+        "font-style" => st.font_style = parent.font_style,
+        "font-family" => st.font_family = parent.font_family,
+        "line-height" => {
+            st.line_height = parent.line_height
+            st.line_height_factor = parent.line_height_factor
+        },
+        "text-align" => st.text_align = parent.text_align,
+        "width" => st.width = parent.width,
+        "height" => st.height = parent.height,
+        "min-width" => st.min_width = parent.min_width,
+        "max-width" => st.max_width = parent.max_width,
+        "min-height" => st.min_height = parent.min_height,
+        "max-height" => st.max_height = parent.max_height,
+        "margin-top" => st.margin_top = parent.margin_top,
+        "margin-right" => st.margin_right = parent.margin_right,
+        "margin-bottom" => st.margin_bottom = parent.margin_bottom,
+        "margin-left" => st.margin_left = parent.margin_left,
+        "padding-top" => st.padding_top = parent.padding_top,
+        "padding-right" => st.padding_right = parent.padding_right,
+        "padding-bottom" => st.padding_bottom = parent.padding_bottom,
+        "padding-left" => st.padding_left = parent.padding_left,
+        "border-top-width" => st.border_top_width = parent.border_top_width,
+        "border-right-width" => st.border_right_width = parent.border_right_width,
+        "border-bottom-width" => st.border_bottom_width = parent.border_bottom_width,
+        "border-left-width" => st.border_left_width = parent.border_left_width,
+        "border-top-color" => st.border_top_color = parent.border_top_color,
+        "border-right-color" => st.border_right_color = parent.border_right_color,
+        "border-bottom-color" => st.border_bottom_color = parent.border_bottom_color,
+        "border-left-color" => st.border_left_color = parent.border_left_color,
+        "border-style" => st.border_style = parent.border_style,
+        "position" => st.position = parent.position,
+        "top" => st.top = parent.top,
+        "right" => st.right = parent.right,
+        "bottom" => st.bottom = parent.bottom,
+        "left" => st.left = parent.left,
+        "float" => st.float_side = parent.float_side,
+        "clear" => st.clear_side = parent.clear_side,
+        "overflow" | "overflow-x" | "overflow-y" => st.overflow = parent.overflow,
+        "opacity" => st.opacity = parent.opacity,
+        "visibility" => st.visible = parent.visible,
+        "text-decoration" | "text-decoration-line" => st.text_decoration = parent.text_decoration,
+        "white-space" => st.white_space = parent.white_space,
+        "list-style-type" => st.list_style_type = parent.list_style_type,
+        "list-style-position" => st.list_style_position = parent.list_style_position,
+        "flex-direction" => st.flex_direction = parent.flex_direction,
+        "justify-content" => st.justify_content = parent.justify_content,
+        "align-items" => st.align_items = parent.align_items,
+        "row-gap" => st.row_gap = parent.row_gap,
+        "column-gap" => st.column_gap = parent.column_gap,
+        _ => {},
+    }
+}
+
+fn apply_initial(mut st: ComputedStyle, name: str) {
+    let d = default_style()
+    match name {
+        "display" => st.display = Display.Inline,
+        "color" => st.color = d.color,
+        "background" | "background-color" => st.background = d.background,
+        "font-size" => st.font_size = d.font_size,
+        "font-weight" => st.font_weight = d.font_weight,
+        "font-style" => st.font_style = d.font_style,
+        "font-family" => st.font_family = d.font_family,
+        "line-height" => {
+            st.line_height = d.line_height
+            st.line_height_factor = d.line_height_factor
+        },
+        "text-align" => st.text_align = d.text_align,
+        "width" => st.width = 0,
+        "height" => st.height = 0,
+        "min-width" => st.min_width = 0,
+        "max-width" => st.max_width = 0,
+        "min-height" => st.min_height = 0,
+        "max-height" => st.max_height = 0,
+        "margin-top" => st.margin_top = 0,
+        "margin-right" => st.margin_right = 0,
+        "margin-bottom" => st.margin_bottom = 0,
+        "margin-left" => st.margin_left = 0,
+        "padding-top" => st.padding_top = 0,
+        "padding-right" => st.padding_right = 0,
+        "padding-bottom" => st.padding_bottom = 0,
+        "padding-left" => st.padding_left = 0,
+        "border-top-width" => st.border_top_width = 0,
+        "border-right-width" => st.border_right_width = 0,
+        "border-bottom-width" => st.border_bottom_width = 0,
+        "border-left-width" => st.border_left_width = 0,
+        "border-top-color" => st.border_top_color = d.border_top_color,
+        "border-right-color" => st.border_right_color = d.border_right_color,
+        "border-bottom-color" => st.border_bottom_color = d.border_bottom_color,
+        "border-left-color" => st.border_left_color = d.border_left_color,
+        "border-style" => st.border_style = d.border_style,
+        "position" => st.position = d.position,
+        "top" => st.top = .None,
+        "right" => st.right = .None,
+        "bottom" => st.bottom = .None,
+        "left" => st.left = .None,
+        "float" => st.float_side = d.float_side,
+        "clear" => st.clear_side = d.clear_side,
+        "overflow" | "overflow-x" | "overflow-y" => st.overflow = d.overflow,
+        "opacity" => st.opacity = d.opacity,
+        "visibility" => st.visible = true,
+        "text-decoration" | "text-decoration-line" => st.text_decoration = d.text_decoration,
+        "white-space" => st.white_space = d.white_space,
+        "list-style-type" => st.list_style_type = d.list_style_type,
+        "list-style-position" => st.list_style_position = d.list_style_position,
+        "flex-direction" => st.flex_direction = d.flex_direction,
+        "justify-content" => st.justify_content = d.justify_content,
+        "align-items" => st.align_items = d.align_items,
+        "row-gap" => st.row_gap = 0,
+        "column-gap" => st.column_gap = 0,
+        _ => {},
+    }
+}
+
+fn font_family_lookup(name: str) -> Option<FontFamily> {
+    let low = unicode.to_lower_ascii(name.trim())
+    match low {
+        "monospace" | "courier" | "courier new" | "consolas" | "menlo" | "monaco" | "lucida console" | "ui-monospace" | "sfmono-regular" | "liberation mono" | "dejavu sans mono" => .Some(FontFamily.Monospace),
+        "serif" | "times" | "times new roman" | "georgia" | "garamond" | "cambria" | "palatino" | "book antiqua" | "liberation serif" | "dejavu serif" => .Some(FontFamily.Serif),
+        "cursive" | "comic sans ms" | "brush script mt" => .Some(FontFamily.Cursive),
+        "fantasy" | "impact" | "papyrus" | "copperplate" => .Some(FontFamily.Fantasy),
+        "sans-serif" | "arial" | "helvetica" | "helvetica neue" | "verdana" | "tahoma" | "segoe ui" | "system-ui" | "roboto" | "inter" | "calibri" | "sans" | "liberation sans" | "dejavu sans" | "-apple-system" => .Some(FontFamily.SansSerif),
+        _ => .None,
+    }
+}
+
+fn parse_font_family(value: str) -> FontFamily {
+    let found: Option<FontFamily> = .None
+    for part in value.split(",") {
+        let t = part.trim()
+        let t2 = t.clone()
+        if t2.len() >= 2 {
+            let b = t2.byte(0)
+            if (b == '"' || b == '\'') && t2.byte(t2.len() - 1) == b {
+                t2 = t2[1..t2.len() - 1].clone()
+            }
+        }
+        if font_family_lookup(t2) is .Some(f) { found = .Some(f) }
+        if found.is_some() { break }
+    }
+    found ?? FontFamily.SansSerif
+}
+
+fn parse_font_weight(v: str) -> Option<u64> {
+    let low = unicode.to_lower_ascii(v.trim())
+    if low == "normal" { return .Some(400) }
+    if low == "bold" { return .Some(700) }
+    if low == "bolder" || low == "lighter" { return .None }
+    let .Some(n) = parse_number(low) else { return .None }
+    if n < 1.0 || n > 1000.0 { return .None }
+    .Some(val_round(n).to_u64())
+}
+
+fn parse_text_decoration(value: str) -> Option<TextDecoration> {
+    let parts = split_ws(value)
+    if parts.is_empty() { return .None }
+    let d = TextDecoration { underline: false, overline: false, line_through: false }
+    let any = false
+    for p in parts {
+        let low = unicode.to_lower_ascii(p)
+        if low == "none" {
+            d.underline = false
+            d.overline = false
+            d.line_through = false
+            any = true
+        } else if low == "underline" {
+            d.underline = true
+            any = true
+        } else if low == "overline" {
+            d.overline = true
+            any = true
+        } else if low == "line-through" {
+            d.line_through = true
+            any = true
+        } else if low == "blink" {
+            any = true
+        } else if parse_color_spec(p) is .Some(_) {
+            any = true
+        } else if low == "solid" || low == "double" || low == "dotted" || low == "dashed" || low == "wavy" {
+            any = true
+        }
+    }
+    if !any { return .None }
+    .Some(d)
+}
+
+fn apply_longhand(mut st: ComputedStyle, name: str, value: str, parent: ComputedStyle, ctx: Context) {
+    let v = value.trim()
+    if v.is_empty() { return }
+    let low = unicode.to_lower_ascii(v)
+    if low == "inherit" {
+        apply_inherit(mut st, name, parent)
+        return
+    }
+    if low == "initial" {
+        apply_initial(mut st, name)
+        return
+    }
+    if low == "unset" || low == "revert" {
+        if prop_inherited(name) {
+            apply_inherit(mut st, name, parent)
+        } else {
+            apply_initial(mut st, name)
+        }
+        return
+    }
+    if name == "display" {
+        if low == "block" || low == "flow-root" || low == "table" || low == "table-row" || low == "table-cell" || low == "table-caption" || low == "table-row-group" || low == "table-header-group" || low == "table-footer-group" || low == "table-column" || low == "table-column-group" || low == "list-item" {
+            st.display = Display.Block
+        } else if low == "inline" {
+            st.display = Display.Inline
+        } else if low == "inline-block" {
+            st.display = Display.InlineBlock
+        } else if low == "flex" {
+            st.display = Display.Flex
+        } else if low == "inline-flex" {
+            st.display = Display.InlineFlex
+        } else if low == "grid" {
+            st.display = Display.Grid
+        } else if low == "inline-grid" {
+            st.display = Display.InlineGrid
+        } else if low == "none" {
+            st.display = Display.None
+        }
+    } else if name == "color" {
+        if parse_color_spec(v) is .Some(spec) {
+            if spec is .Rgba(c) {
+                st.color = c
+            }
+        }
+    } else if name == "background-color" || name == "background" {
+        if parse_color_spec(v) is .Some(spec) {
+            match spec {
+                .Rgba(c) => st.background = c,
+                .CurrentColor => st.background = st.color,
+            }
+        } else if low == "none" {
+            st.background = core.Color.transparent()
+        }
+    } else if name == "font-size" {
+        if low == "xx-small" {
+            st.font_size = 9
+        } else if low == "x-small" {
+            st.font_size = 10
+        } else if low == "small" {
+            st.font_size = 13
+        } else if low == "medium" {
+            st.font_size = 16
+        } else if low == "large" {
+            st.font_size = 18
+        } else if low == "x-large" {
+            st.font_size = 24
+        } else if low == "xx-large" {
+            st.font_size = 32
+        } else if low == "xxx-large" {
+            st.font_size = 48
+        } else if low == "smaller" {
+            let s = (parent.font_size * 5) / 6
+            st.font_size = if s < 1 { 1 } else { s }
+        } else if low == "larger" {
+            st.font_size = (parent.font_size * 6) / 5
+        } else {
+            let pl = parse_length(low, ctx, parent.font_size, parent.font_size)
+            if pl is .Some(n) {
+                if n > 0 { st.font_size = n }
+            }
+        }
+    } else if name == "font-weight" {
+        if low == "bolder" {
+            if parent.font_weight < 400 {
+                st.font_weight = 400
+            } else if parent.font_weight < 600 {
+                st.font_weight = 700
+            } else {
+                st.font_weight = 900
+            }
+        } else if low == "lighter" {
+            if parent.font_weight < 550 {
+                st.font_weight = 100
+            } else if parent.font_weight < 750 {
+                st.font_weight = 400
+            } else {
+                st.font_weight = 700
+            }
+        } else {
+            let pw = parse_font_weight(low)
+            if pw is .Some(w) { st.font_weight = w }
+        }
+    } else if name == "font-style" {
+        if low == "normal" {
+            st.font_style = FontStyle.Normal
+        } else if low == "italic" {
+            st.font_style = FontStyle.Italic
+        } else if low == "oblique" {
+            st.font_style = FontStyle.Oblique
+        }
+    } else if name == "font-family" {
+        st.font_family = parse_font_family(v)
+    } else if name == "line-height" {
+        if low == "normal" {
+            st.line_height_factor = 1200
+            st.line_height = val_round(st.font_size.to_f64() * 1.2)
+        } else if low.ends_with("%") {
+            let .Some(n) = parse_number(low[0..low.len() - 1]) else { return }
+            if n > 0.0 {
+                st.line_height_factor = 0
+                st.line_height = val_round(st.font_size.to_f64() * n / 100.0)
+            }
+        } else if parse_number(low) is .Some(n) {
+            if n > 0.0 {
+                st.line_height_factor = val_round(n * 1000.0)
+                st.line_height = val_round(st.font_size.to_f64() * n)
+            }
+        } else {
+            let pl = parse_length(low, ctx, st.font_size, st.font_size)
+            if pl is .Some(n) {
+                if n >= 0 {
+                    st.line_height_factor = 0
+                    st.line_height = n
+                }
+            }
+        }
+    } else if name == "text-align" {
+        if low == "left" || low == "start" || low == "match-parent" {
+            st.text_align = TextAlign.Left
+        } else if low == "center" {
+            st.text_align = TextAlign.Center
+        } else if low == "right" || low == "end" {
+            st.text_align = TextAlign.Right
+        } else if low == "justify" {
+            st.text_align = TextAlign.Justify
+        }
+    } else if name == "width" {
+        if low == "auto" {
+            st.width = 0
+        } else {
+            let pl = parse_length(low, ctx, st.font_size, ctx.viewport_width)
+            if pl is .Some(n) {
+                st.width = if n < 0 { 0 } else { n }
+            }
+        }
+        if st.width > 0 && st.max_width > 0 && st.width > st.max_width { st.width = st.max_width }
+        if st.min_width > 0 && st.width > 0 && st.width < st.min_width { st.width = st.min_width }
+    } else if name == "height" {
+        if low == "auto" {
+            st.height = 0
+        } else {
+            let pl = parse_length(low, ctx, st.font_size, ctx.viewport_height)
+            if pl is .Some(n) {
+                st.height = if n < 0 { 0 } else { n }
+            }
+        }
+        if st.height > 0 && st.max_height > 0 && st.height > st.max_height { st.height = st.max_height }
+        if st.min_height > 0 && st.height > 0 && st.height < st.min_height { st.height = st.min_height }
+    } else if name == "min-width" {
+        if low == "auto" || low == "none" {
+            st.min_width = 0
+        } else {
+            let pl = parse_length(low, ctx, st.font_size, ctx.viewport_width)
+            if pl is .Some(n) { st.min_width = if n < 0 { 0 } else { n } }
+        }
+        if st.width > 0 && st.min_width > 0 && st.width < st.min_width { st.width = st.min_width }
+    } else if name == "max-width" {
+        if low == "none" || low == "auto" {
+            st.max_width = 0
+        } else {
+            let pl = parse_length(low, ctx, st.font_size, ctx.viewport_width)
+            if pl is .Some(n) { st.max_width = if n < 0 { 0 } else { n } }
+        }
+        if st.width > 0 && st.max_width > 0 && st.width > st.max_width { st.width = st.max_width }
+    } else if name == "min-height" {
+        if low == "auto" || low == "none" {
+            st.min_height = 0
+        } else {
+            let pl = parse_length(low, ctx, st.font_size, ctx.viewport_height)
+            if pl is .Some(n) { st.min_height = if n < 0 { 0 } else { n } }
+        }
+        if st.height > 0 && st.min_height > 0 && st.height < st.min_height { st.height = st.min_height }
+    } else if name == "max-height" {
+        if low == "none" || low == "auto" {
+            st.max_height = 0
+        } else {
+            let pl = parse_length(low, ctx, st.font_size, ctx.viewport_height)
+            if pl is .Some(n) { st.max_height = if n < 0 { 0 } else { n } }
+        }
+        if st.height > 0 && st.max_height > 0 && st.height > st.max_height { st.height = st.max_height }
+    } else if name == "margin-top" {
+        if low == "auto" { st.margin_top = 0 } else if parse_length(low, ctx, st.font_size, ctx.viewport_width) is .Some(n) { st.margin_top = n }
+    } else if name == "margin-right" {
+        if low == "auto" { st.margin_right = 0 } else if parse_length(low, ctx, st.font_size, ctx.viewport_width) is .Some(n) { st.margin_right = n }
+    } else if name == "margin-bottom" {
+        if low == "auto" { st.margin_bottom = 0 } else if parse_length(low, ctx, st.font_size, ctx.viewport_width) is .Some(n) { st.margin_bottom = n }
+    } else if name == "margin-left" {
+        if low == "auto" { st.margin_left = 0 } else if parse_length(low, ctx, st.font_size, ctx.viewport_width) is .Some(n) { st.margin_left = n }
+    } else if name == "padding-top" {
+        if parse_length(low, ctx, st.font_size, ctx.viewport_width) is .Some(n) { st.padding_top = if n < 0 { 0 } else { n } }
+    } else if name == "padding-right" {
+        if parse_length(low, ctx, st.font_size, ctx.viewport_width) is .Some(n) { st.padding_right = if n < 0 { 0 } else { n } }
+    } else if name == "padding-bottom" {
+        if parse_length(low, ctx, st.font_size, ctx.viewport_width) is .Some(n) { st.padding_bottom = if n < 0 { 0 } else { n } }
+    } else if name == "padding-left" {
+        if parse_length(low, ctx, st.font_size, ctx.viewport_width) is .Some(n) { st.padding_left = if n < 0 { 0 } else { n } }
+    } else if name == "border-top-width" || name == "border-right-width" || name == "border-bottom-width" || name == "border-left-width" {
+        let w = if low == "thin" {
+            1
+        } else if low == "medium" {
+            3
+        } else if low == "thick" {
+            5
+        } else {
+            let pl = parse_length(low, ctx, st.font_size, 0)
+            if pl is .Some(n) { if n < 0 { 0 } else { n } } else { -1 }
+        }
+        if w >= 0 {
+            if name == "border-top-width" { st.border_top_width = w }
+            else if name == "border-right-width" { st.border_right_width = w }
+            else if name == "border-bottom-width" { st.border_bottom_width = w }
+            else { st.border_left_width = w }
+        }
+    } else if name == "border-top-color" || name == "border-right-color" || name == "border-bottom-color" || name == "border-left-color" {
+        let spec = parse_color_spec(v)
+        if spec is .Some(s) {
+            let c = match s {
+                .Rgba(col) => col,
+                .CurrentColor => st.color,
+            }
+            if name == "border-top-color" { st.border_top_color = c }
+            else if name == "border-right-color" { st.border_right_color = c }
+            else if name == "border-bottom-color" { st.border_bottom_color = c }
+            else { st.border_left_color = c }
+        }
+    } else if name == "border-style" || name == "border-top-style" || name == "border-right-style" || name == "border-bottom-style" || name == "border-left-style" {
+        if low == "none" || low == "hidden" {
+            st.border_style = BorderStyle.NoBorder
+            st.border_top_width = 0
+            st.border_right_width = 0
+            st.border_bottom_width = 0
+            st.border_left_width = 0
+        } else if low == "solid" {
+            st.border_style = BorderStyle.Solid
+        } else if low == "dashed" {
+            st.border_style = BorderStyle.Dashed
+        } else if low == "dotted" {
+            st.border_style = BorderStyle.Dotted
+        } else if low == "double" {
+            st.border_style = BorderStyle.Double
+        } else if low == "groove" {
+            st.border_style = BorderStyle.Groove
+        } else if low == "ridge" {
+            st.border_style = BorderStyle.Ridge
+        } else if low == "inset" {
+            st.border_style = BorderStyle.Inset
+        } else if low == "outset" {
+            st.border_style = BorderStyle.Outset
+        }
+    } else if name == "position" {
+        if low == "static" {
+            st.position = Position.Static
+        } else if low == "relative" {
+            st.position = Position.Relative
+        } else if low == "absolute" {
+            st.position = Position.Absolute
+        } else if low == "fixed" {
+            st.position = Position.Fixed
+        } else if low == "sticky" {
+            st.position = Position.Sticky
+        }
+    } else if name == "top" {
+        if low == "auto" {
+            st.top = .None
+        } else if parse_length(low, ctx, st.font_size, ctx.viewport_height) is .Some(n) {
+            st.top = .Some(n)
+        }
+    } else if name == "right" {
+        if low == "auto" {
+            st.right = .None
+        } else if parse_length(low, ctx, st.font_size, ctx.viewport_width) is .Some(n) {
+            st.right = .Some(n)
+        }
+    } else if name == "bottom" {
+        if low == "auto" {
+            st.bottom = .None
+        } else if parse_length(low, ctx, st.font_size, ctx.viewport_height) is .Some(n) {
+            st.bottom = .Some(n)
+        }
+    } else if name == "left" {
+        if low == "auto" {
+            st.left = .None
+        } else if parse_length(low, ctx, st.font_size, ctx.viewport_width) is .Some(n) {
+            st.left = .Some(n)
+        }
+    } else if name == "float" {
+        if low == "left" || low == "inline-start" {
+            st.float_side = FloatSide.Left
+        } else if low == "right" || low == "inline-end" {
+            st.float_side = FloatSide.Right
+        } else if low == "none" {
+            st.float_side = FloatSide.NoFloat
+        }
+    } else if name == "clear" {
+        if low == "left" || low == "inline-start" {
+            st.clear_side = ClearSide.Left
+        } else if low == "right" || low == "inline-end" {
+            st.clear_side = ClearSide.Right
+        } else if low == "both" {
+            st.clear_side = ClearSide.Both
+        } else if low == "none" {
+            st.clear_side = ClearSide.NoClear
+        }
+    } else if name == "overflow" || name == "overflow-x" || name == "overflow-y" {
+        let first = split_ws(low)
+        if !first.is_empty() {
+            let f = unicode.to_lower_ascii(first[0])
+            if f == "visible" { st.overflow = Overflow.Visible }
+            else if f == "hidden" { st.overflow = Overflow.Hidden }
+            else if f == "scroll" { st.overflow = Overflow.Scroll }
+            else if f == "auto" { st.overflow = Overflow.Auto }
+            else if f == "clip" { st.overflow = Overflow.Clip }
+        }
+    } else if name == "opacity" {
+        if low.ends_with("%") {
+            let .Some(n) = parse_number(low[0..low.len() - 1]) else { return }
+            let c = if n < 0.0 { 0.0 } else if n > 100.0 { 100.0 } else { n }
+            st.opacity = val_round(c).to_u64()
+        } else {
+            let .Some(n) = parse_number(low) else { return }
+            let c = if n < 0.0 { 0.0 } else if n > 1.0 { 1.0 } else { n }
+            st.opacity = val_round(c * 100.0).to_u64()
+        }
+    } else if name == "visibility" {
+        if low == "visible" {
+            st.visible = true
+        } else if low == "hidden" || low == "collapse" {
+            st.visible = false
+        }
+    } else if name == "text-decoration" || name == "text-decoration-line" {
+        if parse_text_decoration(low) is .Some(d) { st.text_decoration = d }
+    } else if name == "white-space" {
+        if low == "normal" { st.white_space = WhiteSpace.Normal }
+        else if low == "nowrap" { st.white_space = WhiteSpace.Nowrap }
+        else if low == "pre" { st.white_space = WhiteSpace.Pre }
+        else if low == "pre-wrap" { st.white_space = WhiteSpace.PreWrap }
+        else if low == "pre-line" { st.white_space = WhiteSpace.PreLine }
+        else if low == "break-spaces" { st.white_space = WhiteSpace.BreakSpaces }
+    } else if name == "list-style-type" {
+        if low == "disc" { st.list_style_type = ListStyleType.Disc }
+        else if low == "circle" { st.list_style_type = ListStyleType.Circle }
+        else if low == "square" { st.list_style_type = ListStyleType.Square }
+        else if low == "decimal" || low == "decimal-leading-zero" { st.list_style_type = ListStyleType.Decimal }
+        else if low == "lower-alpha" || low == "lower-latin" { st.list_style_type = ListStyleType.LowerAlpha }
+        else if low == "upper-alpha" || low == "upper-latin" { st.list_style_type = ListStyleType.UpperAlpha }
+        else if low == "lower-roman" { st.list_style_type = ListStyleType.LowerRoman }
+        else if low == "upper-roman" { st.list_style_type = ListStyleType.UpperRoman }
+        else if low == "none" { st.list_style_type = ListStyleType.NoMarker }
+    } else if name == "list-style-position" {
+        if low == "inside" { st.list_style_position = ListStylePosition.Inside }
+        else if low == "outside" { st.list_style_position = ListStylePosition.Outside }
+    } else if name == "flex-direction" {
+        if low == "row" { st.flex_direction = FlexDirection.Row }
+        else if low == "row-reverse" { st.flex_direction = FlexDirection.RowReverse }
+        else if low == "column" { st.flex_direction = FlexDirection.Column }
+        else if low == "column-reverse" { st.flex_direction = FlexDirection.ColumnReverse }
+    } else if name == "justify-content" {
+        if low == "flex-start" || low == "start" || low == "left" || low == "stretch" { st.justify_content = JustifyContent.FlexStart }
+        else if low == "flex-end" || low == "end" || low == "right" { st.justify_content = JustifyContent.FlexEnd }
+        else if low == "center" { st.justify_content = JustifyContent.Center }
+        else if low == "space-between" { st.justify_content = JustifyContent.SpaceBetween }
+        else if low == "space-around" { st.justify_content = JustifyContent.SpaceAround }
+        else if low == "space-evenly" { st.justify_content = JustifyContent.SpaceEvenly }
+    } else if name == "align-items" {
+        if low == "stretch" { st.align_items = AlignItems.Stretch }
+        else if low == "flex-start" || low == "start" || low == "self-start" { st.align_items = AlignItems.FlexStart }
+        else if low == "flex-end" || low == "end" || low == "self-end" { st.align_items = AlignItems.FlexEnd }
+        else if low == "center" { st.align_items = AlignItems.Center }
+        else if low == "baseline" { st.align_items = AlignItems.Baseline }
+    } else if name == "row-gap" {
+        if low == "normal" {
+            st.row_gap = 0
+        } else if parse_length(low, ctx, st.font_size, ctx.viewport_width) is .Some(n) {
+            st.row_gap = if n < 0 { 0 } else { n }
+        }
+    } else if name == "column-gap" {
+        if low == "normal" {
+            st.column_gap = 0
+        } else if parse_length(low, ctx, st.font_size, ctx.viewport_width) is .Some(n) {
+            st.column_gap = if n < 0 { 0 } else { n }
+        }
+    }
+}

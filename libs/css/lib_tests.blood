@@ -80,3 +80,730 @@ test "descendant selector and default display" {
     assert default_display("style") == Display.None
     assert default_display("div") == Display.Block
 }
+
+
+fn add_el(mut d: dom.Document, parent: u64, tag: str) -> u64 {
+    let id = d.create_element(tag)
+    d.append_child(parent, id)
+    id
+}
+
+fn add_text(mut d: dom.Document, parent: u64, text: str) {
+    let t = d.create_text(text)
+    d.append_child(parent, t)
+}
+
+fn fixture_doc() -> dom.Document {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let header = add_el(mut d, body, "header")
+    let nav = add_el(mut d, header, "nav")
+    let ul = add_el(mut d, nav, "ul")
+    let li1 = add_el(mut d, ul, "li")
+    d.set_attribute(li1, "class", "item first")
+    let li2 = add_el(mut d, ul, "li")
+    d.set_attribute(li2, "class", "item")
+    let li3 = add_el(mut d, ul, "li")
+    d.set_attribute(li3, "class", "item last")
+    let main = add_el(mut d, body, "main")
+    let article = add_el(mut d, main, "article")
+    d.set_attribute(article, "id", "post-1")
+    d.set_attribute(article, "data-kind", "News")
+    d.set_attribute(article, "lang", "en-US")
+    let h1 = add_el(mut d, article, "h1")
+    add_text(mut d, h1, "Title")
+    let p1 = add_el(mut d, article, "p")
+    d.set_attribute(p1, "class", "lead")
+    add_text(mut d, p1, "Hello")
+    let p2 = add_el(mut d, article, "p")
+    d.set_attribute(p2, "class", "note")
+    let a = add_el(mut d, p2, "a")
+    d.set_attribute(a, "href", "/x")
+    add_text(mut d, a, "link")
+    let empty = add_el(mut d, article, "div")
+    d.set_attribute(empty, "id", "empty")
+    let input = add_el(mut d, article, "input")
+    d.set_attribute(input, "type", "checkbox")
+    d.set_attribute(input, "checked", "")
+    let btn = add_el(mut d, article, "button")
+    d.set_attribute(btn, "disabled", "")
+    d
+}
+
+test "tokenizer: idents, numbers, dimensions, percentages and delimiters" {
+    let toks = tokenize("div.foo#bar { width: 50%; margin: -1.5em; z-index: +3; opacity: .5; }")
+    assert toks[0].kind == TokenKind.Ident
+    assert toks[0].text == "div"
+    assert toks[1].kind == TokenKind.Delim && toks[1].text == "."
+    assert toks[2].kind == TokenKind.Ident && toks[2].text == "foo"
+    assert toks[3].kind == TokenKind.Hash && toks[3].text == "bar" && toks[3].hash_id
+    let dims = Vec.new<str>()
+    let dim_nums = Vec.new<f64>()
+    let nums = Vec.new<f64>()
+    let pcts = Vec.new<f64>()
+    for t in toks {
+        if t.kind == TokenKind.Dimension {
+            dims.push(t.unit.clone())
+            dim_nums.push(t.number)
+        } else if t.kind == TokenKind.Percentage {
+            pcts.push(t.number)
+        } else if t.kind == TokenKind.Number {
+            nums.push(t.number)
+        }
+    }
+    assert dims.len() == 1 && dims[0] == "em" && dim_nums[0] == -1.5
+    assert pcts.len() == 1 && pcts[0] == 50.0
+    assert nums.len() == 2 && nums[0] == 3.0 && nums[1] == 0.5
+}
+
+test "tokenizer: strings, escapes, comments and url()" {
+    let toks = tokenize("a/* comment */b \"he\\6c lo\" 'x\\'y' url( img/a.png ) url(\"q.png\") 12px")
+    assert toks[0].kind == TokenKind.Ident && toks[0].text == "a"
+    assert toks[1].kind == TokenKind.Ident && toks[1].text == "b"
+    let strs = Vec.new<str>()
+    let urls = Vec.new<str>()
+    let fns = Vec.new<str>()
+    for t in toks {
+        if t.kind == TokenKind.String { strs.push(t.text.clone()) }
+        else if t.kind == TokenKind.Url { urls.push(t.text.clone()) }
+        else if t.kind == TokenKind.Function { fns.push(t.text.clone()) }
+    }
+    assert strs.len() == 3
+    assert strs[0] == "hello"
+    assert strs[1] == "x'y"
+    assert strs[2] == "q.png"
+    assert urls.len() == 1 && urls[0] == "img/a.png"
+    assert fns.len() == 1 && fns[0] == "url"
+}
+
+test "tokenizer: bad string, bad url, at-keywords and custom idents" {
+    let toks = tokenize("\"unterminated\nnext url(a b) @media --x")
+    let bads = Vec.new<TokenKind>()
+    let ats = Vec.new<str>()
+    let ids = Vec.new<str>()
+    for t in toks {
+        if t.kind == TokenKind.BadString || t.kind == TokenKind.BadUrl { bads.push(t.kind) }
+        else if t.kind == TokenKind.AtKeyword { ats.push(t.text.clone()) }
+        else if t.kind == TokenKind.Ident { ids.push(t.text.clone()) }
+    }
+    assert bads.len() == 2
+    assert bads[0] == TokenKind.BadString
+    assert bads[1] == TokenKind.BadUrl
+    assert ats.len() == 1 && ats[0] == "media"
+    assert ids.len() > 0 && ids[ids.len() - 1] == "--x"
+}
+
+test "tokenizer: hash types, operators and cdo/cdc" {
+    let toks = tokenize("#fff #123 [a~=b][c|=d][e^=f][g$=h][i*=j] a||b <!-- -->")
+    assert toks[0].kind == TokenKind.Hash && toks[0].text == "fff" && toks[0].hash_id
+    let hashes = Vec.new<Token>()
+    let ops = Vec.new<TokenKind>()
+    let cdo = false
+    let cdc = false
+    for t in toks {
+        if t.kind == TokenKind.Hash { hashes.push(t.clone()) }
+        else if t.kind == TokenKind.IncludeMatch || t.kind == TokenKind.DashMatch || t.kind == TokenKind.PrefixMatch || t.kind == TokenKind.SuffixMatch || t.kind == TokenKind.SubstringMatch || t.kind == TokenKind.Column { ops.push(t.kind) }
+        else if t.kind == TokenKind.Cdo { cdo = true }
+        else if t.kind == TokenKind.Cdc { cdc = true }
+    }
+    assert hashes.len() == 2
+    assert hashes[0].hash_id
+    assert !hashes[1].hash_id && hashes[1].text == "123"
+    assert ops.len() == 6
+    assert ops[0] == TokenKind.IncludeMatch
+    assert ops[1] == TokenKind.DashMatch
+    assert ops[2] == TokenKind.PrefixMatch
+    assert ops[3] == TokenKind.SuffixMatch
+    assert ops[4] == TokenKind.SubstringMatch
+    assert ops[5] == TokenKind.Column
+    assert cdo && cdc
+}
+
+test "parser: nested blocks, strings, url and comments" {
+    let sheet = parse("/* head */ .a { content: \"};{\"; background: url(x;y}.png); --x: { a: b; }; color: red; } @media screen { .b { margin: 1px } }")
+    assert rule_count(sheet) == 2
+    assert sheet.rules.len() == 2
+    assert sheet.rules[0].selector == ".a"
+    let decls = sheet.rules[0].declarations
+    assert decls.len() == 4
+    assert decls[0].name == "content"
+    assert decls[0].value == "\"};{\""
+    assert decls[1].name == "background"
+    assert decls[1].value == "url(x;y}.png)"
+    assert decls[2].name == "--x"
+    assert decls[3].name == "color" && decls[3].value == "red"
+    assert sheet.rules[1].at_rule == "@media"
+    assert sheet.rules[1].prelude == "screen"
+    assert sheet.rules[1].children.len() == 1
+    assert sheet.rules[1].children[0].selector == ".b"
+    assert sheet.rules[1].children[0].declarations[0].value == "1px"
+}
+
+test "parser: at-rules import font-face keyframes supports" {
+    let sheet = parse("@import url(\"theme.css\") screen and (min-width: 600px); @import 'base.css'; @font-face { font-family: \"Test\"; src: url(t.woff2); } @keyframes spin { from { opacity: 0; } 50%, to { opacity: 1; } } @supports (display: grid) { .g { display: grid; } }")
+    let imports = sheet_imports(sheet)
+    assert imports.len() == 2
+    assert imports[0].url == "theme.css"
+    assert imports[0].media == "screen and (min-width: 600px)"
+    assert imports[1].url == "base.css"
+    let faces = sheet_at_rules(sheet, "@font-face")
+    assert faces.len() == 1
+    assert faces[0].declarations.len() == 2
+    let kfs = sheet_at_rules(sheet, "@keyframes")
+    assert kfs.len() == 1
+    assert kfs[0].prelude == "spin"
+    assert kfs[0].children.len() == 3
+    assert kfs[0].children[0].selector == "from"
+    assert kfs[0].children[1].selector == "50%"
+    assert kfs[0].children[2].selector == "to"
+    let sups = sheet_at_rules(sheet, "@supports")
+    assert sups.len() == 1
+    assert sups[0].children.len() == 1
+    assert rule_count(sheet) == 1
+}
+
+test "parser: declarations, important, comments and invalid" {
+    let decls = parse_declarations("color: red !important; margin : 1px 2px; /* c */ bad; width: calc(100% - 10px); background: url(a;b.png); --custom: 1px;")
+    assert decls.len() == 5
+    assert decls[0].name == "color" && decls[0].value == "red" && decls[0].important
+    assert decls[1].name == "margin" && decls[1].value == "1px 2px"
+    assert decls[2].name == "width" && decls[2].value == "calc(100% - 10px)"
+    assert decls[3].name == "background" && decls[3].value == "url(a;b.png)"
+    assert decls[4].name == "--custom" && decls[4].value == "1px"
+    let decls2 = parse_declarations("display: block ! IMPORTANT ; color: blue")
+    assert decls2.len() == 2 && decls2[0].important && decls2[0].value == "block"
+}
+
+test "colors: named, hex, rgb, hsl, transparent and currentColor" {
+    assert parse_color("rebeccapurple") == .Some(core.Color.rgb(102, 51, 153))
+    assert parse_color("aliceblue") == .Some(core.Color.rgb(240, 248, 255))
+    assert parse_color("GREY") == .Some(core.Color.rgb(128, 128, 128))
+    assert parse_color("#f00") == .Some(core.Color.rgb(255, 0, 0))
+    assert parse_color("#0f08") == .Some(core.Color.rgba(0, 255, 0, 136))
+    assert parse_color("#102030") == .Some(core.Color.rgb(16, 32, 48))
+    assert parse_color("#11223380") == .Some(core.Color.rgba(17, 34, 51, 128))
+    assert parse_color("rgb(255, 0, 128)") == .Some(core.Color.rgb(255, 0, 128))
+    assert parse_color("rgba(10, 20, 30, 0.5)") == .Some(core.Color.rgba(10, 20, 30, 128))
+    assert parse_color("rgb(100%, 0%, 50%)") == .Some(core.Color.rgb(255, 0, 128))
+    assert parse_color("rgb(300, -5, 0)") == .Some(core.Color.rgb(255, 0, 0))
+    assert parse_color("rgb(255 0 0 / 50%)") == .Some(core.Color.rgba(255, 0, 0, 128))
+    assert parse_color("hsl(120, 100%, 25%)") == .Some(core.Color.rgb(0, 128, 0))
+    assert parse_color("hsl(0, 100%, 50%)") == .Some(core.Color.rgb(255, 0, 0))
+    assert parse_color("hsl(240 100% 50%)") == .Some(core.Color.rgb(0, 0, 255))
+    assert parse_color("hsla(120, 100%, 50%, 0.25)") == .Some(core.Color.rgba(0, 255, 0, 64))
+    assert parse_color("transparent") == .Some(core.Color.transparent())
+    assert parse_color("currentColor").is_none()
+    assert parse_color_spec("currentColor") == .Some(ColorSpec.CurrentColor)
+    assert parse_color("notacolor").is_none()
+    assert parse_color("#12").is_none()
+    assert parse_color("rgb(1, 2)").is_none()
+}
+
+test "selector escapes and identifiers" {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let div = add_el(mut d, body, "div")
+    d.set_attribute(div, "class", "foo.bar 123")
+    assert matches(".foo\\.bar", d, div)
+    assert matches(".\\31 23", d, div)
+    assert !matches(".foo", d, div)
+}
+
+test "selectors: simple, attribute, combinators and lists" {
+    let d = fixture_doc()
+    let lis = d.find_by_tag("li")
+    let article = d.find_by_id("post-1") ?? 0
+    let main = d.find_by_tag("main")[0]
+    let body = d.find_by_tag("body")[0]
+    let p1 = d.find_by_tag("p")[0]
+    let p2 = d.find_by_tag("p")[1]
+    assert matches("li.item", d, lis[0])
+    assert matches(".item.first", d, lis[0])
+    assert !matches(".item.first", d, lis[1])
+    assert matches("#post-1", d, article)
+    assert matches("*", d, article)
+    assert matches("article[data-kind]", d, article)
+    assert matches("article[data-kind=\"News\"]", d, article)
+    assert !matches("article[data-kind=\"news\"]", d, article)
+    assert matches("article[data-kind=\"news\" i]", d, article)
+    assert matches("article[data-kind~=\"News\"]", d, article)
+    assert matches("article[lang|=\"en\"]", d, article)
+    assert matches("article[data-kind^=\"Ne\"]", d, article)
+    assert matches("article[data-kind$=\"ws\"]", d, article)
+    assert matches("article[data-kind*=\"ew\"]", d, article)
+    assert !matches("article[data-kind!=\"x\"]", d, article)
+    assert matches("main > article", d, article)
+    assert !matches("body > article", d, article)
+    assert matches("body article", d, article)
+    assert matches("header + main", d, main)
+    assert !matches("header + article", d, article)
+    assert matches("header ~ main", d, main)
+    assert !matches("header ~ article", d, article)
+    assert matches("ul > li + li", d, lis[1])
+    assert matches("ul > li:first-child", d, lis[0])
+    assert matches("ul > li:last-child", d, lis[2])
+    assert !matches("ul > li:last-child", d, lis[1])
+    assert matches("ul > li:nth-child(2)", d, lis[1])
+    assert matches("ul > li:nth-child(2n+1)", d, lis[0])
+    assert matches("ul > li:nth-child(2n+1)", d, lis[2])
+    assert !matches("ul > li:nth-child(2n+1)", d, lis[1])
+    assert matches("ul > li:nth-child(odd)", d, lis[0])
+    assert matches("ul > li:nth-child(even)", d, lis[1])
+    assert matches("ul > li:nth-last-child(1)", d, lis[2])
+    assert matches("p:first-of-type", d, p1)
+    assert matches("p:last-of-type", d, p2)
+    assert !matches("p:only-of-type", d, p1)
+    assert matches("#empty:empty", d, d.find_by_id("empty") ?? 0)
+    assert !matches("p:empty", d, p1)
+    assert matches(":root", d, d.find_by_tag("html")[0])
+    assert !matches(":root", d, body)
+    assert matches("h1 + p", d, p1)
+    assert matches("h1 ~ p", d, p2)
+    assert matches("p, span", d, p1)
+    assert !matches("p, span", d, article)
+}
+
+test "selectors: :not, :is, :where, interaction states and links" {
+    let d = fixture_doc()
+    let lis = d.find_by_tag("li")
+    let article = d.find_by_id("post-1") ?? 0
+    let a = d.find_by_tag("a")[0]
+    let input = d.find_by_tag("input")[0]
+    let btn = d.find_by_tag("button")[0]
+    assert matches("li:not(.first)", d, lis[1])
+    assert !matches("li:not(.first)", d, lis[0])
+    assert matches(":is(li.first, li.last)", d, lis[0])
+    assert matches(":is(li.first, li.last)", d, lis[2])
+    assert !matches(":is(li.first, li.last)", d, lis[1])
+    assert matches(":where(#post-1, .item)", d, article)
+    assert matches("a:link", d, a)
+    assert !matches("a:visited", d, a)
+    let base = default_context()
+    let visited_ctx = Context { visited: true, ..base }
+    assert matches_with_state("a:visited", d, a, visited_ctx)
+    assert !matches_with_state("a:link", d, a, visited_ctx)
+    assert !matches("a:hover", d, a)
+    let hover_ctx = Context { hover: true, ..base }
+    assert matches_with_state("a:hover", d, a, hover_ctx)
+    assert matches_with_state("li:hover", d, lis[0], hover_ctx)
+    let focus_ctx = Context { focus: true, ..base }
+    assert matches_with_state("input:focus", d, input, focus_ctx)
+    assert matches("input:checked", d, input)
+    assert matches("button:disabled", d, btn)
+    assert !matches("button:enabled", d, btn)
+    assert matches("input:enabled", d, input)
+}
+
+test "selectors: nth-child formulas and complex :not" {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let ul = add_el(mut d, body, "ul")
+    let items = Vec.new<u64>()
+    for k in 0..5 {
+        let li = add_el(mut d, ul, "li")
+        items.push(li)
+    }
+    assert matches("li:nth-child(n)", d, items[0])
+    assert matches("li:nth-child(3n)", d, items[2])
+    assert !matches("li:nth-child(3n)", d, items[1])
+    assert matches("li:nth-child(-n+2)", d, items[0])
+    assert matches("li:nth-child(-n+2)", d, items[1])
+    assert !matches("li:nth-child(-n+2)", d, items[2])
+    assert matches("li:nth-child(+2n-1)", d, items[0])
+    assert matches("li:nth-child(+2n-1)", d, items[2])
+    assert !matches("li:nth-child(+2n-1)", d, items[1])
+    assert matches("li:not(.a, :first-child)", d, items[1])
+    assert !matches("li:not(.a, :first-child)", d, items[0])
+}
+
+test "specificity: ids, classes, types, pseudo-classes and functions" {
+    assert specificity("*") == (0, 0, 0)
+    assert specificity("div") == (0, 0, 1)
+    assert specificity("div p span") == (0, 0, 3)
+    assert specificity(".a") == (0, 1, 0)
+    assert specificity("div.a.b") == (0, 2, 1)
+    assert specificity("#main") == (1, 0, 0)
+    assert specificity("#main div.a:hover") == (1, 2, 1)
+    assert specificity("a[href=\"x\"][target]") == (0, 2, 1)
+    assert specificity("p::before") == (0, 0, 2)
+    assert specificity(":not(#a, .b)") == (1, 0, 0)
+    assert specificity(":is(.a, #b)") == (1, 0, 0)
+    assert specificity(":where(#a, .b)") == (0, 0, 0)
+    assert specificity("ul > li:nth-child(2n+1)") == (0, 1, 2)
+    assert specificity("#a .b p") == (1, 1, 1)
+}
+
+test "pseudo-elements: ::before and ::after" {
+    let d = fixture_doc()
+    let p1 = d.find_by_tag("p")[0]
+    let sheet = parse("p::before { content: \"*\"; color: red; } p::after { color: blue; } p { color: green; }")
+    assert matches_pseudo("p::before", d, p1, "before")
+    assert !matches_pseudo("p::before", d, p1, "after")
+    assert !matches("p::before", d, p1)
+    assert compute(sheet, d, p1).color == core.Color.rgb(0, 128, 0)
+    let before = compute_pseudo(sheet, d, p1, "before")
+    assert before.color == core.Color.rgb(255, 0, 0)
+    assert before.display == Display.Inline
+    let after = compute_pseudo(sheet, d, p1, "after")
+    assert after.color == core.Color.rgb(0, 0, 255)
+}
+
+test "cascade: origin, inline, important and source order" {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let div = add_el(mut d, body, "div")
+    d.set_attribute(div, "id", "x")
+    d.set_attribute(div, "class", "a")
+    let sheet = parse("div { color: red; } .a { color: blue; } #x { color: green; } div { color: purple; }")
+    assert compute(sheet, d, div).color == core.Color.rgb(0, 128, 0)
+    d.set_attribute(div, "style", "color: orange;")
+    assert compute(sheet, d, div).color == core.Color.rgb(255, 165, 0)
+    let sheet2 = parse("#x { color: teal !important; }")
+    assert compute(sheet2, d, div).color == core.Color.rgb(0, 128, 128)
+    d.set_attribute(div, "style", "color: orange !important;")
+    assert compute(sheet2, d, div).color == core.Color.rgb(255, 165, 0)
+    let sheet3 = parse("p { color: red; } p { color: blue; }")
+    let p = add_el(mut d, body, "p")
+    assert compute(sheet3, d, p).color == core.Color.rgb(0, 0, 255)
+}
+
+test "cascade: shorthand vs longhand specificity" {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let div = add_el(mut d, body, "div")
+    d.set_attribute(div, "class", "a")
+    d.set_attribute(div, "id", "x")
+    let sheet = parse("div { margin-left: 20px; } .a { margin: 10px; }")
+    let st = compute(sheet, d, div)
+    assert st.margin_left == 10
+    assert st.margin_top == 10
+    assert st.margin_right == 10
+    let sheet2 = parse(".a { margin: 10px; } #x { margin-left: 20px; }")
+    let st2 = compute(sheet2, d, div)
+    assert st2.margin_left == 20
+    assert st2.margin_top == 10
+    let sheet3 = parse("div { margin-left: 20px !important; } .a { margin: 10px; }")
+    assert compute(sheet3, d, div).margin_left == 20
+}
+
+test "inheritance and css-wide keywords" {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let div = add_el(mut d, body, "div")
+    d.set_attribute(div, "class", "parent")
+    let p = add_el(mut d, div, "p")
+    d.set_attribute(p, "class", "child")
+    let sheet = parse("html { font-size: 20px; } .parent { color: red; font-weight: bold; font-style: italic; text-align: center; line-height: 1.5; white-space: pre; font-family: Georgia, serif; margin: 12px; padding: 6px; background: #eee; border: 2px solid #000; } .child { color: inherit; margin: inherit; padding: initial; background: initial; }")
+    let ps = compute(sheet, d, p)
+    assert ps.color == core.Color.rgb(255, 0, 0)
+    assert ps.font_weight == 700
+    assert ps.font_style == FontStyle.Italic
+    assert ps.text_align == TextAlign.Center
+    assert ps.white_space == WhiteSpace.Pre
+    assert ps.font_family == FontFamily.Serif
+    assert ps.font_size == 20
+    assert ps.line_height == 30
+    assert ps.margin_top == 12
+    assert ps.margin_left == 12
+    assert ps.padding_top == 0
+    assert ps.background == core.Color.transparent()
+    assert ps.border_width == 0
+    let sheet2 = parse("p { display: initial; }")
+    assert compute(sheet2, d, p).display == Display.Inline
+}
+
+test "units: px, em, rem, percent, pt, vw, vh and calc" {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let div = add_el(mut d, body, "div")
+    d.set_attribute(div, "id", "u")
+    let sheet = parse("html { font-size: 20px; } body { font-size: 10px; } #u { font-size: 2em; width: 50%; height: 25%; margin-top: 1rem; margin-left: 12pt; padding-left: 10vw; padding-top: 10vh; border-top-width: 2px; }")
+    let st = compute(sheet, d, div)
+    assert st.font_size == 20
+    assert st.width == 400
+    assert st.height == 150
+    assert st.margin_top == 20
+    assert st.margin_left == 16
+    assert st.padding_left == 80
+    assert st.padding_top == 60
+    assert st.border_top_width == 2
+    let sheet2 = parse("#u { font-size: 16px; width: calc(100% - 20px); height: calc(2em + 10px); margin-left: calc(10px * 2 + 5px); padding-left: calc((100px + 20px) / 2); }")
+    let st2 = compute(sheet2, d, div)
+    assert st2.width == 780
+    assert st2.height == 42
+    assert st2.margin_left == 25
+    assert st2.padding_left == 60
+    let sheet3 = parse("body { font-size: 10px; } #u { font-size: 150%; }")
+    assert compute(sheet3, d, div).font_size == 15
+    let base = default_context()
+    let ctx = Context { viewport_width: 1000, viewport_height: 500, ..base }
+    let sheet4 = parse("#u { width: 10vw; height: 10vh; }")
+    let st4 = compute_with(sheet4, d, div, ctx)
+    assert st4.width == 100
+    assert st4.height == 50
+}
+
+test "custom properties and var()" {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let div = add_el(mut d, body, "div")
+    d.set_attribute(div, "class", "box")
+    let child = add_el(mut d, div, "span")
+    let sheet = parse(":root { --main: #336699; --gap: 8px; --accent: red; } .box { --accent: green; color: var(--main); background-color: var(--missing, #eee); margin: var(--gap) 0; padding: var(--missing, var(--gap)); border-color: var(--accent); } span { color: var(--main); }")
+    let st = compute(sheet, d, div)
+    assert st.color == core.Color.rgb(51, 102, 153)
+    assert st.background == core.Color.rgb(238, 238, 238)
+    assert st.margin_top == 8
+    assert st.margin_right == 0
+    assert st.padding_top == 8
+    assert st.border_color == core.Color.rgb(0, 128, 0)
+    let cs = compute(sheet, d, child)
+    assert cs.color == core.Color.rgb(51, 102, 153)
+    assert custom_property(sheet, d, div, "--accent") == .Some("green")
+    assert custom_property(sheet, d, child, "--main") == .Some("#336699")
+    let sheet2 = parse("body { color: blue; } .box { color: var(--nope); }")
+    assert compute(sheet2, d, div).color == core.Color.rgb(0, 0, 255)
+    let sheet3 = parse(".box { --a: var(--b); --b: var(--a); color: var(--a); background-color: var(--a, #123456); }")
+    let st3 = compute(sheet3, d, div)
+    assert st3.color == core.Color.rgb(0, 0, 0)
+    assert st3.background == core.Color.rgb(18, 52, 86)
+    let sheet4 = parse(".box { --Color: red; color: var(--Color); background-color: var(--color, blue); }")
+    let st4 = compute(sheet4, d, div)
+    assert st4.color == core.Color.rgb(255, 0, 0)
+    assert st4.background == core.Color.rgb(0, 0, 255)
+}
+
+test "properties: background, border, font, line-height and box sizing" {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let div = add_el(mut d, body, "div")
+    d.set_attribute(div, "id", "p")
+    let sheet = parse("#p { background: #ff0000 url(x.png) no-repeat; border-top: 3px dashed red; border-right-width: 1px; border-color: #00ff00; font-family: 'Courier New', monospace; font-weight: 600; font-style: oblique; line-height: 1.5; width: 300px; min-width: 100px; max-width: 200px; height: 50px; min-height: 80px; }")
+    let st = compute(sheet, d, div)
+    assert st.background == core.Color.rgb(255, 0, 0)
+    assert st.border_top_width == 3
+    assert st.border_right_width == 1
+    assert st.border_style == BorderStyle.Dashed
+    assert st.border_top_color == core.Color.rgb(0, 255, 0)
+    assert st.border_right_color == core.Color.rgb(0, 255, 0)
+    assert st.border_width == 3
+    assert st.font_family == FontFamily.Monospace
+    assert st.font_weight == 600
+    assert st.font_style == FontStyle.Oblique
+    assert st.line_height == 24
+    assert st.width == 200
+    assert st.height == 80
+    let sheet2 = parse("#p { line-height: normal; font-size: 20px; }")
+    assert compute(sheet2, d, div).line_height == 24
+    let sheet3 = parse("#p { font-size: 20px; line-height: 150%; }")
+    assert compute(sheet3, d, div).line_height == 30
+    let sheet4 = parse("#p { font-size: 20px; line-height: 28px; }")
+    assert compute(sheet4, d, div).line_height == 28
+    let sheet5 = parse("#p { font: italic bold 18px/1.5 Arial, sans-serif; }")
+    let st5 = compute(sheet5, d, div)
+    assert st5.font_size == 18
+    assert st5.font_weight == 700
+    assert st5.font_style == FontStyle.Italic
+    assert st5.line_height == 27
+    assert st5.font_family == FontFamily.SansSerif
+    let sheet6 = parse("#p { border: 2px solid currentColor; color: rgb(10, 20, 30); }")
+    assert compute(sheet6, d, div).border_color == core.Color.rgb(10, 20, 30)
+}
+
+test "properties: display, position, float, overflow, opacity, text and flex" {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let div = add_el(mut d, body, "div")
+    d.set_attribute(div, "id", "p")
+    let sheet = parse("#p { display: flex; position: absolute; top: 10px; right: 5%; bottom: auto; left: 0; float: left; clear: both; overflow: hidden; opacity: 0.5; visibility: hidden; text-decoration: underline line-through; white-space: nowrap; list-style: square inside; flex-direction: column-reverse; justify-content: space-between; align-items: center; gap: 12px 6px; }")
+    let st = compute(sheet, d, div)
+    assert st.display == Display.Flex
+    assert st.position == Position.Absolute
+    assert st.top == .Some(10)
+    assert st.right == .Some(40)
+    assert st.bottom == .None
+    assert st.left == .Some(0)
+    assert st.float_side == FloatSide.Left
+    assert st.clear_side == ClearSide.Both
+    assert st.overflow == Overflow.Hidden
+    assert st.opacity == 50
+    assert !st.visible
+    assert st.text_decoration.underline && st.text_decoration.line_through && !st.text_decoration.overline
+    assert st.white_space == WhiteSpace.Nowrap
+    assert st.list_style_type == ListStyleType.Square
+    assert st.list_style_position == ListStylePosition.Inside
+    assert st.flex_direction == FlexDirection.ColumnReverse
+    assert st.justify_content == JustifyContent.SpaceBetween
+    assert st.align_items == AlignItems.Center
+    assert st.row_gap == 12
+    assert st.column_gap == 6
+    let sheet2 = parse("#p { display: grid; opacity: 25%; visibility: visible; position: fixed; float: none; clear: none; }")
+    let st2 = compute(sheet2, d, div)
+    assert st2.display == Display.Grid
+    assert st2.opacity == 25
+    assert st2.visible
+    assert st2.position == Position.Fixed
+    assert st2.float_side == FloatSide.NoFloat
+    assert st2.clear_side == ClearSide.NoClear
+    assert compute(parse("#p { display: inline-block; }"), d, div).display == Display.InlineBlock
+    assert compute(parse("#p { display: inline; }"), d, div).display == Display.Inline
+    assert compute(parse("#p { display: none; }"), d, div).display == Display.None
+}
+
+test "media queries: width, height, colour scheme, print and supports" {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let div = add_el(mut d, body, "div")
+    d.set_attribute(div, "id", "m")
+    let sheet = parse("body { color: black; } @media (min-width: 600px) { #m { color: red; } } @media (max-width: 500px) { #m { color: blue; } } @media screen and (min-width: 700px) and (max-width: 900px) { #m { background-color: green; } } @media print { #m { background-color: black; } } @media (prefers-color-scheme: dark) { #m { border-top-width: 4px; } }")
+    let base = default_context()
+    let st800 = compute_with(sheet, d, div, base)
+    assert st800.color == core.Color.rgb(255, 0, 0)
+    assert st800.background == core.Color.rgb(0, 128, 0)
+    assert st800.border_top_width == 0
+    let ctx400 = Context { viewport_width: 400, viewport_height: 600, ..base }
+    let st400 = compute_with(sheet, d, div, ctx400)
+    assert st400.color == core.Color.rgb(0, 0, 255)
+    assert st400.background == core.Color.transparent()
+    let dark = Context { prefers_dark: true, ..base }
+    assert compute_with(sheet, d, div, dark).border_top_width == 4
+    assert !media_matches("(max-width: 500px), (min-width: 1000px)", base)
+    assert media_matches("(max-width: 500px), (min-width: 600px)", base)
+    assert media_matches("(width >= 800px)", base)
+    assert media_matches("(600px <= width <= 1000px)", base)
+    assert !media_matches("(width > 800px)", base)
+    assert media_matches("not print", base)
+    assert media_matches("screen", base)
+    assert !media_matches("print", base)
+    assert !media_matches("(min-height: 700px)", base)
+    assert media_matches("(max-height: 600px)", base)
+    let sheet2 = parse("@supports (display: grid) { #m { display: grid; } } @supports (not-a-real-prop: 1px) { #m { color: red; } } @supports not (foo: bar) { #m { border-left-width: 2px; } } @supports (display: flex) and (color: red) { #m { opacity: 0.5; } }")
+    let st_sup = compute(sheet2, d, div)
+    assert st_sup.display == Display.Grid
+    assert st_sup.border_left_width == 2
+    assert st_sup.opacity == 50
+    assert supports_matches("(display: grid)")
+    assert !supports_matches("(foo: bar)")
+    assert supports_matches("not (foo: bar)")
+    assert supports_matches("(display: grid) or (foo: bar)")
+    assert supports_matches("(display: grid) and (color: red)")
+}
+
+test "UA stylesheet: defaults for common HTML elements" {
+    assert default_display("article") == Display.Block
+    assert default_display("header") == Display.Block
+    assert default_display("li") == Display.Block
+    assert default_display("table") == Display.Block
+    assert default_display("a") == Display.Inline
+    assert default_display("img") == Display.InlineBlock
+    assert default_display("script") == Display.None
+    assert default_display("head") == Display.None
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let h1 = add_el(mut d, body, "h1")
+    let h2 = add_el(mut d, body, "h2")
+    let b = add_el(mut d, body, "b")
+    let em = add_el(mut d, body, "em")
+    let code = add_el(mut d, body, "code")
+    let pre = add_el(mut d, body, "pre")
+    let a = add_el(mut d, body, "a")
+    d.set_attribute(a, "href", "/")
+    let u = add_el(mut d, body, "u")
+    let s = add_el(mut d, body, "s")
+    let hidden = add_el(mut d, body, "div")
+    d.set_attribute(hidden, "hidden", "")
+    let ul = add_el(mut d, body, "ul")
+    let ol = add_el(mut d, body, "ol")
+    let sheet = parse("")
+    let hs = compute(sheet, d, h1)
+    assert hs.font_size == 32
+    assert hs.font_weight == 700
+    assert hs.margin_top == 0
+    let h2s = compute(sheet, d, h2)
+    assert h2s.font_size == 24
+    assert h2s.font_weight == 700
+    assert compute(sheet, d, b).font_weight == 700
+    assert compute(sheet, d, em).font_style == FontStyle.Italic
+    assert compute(sheet, d, code).font_family == FontFamily.Monospace
+    assert compute(sheet, d, pre).white_space == WhiteSpace.Pre
+    let as_ = compute(sheet, d, a)
+    assert as_.color == core.Color.rgb(0, 0, 238)
+    assert as_.text_decoration.underline
+    let us = compute(sheet, d, u)
+    assert us.text_decoration.underline
+    let ss = compute(sheet, d, s)
+    assert ss.text_decoration.line_through
+    assert compute(sheet, d, hidden).display == Display.None
+    let uls = compute(sheet, d, ul)
+    assert uls.list_style_type == ListStyleType.Disc
+    assert uls.padding_left == 40
+    assert compute(sheet, d, ol).list_style_type == ListStyleType.Decimal
+    assert compute(sheet, d, body).margin_top == 0
+    assert compute(sheet, d, html).font_size == 16
+    let sheet2 = parse("h1 { font-size: 20px; font-weight: 400; } a { color: black; text-decoration: none; } b { font-weight: 400; }")
+    assert compute(sheet2, d, h1).font_size == 20
+    assert compute(sheet2, d, h1).font_weight == 400
+    assert compute(sheet2, d, a).color == core.Color.rgb(0, 0, 0)
+    assert !compute(sheet2, d, a).text_decoration.underline
+    assert compute(sheet2, d, b).font_weight == 400
+    assert ua_stylesheet().rules.len() > 10
+}
+
+test "inline style attribute and inline custom properties" {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let div = add_el(mut d, body, "div")
+    d.set_attribute(div, "class", "box")
+    d.set_attribute(div, "style", "color: red; margin: 2px 4px; --brand: #123456;")
+    let span = add_el(mut d, div, "span")
+    let sheet = parse(".box { color: blue; padding: 5px; } span { color: var(--brand); background-color: var(--brand); }")
+    let st = compute(sheet, d, div)
+    assert st.color == core.Color.rgb(255, 0, 0)
+    assert st.padding_top == 5
+    assert st.margin_top == 2
+    assert st.margin_right == 4
+    let ss = compute(sheet, d, span)
+    assert ss.color == core.Color.rgb(18, 52, 86)
+    assert ss.background == core.Color.rgb(18, 52, 86)
+    d.set_attribute(div, "style", "--c: green; border-top-color: var(--c); border-top-width: 2px;")
+    let st2 = compute(sheet, d, div)
+    assert st2.border_top_color == core.Color.rgb(0, 128, 0)
+    assert st2.border_width == 2
+}
+
+test "compute_with_parent and default_style" {
+    let d = dom.Document.new()
+    let html = add_el(mut d, 0, "html")
+    let body = add_el(mut d, html, "body")
+    let p = add_el(mut d, body, "p")
+    d.set_attribute(p, "class", "x")
+    let sheet = parse(".x { color: red; margin-top: 3px; font-size: 1.5em; }")
+    let parent = default_style()
+    parent.color = core.Color.rgb(0, 0, 255)
+    parent.font_size = 20
+    let st = compute_with_parent(sheet, d, p, parent)
+    assert st.color == core.Color.rgb(255, 0, 0)
+    assert st.margin_top == 3
+    assert st.font_size == 30
+    let ds = default_style()
+    assert ds.display == Display.Block
+    assert ds.font_size == 16
+    assert ds.visible
+    assert ds.opacity == 100
+    assert ds.position == Position.Static
+    assert ds.top == .None
+    assert ds.white_space == WhiteSpace.Normal
+}

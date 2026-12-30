@@ -1,0 +1,349 @@
+namespace css
+
+/// Removes CSS comments from a raw source slice while preserving quoted strings.
+fn strip_css_comments(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            let end = s.find_from("*/", i + 2) ?? u64.MAX
+            if end == u64.MAX { i = n } else { i = end + 2 }
+        } else if b == '"' || b == '\'' {
+            let q = b
+            out.push_byte(b)
+            i += 1
+            while i < n {
+                let c = s.byte(i)
+                out.push_byte(c)
+                i += 1
+                if c == '\\' && i < n {
+                    out.push_byte(s.byte(i))
+                    i += 1
+                } else if c == q {
+                    break
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+struct CssParser {
+    src: str,
+    toks: Vec<Token>,
+    i: u64,
+}
+
+fn p_kind(p: CssParser) -> TokenKind {
+    if p.i < p.toks.len() { p.toks[p.i].kind } else { TokenKind.Eof }
+}
+
+fn p_raw(p: CssParser, a: u64, b: u64) -> str {
+    if a >= b || b > p.toks.len() { return "" }
+    let start = p.toks[a].start
+    let end = p.toks[b - 1].end
+    if start >= end || end > p.src.len() { return "" }
+    strip_css_comments(p.src[start..end]).trim().clone()
+}
+
+fn clone_decls(decls: Vec<Declaration>) -> Vec<Declaration> {
+    let out = Vec.with_capacity<Declaration>(decls.len())
+    for d in decls {
+        out.push(d.clone())
+    }
+    out
+}
+
+fn p_split_top_level(p: CssParser, start: u64, end: u64, sep: TokenKind) -> Vec<(u64, u64)> {
+    let out = Vec.new<(u64, u64)>()
+    let depth: u64 = 0
+    let seg_start = start
+    let i = start
+    while i < end {
+        let k = p.toks[i].kind
+        if k == TokenKind.LParen || k == TokenKind.LBracket || k == TokenKind.LBrace {
+            depth += 1
+        } else if k == TokenKind.RParen || k == TokenKind.RBracket || k == TokenKind.RBrace {
+            if depth > 0 { depth -= 1 }
+        } else if k == sep && depth == 0 {
+            out.push((seg_start, i))
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    out.push((seg_start, end))
+    out
+}
+
+fn p_collect_block(mut p: CssParser, end: u64) -> (u64, u64) {
+    let bstart = p.i
+    let depth: u64 = 0
+    while p.i < end {
+        let k = p_kind(p)
+        if k == TokenKind.LBrace {
+            depth += 1
+            p.i += 1
+        } else if k == TokenKind.RBrace {
+            if depth == 0 {
+                let bend = p.i
+                p.i += 1
+                return (bstart, bend)
+            }
+            depth -= 1
+            p.i += 1
+        } else {
+            p.i += 1
+        }
+    }
+    (bstart, end)
+}
+
+fn p_parse_decls_range(p: CssParser, start: u64, end: u64) -> Vec<Declaration> {
+    let out = Vec.new<Declaration>()
+    let i = start
+    while i < end {
+        while i < end && (p.toks[i].kind == TokenKind.Whitespace || p.toks[i].kind == TokenKind.Semicolon) {
+            i += 1
+        }
+        if i >= end { break }
+        let name_start = i
+        let colon = u64.MAX
+        let seg_end = end
+        let depth: u64 = 0
+        let j = i
+        while j < end {
+            let k = p.toks[j].kind
+            if k == TokenKind.LParen || k == TokenKind.LBracket || k == TokenKind.LBrace {
+                depth += 1
+            } else if k == TokenKind.RParen || k == TokenKind.RBracket || k == TokenKind.RBrace {
+                if depth > 0 { depth -= 1 }
+            } else if depth == 0 && k == TokenKind.Semicolon {
+                seg_end = j
+                break
+            } else if depth == 0 && k == TokenKind.Colon && colon == u64.MAX {
+                colon = j
+            }
+            j += 1
+        }
+        if colon == u64.MAX {
+            if seg_end < end { i = seg_end + 1 } else { i = end }
+            continue
+        }
+        let name_raw = p_raw(p, name_start, colon)
+        let name = if name_raw.starts_with("--") { name_raw } else { unicode.to_lower_ascii(name_raw) }
+        let vstart = colon + 1
+        let vend = seg_end
+        let mut_vstart = vstart
+        while mut_vstart < vend && p.toks[mut_vstart].kind == TokenKind.Whitespace {
+            mut_vstart += 1
+        }
+        let mut_vend = vend
+        while mut_vend > mut_vstart && p.toks[mut_vend - 1].kind == TokenKind.Whitespace {
+            mut_vend -= 1
+        }
+        let important = false
+        if mut_vend > mut_vstart && p.toks[mut_vend - 1].kind == TokenKind.Ident && unicode.to_lower_ascii(p.toks[mut_vend - 1].text) == "important" {
+            let k = mut_vend - 1
+            while k > mut_vstart && p.toks[k - 1].kind == TokenKind.Whitespace {
+                k -= 1
+            }
+            if k > mut_vstart && p.toks[k - 1].kind == TokenKind.Delim && p.toks[k - 1].text == "!" {
+                important = true
+                mut_vend = k - 1
+                while mut_vend > mut_vstart && p.toks[mut_vend - 1].kind == TokenKind.Whitespace {
+                    mut_vend -= 1
+                }
+            }
+        }
+        if !name.is_empty() && mut_vend > mut_vstart {
+            let value = p_raw(p, mut_vstart, mut_vend)
+            if !value.is_empty() {
+                out.push(Declaration { name, value, important })
+            }
+        }
+        if seg_end < end { i = seg_end + 1 } else { i = end }
+    }
+    out
+}
+
+fn p_parse_keyframes(mut p: CssParser, bstart: u64, bend: u64) -> Vec<Rule> {
+    let out = Vec.new<Rule>()
+    p.i = bstart
+    while p.i < bend {
+        while p.i < bend && (p_kind(p) == TokenKind.Whitespace || p_kind(p) == TokenKind.Semicolon) {
+            p.i += 1
+        }
+        if p.i >= bend { break }
+        let fstart = p.i
+        let open = u64.MAX
+        while p.i < bend {
+            if p_kind(p) == TokenKind.LBrace {
+                open = p.i
+                break
+            }
+            p.i += 1
+        }
+        if open == u64.MAX { break }
+        let parts = p_split_top_level(p, fstart, open, TokenKind.Comma)
+        p.i = open + 1
+        let (bs, be) = p_collect_block(mut p, bend)
+        let decls = p_parse_decls_range(p, bs, be)
+        for part in parts {
+            let s = p_raw(p, part.0, part.1)
+            if !s.is_empty() {
+                out.push(Rule { selector: s, declarations: clone_decls(decls), at_rule: "", prelude: "", children: [], selectors: [] })
+            }
+        }
+    }
+    out
+}
+
+fn p_parse_nested_rules(mut p: CssParser, bstart: u64, bend: u64) -> Vec<Rule> {
+    let saved = p.i
+    p.i = bstart
+    let inner = p_parse_rule_list(mut p, bend)
+    p.i = saved
+    inner
+}
+
+fn p_parse_at_rule(mut p: CssParser, end: u64) -> Option<Rule> {
+    let at_name = css_concat("@", unicode.to_lower_ascii(p.toks[p.i].text))
+    p.i += 1
+    let prelude_start = p.i
+    let depth: u64 = 0
+    let term = TokenKind.Eof
+    while p.i < end {
+        let k = p_kind(p)
+        if k == TokenKind.LParen || k == TokenKind.LBracket {
+            depth += 1
+        } else if k == TokenKind.RParen || k == TokenKind.RBracket {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && (k == TokenKind.LBrace || k == TokenKind.Semicolon) {
+            term = k
+            break
+        }
+        p.i += 1
+    }
+    let prelude = p_raw(p, prelude_start, p.i)
+    if term == TokenKind.Semicolon {
+        p.i += 1
+        if at_name == "@import" || at_name == "@charset" || at_name == "@namespace" {
+            return .Some(Rule { selector: at_name.clone(), declarations: [], at_rule: at_name, prelude, children: [], selectors: [] })
+        }
+        return .None
+    }
+    if term != TokenKind.LBrace {
+        return .None
+    }
+    p.i += 1
+    let (bstart, bend) = p_collect_block(mut p, end)
+    if at_name == "@media" {
+        let inner = p_parse_nested_rules(mut p, bstart, bend)
+        return .Some(Rule { selector: "@media", declarations: [], at_rule: "@media", prelude, children: inner, selectors: [] })
+    }
+    if at_name == "@supports" {
+        let inner = p_parse_nested_rules(mut p, bstart, bend)
+        return .Some(Rule { selector: "@supports", declarations: [], at_rule: "@supports", prelude, children: inner, selectors: [] })
+    }
+    if at_name == "@layer" {
+        let inner = p_parse_nested_rules(mut p, bstart, bend)
+        return .Some(Rule { selector: "@layer", declarations: [], at_rule: "@layer", prelude, children: inner, selectors: [] })
+    }
+    if at_name == "@font-face" || at_name == "@page" {
+        let decls = p_parse_decls_range(p, bstart, bend)
+        return .Some(Rule { selector: at_name.clone(), declarations: decls, at_rule: at_name, prelude, children: [], selectors: [] })
+    }
+    if at_name == "@keyframes" || at_name == "@-webkit-keyframes" {
+        let after_block = p.i
+        let frames = p_parse_keyframes(mut p, bstart, bend)
+        p.i = after_block
+        return .Some(Rule { selector: "@keyframes", declarations: [], at_rule: "@keyframes", prelude, children: frames, selectors: [] })
+    }
+    .None
+}
+
+fn p_parse_rule_list(mut p: CssParser, end: u64) -> Vec<Rule> {
+    let rules = Vec.new<Rule>()
+    while p.i < end {
+        while p.i < end && (p_kind(p) == TokenKind.Whitespace || p_kind(p) == TokenKind.Cdo || p_kind(p) == TokenKind.Cdc || p_kind(p) == TokenKind.Semicolon) {
+            p.i += 1
+        }
+        if p.i >= end { break }
+        if p_kind(p) == TokenKind.AtKeyword {
+            match p_parse_at_rule(mut p, end) {
+                .Some(r) => rules.push(r),
+                .None => {},
+            }
+        } else {
+            let start = p.i
+            let depth: u64 = 0
+            let open = u64.MAX
+            while p.i < end {
+                let k = p_kind(p)
+                if k == TokenKind.LParen || k == TokenKind.LBracket {
+                    depth += 1
+                } else if k == TokenKind.RParen || k == TokenKind.RBracket {
+                    if depth > 0 { depth -= 1 }
+                } else if k == TokenKind.LBrace && depth == 0 {
+                    open = p.i
+                    break
+                } else if k == TokenKind.Semicolon && depth == 0 {
+                    break
+                }
+                p.i += 1
+            }
+            if open == u64.MAX {
+                if p.i < end && p_kind(p) == TokenKind.Semicolon { p.i += 1 }
+                continue
+            }
+            let prelude_raw = p_raw(p, start, open)
+            let parts = p_split_top_level(p, start, open, TokenKind.Comma)
+            p.i = open + 1
+            let (bstart, bend) = p_collect_block(mut p, end)
+            if prelude_raw.is_empty() { continue }
+            let decls = p_parse_decls_range(p, bstart, bend)
+            for part in parts {
+                let s = p_raw(p, part.0, part.1)
+                if !s.is_empty() {
+                    let selectors = parse_selector_list(s)
+                    rules.push(Rule { selector: s, declarations: clone_decls(decls), at_rule: "", prelude: "", children: [], selectors })
+                }
+            }
+        }
+    }
+    rules
+}
+
+/// Parses a CSS stylesheet (CSS Syntax 3 tokenizer + rule/declaration parser)
+/// into a `StyleSheet`. Handles comments, strings, escapes, `url()`, nested
+/// blocks, selector lists, `!important`, custom properties, and the at-rules
+/// `@media`, `@supports`, `@import`, `@font-face`, `@keyframes`, `@layer` and
+/// `@page`.
+pub fn parse(input: str) -> StyleSheet {
+    let src = tok_preprocess(input)
+    let toks = tokenize(src)
+    let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
+    let p = CssParser { src, toks, i: 0 }
+    let rules = p_parse_rule_list(mut p, end)
+    StyleSheet { rules }
+}
+
+/// Parses a declaration block body (`color: red; margin: 0 auto !important`)
+/// into declarations.
+pub fn parse_declarations(body: str) -> Vec<Declaration> {
+    let src = tok_preprocess(body)
+    let toks = tokenize(src)
+    let end = if toks.len() > 0 { toks.len() - 1 } else { 0 }
+    let p = CssParser { src, toks, i: 0 }
+    p_parse_decls_range(p, 0, end)
+}
+
+/// Parses the value of an HTML `style=""` attribute into declarations.
+pub fn parse_inline_style(text: str) -> Vec<Declaration> {
+    parse_declarations(text)
+}

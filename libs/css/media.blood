@@ -1,0 +1,240 @@
+namespace css
+
+fn media_strip_parens(s: str) -> str {
+    let t = s.trim()
+    if t.len() < 2 || t.byte(0) != '(' || t.byte(t.len() - 1) != ')' { return t.clone() }
+    let depth: u64 = 0
+    let i: u64 = 0
+    let n = t.len()
+    while i < n {
+        let b = t.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 && i + 1 < n {
+                return t.clone()
+            }
+        }
+        i += 1
+    }
+    t[1..n - 1].trim().clone()
+}
+
+fn media_split_kw(s: str, kw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let klen = kw.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let depth: u64 = 0
+    let quote: u8 = 0
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == '\\' && i + 1 < n { i += 2 } else {
+                if b == quote { quote = 0 }
+                i += 1
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            i += 1
+        } else if b == '(' {
+            depth += 1
+            i += 1
+        } else if b == ')' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+        } else if depth == 0 && i + klen <= n && unicode.to_lower_ascii(s[i..i + klen]) == kw {
+            let before_ok = i == 0 || tok_is_ws(s.byte(i - 1)) || s.byte(i - 1) == ')'
+            let after = i + klen
+            let after_ok = after >= n || tok_is_ws(s.byte(after)) || s.byte(after) == '('
+            if before_ok && after_ok {
+                out.push(s[start..i].trim().clone())
+                i = after
+                start = i
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[start..n].trim().clone())
+    out
+}
+
+fn media_operand(s: str, ctx: Context) -> Option<i64> {
+    let low = unicode.to_lower_ascii(s.trim())
+    if low == "width" { return .Some(ctx.viewport_width) }
+    if low == "height" { return .Some(ctx.viewport_height) }
+    parse_length(low, ctx, 16, 0)
+}
+
+fn media_eval_range(inner: str, ctx: Context) -> bool {
+    let operands = Vec.new<str>()
+    let ops = Vec.new<str>()
+    let n = inner.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < n {
+        let b = inner.byte(i)
+        if b == '<' || b == '>' || b == '=' {
+            let seg = inner[start..i].trim()
+            if seg.is_empty() { return false }
+            operands.push(seg.clone())
+            let op = ""
+            if (b == '<' || b == '>') && i + 1 < n && inner.byte(i + 1) == '=' {
+                op = inner[i..i + 2].clone()
+                i += 2
+            } else {
+                op = inner[i..i + 1].clone()
+                i += 1
+            }
+            ops.push(op)
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    let last = inner[start..n].trim()
+    if last.is_empty() { return false }
+    operands.push(last.clone())
+    if operands.len() != ops.len() + 1 { return false }
+    for k in 0..ops.len() {
+        let .Some(a) = media_operand(operands[k], ctx) else { return false }
+        let .Some(b) = media_operand(operands[k + 1], ctx) else { return false }
+        let op = ops[k]
+        if op == "<" {
+            if a >= b { return false }
+        } else if op == "<=" {
+            if a > b { return false }
+        } else if op == ">" {
+            if a <= b { return false }
+        } else if op == ">=" {
+            if a < b { return false }
+        } else if op == "=" {
+            if a != b { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn media_feature(p: str, ctx: Context) -> bool {
+    let inner = media_strip_parens(p)
+    let low = unicode.to_lower_ascii(inner)
+    if low.is_empty() { return false }
+    let colon = low.find(":") ?? u64.MAX
+    if colon != u64.MAX {
+        let name = low[0..colon].trim()
+        let val = low[colon + 1..].trim()
+        if name == "prefers-color-scheme" {
+            if val == "dark" { return ctx.prefers_dark }
+            if val == "light" { return !ctx.prefers_dark }
+            return false
+        }
+        if name == "orientation" {
+            if val == "landscape" { return ctx.viewport_width >= ctx.viewport_height }
+            if val == "portrait" { return ctx.viewport_height > ctx.viewport_width }
+            return false
+        }
+        if name == "hover" || name == "any-hover" {
+            if val == "hover" { return ctx.hover }
+            if val == "none" { return !ctx.hover }
+            return false
+        }
+        if name == "pointer" || name == "any-pointer" {
+            if val == "none" { return false }
+            return val == "fine" || val == "coarse"
+        }
+        if name == "prefers-reduced-motion" {
+            return val == "no-preference"
+        }
+        let .Some(target) = parse_length(val, ctx, 16, 0) else { return false }
+        if name == "min-width" { return ctx.viewport_width >= target }
+        if name == "max-width" { return ctx.viewport_width <= target }
+        if name == "width" { return ctx.viewport_width == target }
+        if name == "min-height" { return ctx.viewport_height >= target }
+        if name == "max-height" { return ctx.viewport_height <= target }
+        if name == "height" { return ctx.viewport_height == target }
+        return false
+    }
+    media_eval_range(inner, ctx)
+}
+
+fn media_query_eval(q: str, ctx: Context) -> bool {
+    let t = unicode.to_lower_ascii(q.trim())
+    if t.is_empty() { return true }
+    if t.starts_with("not ") {
+        return !media_query_eval(t[4..].trim(), ctx)
+    }
+    let body = if t.starts_with("only ") { t[5..].trim() } else { t }
+    let parts = media_split_kw(body, "and")
+    let ok = true
+    for k in 0..parts.len() {
+        let p = parts[k].trim()
+        if p.is_empty() { continue }
+        if k == 0 && !p.starts_with("(") {
+            let ty = unicode.to_lower_ascii(p)
+            if ty != "all" && ty != "screen" { ok = false }
+        } else {
+            if !media_feature(p, ctx) { ok = false }
+        }
+    }
+    ok
+}
+
+/// Evaluates a CSS media query list against the viewport and colour-scheme
+/// context. Supports media types (`all`/`screen`/`print`), `not`/`only`,
+/// `and`, comma-separated lists, width/height min/max/equality, range syntax
+/// (`width >= 600px`), `orientation`, `prefers-color-scheme`, `hover` and
+/// `prefers-reduced-motion`.
+pub fn media_matches(query: str, ctx: Context) -> bool {
+    let q = query.trim()
+    if q.is_empty() { return true }
+    for part in sel_split_commas(q) {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        if media_query_eval(t, ctx) { return true }
+    }
+    false
+}
+
+/// Evaluates a `@supports` condition: `(property: value)` leaves are true when
+/// the property is supported and the value is non-empty; `not`, `and`, `or`
+/// and `selector(...)` are supported.
+pub fn supports_matches(condition: str) -> bool {
+    let t = condition.trim()
+    if t.is_empty() { return false }
+    let inner = media_strip_parens(t)
+    let low = unicode.to_lower_ascii(inner)
+    if low.starts_with("not ") {
+        return !supports_matches(inner[4..])
+    }
+    let ors = media_split_kw(inner, "or")
+    if ors.len() > 1 {
+        for p in ors {
+            if supports_matches(p) { return true }
+        }
+        return false
+    }
+    let ands = media_split_kw(inner, "and")
+    if ands.len() > 1 {
+        for p in ands {
+            if !supports_matches(p) { return false }
+        }
+        return true
+    }
+    if low.starts_with("selector(") && low.ends_with(")") && inner.len() >= 10 {
+        let arg = inner[9..inner.len() - 1]
+        return !parse_selector_list(arg).is_empty()
+    }
+    let colon = inner.find(":") ?? u64.MAX
+    if colon == u64.MAX { return false }
+    let name = inner[0..colon].trim()
+    let value = inner[colon + 1..].trim()
+    if name.is_empty() || value.is_empty() { return false }
+    is_known_property(name)
+}

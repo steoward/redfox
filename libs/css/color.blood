@@ -1,0 +1,398 @@
+namespace css
+
+fn color_hex_digit(b: u8) -> i64 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i64()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_i64() + 10
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_i64() + 10
+    } else {
+        -1
+    }
+}
+
+fn color_hex_byte(s: str, at: u64) -> Option<u8> {
+    let hi = color_hex_digit(s.byte(at))
+    let lo = color_hex_digit(s.byte(at + 1))
+    if hi < 0 || lo < 0 { return .None }
+    .Some((hi * 16 + lo).to_u8())
+}
+
+fn color_from_hex24(hex: u32) -> core.Color {
+    let r = ((hex >> 16) & 0xff).to_u8()
+    let g = ((hex >> 8) & 0xff).to_u8()
+    let b = (hex & 0xff).to_u8()
+    core.Color.rgb(r, g, b)
+}
+
+/// CSS Color 4 named colours (all 148 keywords) as 0xRRGGBB.
+fn color_named_hex(name: str) -> Option<u32> {
+    match name {
+        "aliceblue" => .Some(0xf0f8ff),
+        "antiquewhite" => .Some(0xfaebd7),
+        "aqua" => .Some(0x00ffff),
+        "aquamarine" => .Some(0x7fffd4),
+        "azure" => .Some(0xf0ffff),
+        "beige" => .Some(0xf5f5dc),
+        "bisque" => .Some(0xffe4c4),
+        "black" => .Some(0x000000),
+        "blanchedalmond" => .Some(0xffebcd),
+        "blue" => .Some(0x0000ff),
+        "blueviolet" => .Some(0x8a2be2),
+        "brown" => .Some(0xa52a2a),
+        "burlywood" => .Some(0xdeb887),
+        "cadetblue" => .Some(0x5f9ea0),
+        "chartreuse" => .Some(0x7fff00),
+        "chocolate" => .Some(0xd2691e),
+        "coral" => .Some(0xff7f50),
+        "cornflowerblue" => .Some(0x6495ed),
+        "cornsilk" => .Some(0xfff8dc),
+        "crimson" => .Some(0xdc143c),
+        "cyan" => .Some(0x00ffff),
+        "darkblue" => .Some(0x00008b),
+        "darkcyan" => .Some(0x008b8b),
+        "darkgoldenrod" => .Some(0xb8860b),
+        "darkgray" => .Some(0xa9a9a9),
+        "darkgreen" => .Some(0x006400),
+        "darkgrey" => .Some(0xa9a9a9),
+        "darkkhaki" => .Some(0xbdb76b),
+        "darkmagenta" => .Some(0x8b008b),
+        "darkolivegreen" => .Some(0x556b2f),
+        "darkorange" => .Some(0xff8c00),
+        "darkorchid" => .Some(0x9932cc),
+        "darkred" => .Some(0x8b0000),
+        "darksalmon" => .Some(0xe9967a),
+        "darkseagreen" => .Some(0x8fbc8f),
+        "darkslateblue" => .Some(0x483d8b),
+        "darkslategray" => .Some(0x2f4f4f),
+        "darkslategrey" => .Some(0x2f4f4f),
+        "darkturquoise" => .Some(0x00ced1),
+        "darkviolet" => .Some(0x9400d3),
+        "deeppink" => .Some(0xff1493),
+        "deepskyblue" => .Some(0x00bfff),
+        "dimgray" => .Some(0x696969),
+        "dimgrey" => .Some(0x696969),
+        "dodgerblue" => .Some(0x1e90ff),
+        "firebrick" => .Some(0xb22222),
+        "floralwhite" => .Some(0xfffaf0),
+        "forestgreen" => .Some(0x228b22),
+        "fuchsia" => .Some(0xff00ff),
+        "gainsboro" => .Some(0xdcdcdc),
+        "ghostwhite" => .Some(0xf8f8ff),
+        "gold" => .Some(0xffd700),
+        "goldenrod" => .Some(0xdaa520),
+        "gray" => .Some(0x808080),
+        "green" => .Some(0x008000),
+        "greenyellow" => .Some(0xadff2f),
+        "grey" => .Some(0x808080),
+        "honeydew" => .Some(0xf0fff0),
+        "hotpink" => .Some(0xff69b4),
+        "indianred" => .Some(0xcd5c5c),
+        "indigo" => .Some(0x4b0082),
+        "ivory" => .Some(0xfffff0),
+        "khaki" => .Some(0xf0e68c),
+        "lavender" => .Some(0xe6e6fa),
+        "lavenderblush" => .Some(0xfff0f5),
+        "lawngreen" => .Some(0x7cfc00),
+        "lemonchiffon" => .Some(0xfffacd),
+        "lightblue" => .Some(0xadd8e6),
+        "lightcoral" => .Some(0xf08080),
+        "lightcyan" => .Some(0xe0ffff),
+        "lightgoldenrodyellow" => .Some(0xfafad2),
+        "lightgray" => .Some(0xd3d3d3),
+        "lightgreen" => .Some(0x90ee90),
+        "lightgrey" => .Some(0xd3d3d3),
+        "lightpink" => .Some(0xffb6c1),
+        "lightsalmon" => .Some(0xffa07a),
+        "lightseagreen" => .Some(0x20b2aa),
+        "lightskyblue" => .Some(0x87cefa),
+        "lightslategray" => .Some(0x778899),
+        "lightslategrey" => .Some(0x778899),
+        "lightsteelblue" => .Some(0xb0c4de),
+        "lightyellow" => .Some(0xffffe0),
+        "lime" => .Some(0x00ff00),
+        "limegreen" => .Some(0x32cd32),
+        "linen" => .Some(0xfaf0e6),
+        "magenta" => .Some(0xff00ff),
+        "maroon" => .Some(0x800000),
+        "mediumaquamarine" => .Some(0x66cdaa),
+        "mediumblue" => .Some(0x0000cd),
+        "mediumorchid" => .Some(0xba55d3),
+        "mediumpurple" => .Some(0x9370db),
+        "mediumseagreen" => .Some(0x3cb371),
+        "mediumslateblue" => .Some(0x7b68ee),
+        "mediumspringgreen" => .Some(0x00fa9a),
+        "mediumturquoise" => .Some(0x48d1cc),
+        "mediumvioletred" => .Some(0xc71585),
+        "midnightblue" => .Some(0x191970),
+        "mintcream" => .Some(0xf5fffa),
+        "mistyrose" => .Some(0xffe4e1),
+        "moccasin" => .Some(0xffe4b5),
+        "navajowhite" => .Some(0xffdead),
+        "navy" => .Some(0x000080),
+        "oldlace" => .Some(0xfdf5e6),
+        "olive" => .Some(0x808000),
+        "olivedrab" => .Some(0x6b8e23),
+        "orange" => .Some(0xffa500),
+        "orangered" => .Some(0xff4500),
+        "orchid" => .Some(0xda70d6),
+        "palegoldenrod" => .Some(0xeee8aa),
+        "palegreen" => .Some(0x98fb98),
+        "paleturquoise" => .Some(0xafeeee),
+        "palevioletred" => .Some(0xdb7093),
+        "papayawhip" => .Some(0xffefd5),
+        "peachpuff" => .Some(0xffdab9),
+        "peru" => .Some(0xcd853f),
+        "pink" => .Some(0xffc0cb),
+        "plum" => .Some(0xdda0dd),
+        "powderblue" => .Some(0xb0e0e6),
+        "purple" => .Some(0x800080),
+        "rebeccapurple" => .Some(0x663399),
+        "red" => .Some(0xff0000),
+        "rosybrown" => .Some(0xbc8f8f),
+        "royalblue" => .Some(0x4169e1),
+        "saddlebrown" => .Some(0x8b4513),
+        "salmon" => .Some(0xfa8072),
+        "sandybrown" => .Some(0xf4a460),
+        "seagreen" => .Some(0x2e8b57),
+        "seashell" => .Some(0xfff5ee),
+        "sienna" => .Some(0xa0522d),
+        "silver" => .Some(0xc0c0c0),
+        "skyblue" => .Some(0x87ceeb),
+        "slateblue" => .Some(0x6a5acd),
+        "slategray" => .Some(0x708090),
+        "slategrey" => .Some(0x708090),
+        "snow" => .Some(0xfffafa),
+        "springgreen" => .Some(0x00ff7f),
+        "steelblue" => .Some(0x4682b4),
+        "tan" => .Some(0xd2b48c),
+        "teal" => .Some(0x008080),
+        "thistle" => .Some(0xd8bfd8),
+        "tomato" => .Some(0xff6347),
+        "turquoise" => .Some(0x40e0d0),
+        "violet" => .Some(0xee82ee),
+        "wheat" => .Some(0xf5deb3),
+        "white" => .Some(0xffffff),
+        "whitesmoke" => .Some(0xf5f5f5),
+        "yellow" => .Some(0xffff00),
+        "yellowgreen" => .Some(0x9acd32),
+        _ => .None,
+    }
+}
+
+fn color_find_top_level(s: str, needle: u8) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '(' { depth += 1 }
+        else if b == ')' { if depth > 0 { depth -= 1 } }
+        else if b == needle && depth == 0 { return i }
+        i += 1
+    }
+    u64.MAX
+}
+
+fn color_clamp_channel(x: f64) -> u8 {
+    if x <= 0.0 { return 0 }
+    if x >= 255.0 { return 255 }
+    (x + 0.5).to_i64().to_u8()
+}
+
+fn color_channel(s: str) -> Option<u8> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    if t.ends_with("%") {
+        let .Some(n) = parse_number(t[0..t.len() - 1]) else { return .None }
+        return .Some(color_clamp_channel(n * 255.0 / 100.0))
+    }
+    let .Some(n) = parse_number(t) else { return .None }
+    .Some(color_clamp_channel(n))
+}
+
+fn color_alpha(s: str) -> Option<u8> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let v: f64 = if t.ends_with("%") {
+        let .Some(n) = parse_number(t[0..t.len() - 1]) else { return .None }
+        n / 100.0
+    } else {
+        let .Some(n) = parse_number(t) else { return .None }
+        n
+    }
+    let c = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    .Some((c * 255.0 + 0.5).to_i64().to_u8())
+}
+
+fn color_hue(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    if t.ends_with("deg") {
+        let .Some(n) = parse_number(t[0..t.len() - 3]) else { return .None }
+        return .Some(n)
+    }
+    if t.ends_with("turn") {
+        let .Some(n) = parse_number(t[0..t.len() - 4]) else { return .None }
+        return .Some(n * 360.0)
+    }
+    if t.ends_with("grad") {
+        let .Some(n) = parse_number(t[0..t.len() - 4]) else { return .None }
+        return .Some(n * 0.9)
+    }
+    if t.ends_with("rad") {
+        let .Some(n) = parse_number(t[0..t.len() - 3]) else { return .None }
+        return .Some(n * 57.29577951308232)
+    }
+    parse_number(t)
+}
+
+fn color_pct_or_num(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let v: f64 = if t.ends_with("%") {
+        let .Some(n) = parse_number(t[0..t.len() - 1]) else { return .None }
+        n / 100.0
+    } else {
+        let .Some(n) = parse_number(t) else { return .None }
+        n / 100.0
+    }
+    if v < 0.0 { .Some(0.0) } else if v > 1.0 { .Some(1.0) } else { .Some(v) }
+}
+
+fn color_hsl_to_rgb(h_in: f64, s: f64, l: f64) -> (u8, u8, u8) {
+    let h = h_in - (h_in / 360.0).floor() * 360.0
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s
+    let hp = h / 60.0
+    let x = c * (1.0 - (hp - 2.0 * (hp / 2.0).floor() - 1.0).abs())
+    let r1: f64 = 0.0
+    let g1: f64 = 0.0
+    let b1: f64 = 0.0
+    if hp < 1.0 {
+        r1 = c
+        g1 = x
+    } else if hp < 2.0 {
+        r1 = x
+        g1 = c
+    } else if hp < 3.0 {
+        g1 = c
+        b1 = x
+    } else if hp < 4.0 {
+        g1 = x
+        b1 = c
+    } else if hp < 5.0 {
+        r1 = x
+        b1 = c
+    } else {
+        r1 = c
+        b1 = x
+    }
+    let m = l - c / 2.0
+    (color_clamp_channel((r1 + m) * 255.0), color_clamp_channel((g1 + m) * 255.0), color_clamp_channel((b1 + m) * 255.0))
+}
+
+fn color_parse_fn(v: str) -> Option<core.Color> {
+    let open = v.find("(") ?? u64.MAX
+    if open == u64.MAX || !v.ends_with(")") { return .None }
+    let name = v[0..open].trim()
+    let is_rgb = name == "rgb" || name == "rgba"
+    let is_hsl = name == "hsl" || name == "hsla"
+    if !is_rgb && !is_hsl { return .None }
+    let inner = v[open + 1..v.len() - 1].trim()
+    if inner.is_empty() { return .None }
+    let slash = color_find_top_level(inner, '/')
+    let main = if slash == u64.MAX { inner } else { inner[0..slash].trim() }
+    let alpha_part = if slash == u64.MAX { "" } else { inner[slash + 1..].trim() }
+    let comps = Vec.new<str>()
+    if main.contains(",") {
+        for part in main.split(",") {
+            let t = part.trim()
+            comps.push(t.clone())
+        }
+    } else {
+        for part in main.split(" ") {
+            let t = part.trim()
+            if !t.is_empty() { comps.push(t.clone()) }
+        }
+    }
+    if comps.len() < 3 || comps.len() > 4 { return .None }
+    let alpha_text = if !alpha_part.is_empty() {
+        alpha_part.clone()
+    } else if comps.len() == 4 {
+        comps[3].clone()
+    } else {
+        ""
+    }
+    let a: u8 = if alpha_text.is_empty() {
+        255
+    } else {
+        let .Some(x) = color_alpha(alpha_text) else { return .None }
+        x
+    }
+    if is_rgb {
+        let .Some(r) = color_channel(comps[0]) else { return .None }
+        let .Some(g) = color_channel(comps[1]) else { return .None }
+        let .Some(b) = color_channel(comps[2]) else { return .None }
+        return .Some(core.Color.rgba(r, g, b, a))
+    }
+    let .Some(h) = color_hue(comps[0]) else { return .None }
+    let .Some(s) = color_pct_or_num(comps[1]) else { return .None }
+    let .Some(l) = color_pct_or_num(comps[2]) else { return .None }
+    let (r, g, b) = color_hsl_to_rgb(h, s, l)
+    .Some(core.Color.rgba(r, g, b, a))
+}
+
+/// Parses a CSS colour value (named colour, `#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`,
+/// `rgb()`/`rgba()`/`hsl()`/`hsla()` in comma or space/slash syntax, and
+/// `transparent`). Returns `None` for `currentColor` and invalid input; use
+/// `parse_color_spec` to recognise `currentColor`.
+pub fn parse_color(value: str) -> Option<core.Color> {
+    match parse_color_spec(value) {
+        .Some(ColorSpec.Rgba(c)) => .Some(c),
+        _ => .None,
+    }
+}
+
+/// Parses a CSS colour value including `currentColor` (`ColorSpec.CurrentColor`).
+pub fn parse_color_spec(value: str) -> Option<ColorSpec> {
+    let v = unicode.to_lower_ascii(value.trim())
+    if v.is_empty() { return .None }
+    if v == "currentcolor" { return .Some(ColorSpec.CurrentColor) }
+    if v == "transparent" { return .Some(ColorSpec.Rgba(core.Color.rgba(0, 0, 0, 0))) }
+    if color_named_hex(v) is .Some(hex) {
+        return .Some(ColorSpec.Rgba(color_from_hex24(hex)))
+    }
+    if v.byte(0) == '#' {
+        let n = v.len()
+        if n == 4 || n == 5 {
+            let r = color_hex_digit(v.byte(1))
+            let g = color_hex_digit(v.byte(2))
+            let b = color_hex_digit(v.byte(3))
+            if r < 0 || g < 0 || b < 0 { return .None }
+            let a: i64 = if n == 5 { color_hex_digit(v.byte(4)) } else { 15 }
+            if a < 0 { return .None }
+            return .Some(ColorSpec.Rgba(core.Color.rgba((r * 17).to_u8(), (g * 17).to_u8(), (b * 17).to_u8(), (a * 17).to_u8())))
+        }
+        if n == 7 {
+            let .Some(r) = color_hex_byte(v, 1) else { return .None }
+            let .Some(g) = color_hex_byte(v, 3) else { return .None }
+            let .Some(b) = color_hex_byte(v, 5) else { return .None }
+            return .Some(ColorSpec.Rgba(core.Color.rgb(r, g, b)))
+        }
+        if n == 9 {
+            let .Some(r) = color_hex_byte(v, 1) else { return .None }
+            let .Some(g) = color_hex_byte(v, 3) else { return .None }
+            let .Some(b) = color_hex_byte(v, 5) else { return .None }
+            let .Some(a) = color_hex_byte(v, 7) else { return .None }
+            return .Some(ColorSpec.Rgba(core.Color.rgba(r, g, b, a)))
+        }
+        return .None
+    }
+    if v.contains("(") {
+        if color_parse_fn(v) is .Some(c) {
+            return .Some(ColorSpec.Rgba(c))
+        }
+    }
+    .None
+}

@@ -1,0 +1,617 @@
+namespace net.http
+
+/// RFC 6265 §4.1.2.7 SameSite attribute.
+@derive(Copy, Eq, Show)
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+pub fn SameSite.name(s: SameSite) -> str {
+    match s {
+        .Strict => "Strict",
+        .Lax => "Lax",
+        .None => "None",
+    }
+}
+
+/// Request context for SameSite matching (the Fetch layer decides the context).
+@derive(Copy, Eq, Show)
+pub enum SameSiteContext {
+    SameSite,
+    CrossSite,
+    CrossSiteTopLevelNavigation,
+}
+
+/// RFC 6265 cookie. `domain` has no leading dot; `host_only` is true when no Domain attribute
+/// was supplied. `expires` is Unix seconds (`None` = session cookie).
+@derive(Eq, Show)
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    pub domain: str,
+    pub host_only: bool,
+    pub path: str,
+    pub expires: Option<u64>,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: SameSite,
+}
+
+fn ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn normalize_host(host: str) -> str {
+    let h = host.trim()
+    let out = std.bytes.Bytes.new()
+    for i in 0..h.len() {
+        out.push_byte(lower_byte(h.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+fn strip_brackets(host: str) -> str {
+    if host.len() >= 2 && host.byte(0) == '[' && host.byte(host.len() - 1) == ']' {
+        host[1..host.len() - 1].clone()
+    } else {
+        host.clone()
+    }
+}
+
+/// True for IPv4 / IPv6 literals (with or without IPv6 brackets).
+pub fn is_ip_address(host: str) -> bool {
+    let h = strip_brackets(host.trim())
+    if h.is_empty() { return false }
+    try {
+        let _ = std.sys.IpAddr.parse(h)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+fn host_eq(a: str, b: str) -> bool {
+    normalize_host(strip_brackets(a)) == normalize_host(strip_brackets(b))
+}
+
+fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+fn digits_u64(s: str) -> Option<u64> {
+    if !all_digits(s) { return .None }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn month_from_token(tok: str) -> Option<u64> {
+    if tok.len() < 3 { return .None }
+    let a = lower_byte(tok.byte(0))
+    let b = lower_byte(tok.byte(1))
+    let c = lower_byte(tok.byte(2))
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(a)
+    buf.push_byte(b)
+    buf.push_byte(c)
+    let m = buf.to_str() ?? ""
+    match m {
+        "jan" => .Some(1),
+        "feb" => .Some(2),
+        "mar" => .Some(3),
+        "apr" => .Some(4),
+        "may" => .Some(5),
+        "jun" => .Some(6),
+        "jul" => .Some(7),
+        "aug" => .Some(8),
+        "sep" => .Some(9),
+        "oct" => .Some(10),
+        "nov" => .Some(11),
+        "dec" => .Some(12),
+        _ => .None,
+    }
+}
+
+fn date_tokens(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let delim = b <= 32 || b == ',' || b == '-' || b == ';'
+        if delim {
+            if cur.len() > 0 {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0 {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+fn parse_hms(tok: str) -> Option<(u64, u64, u64)> {
+    let parts = tok.split(":")
+    if parts.len() != 3 { return .None }
+    let h = digits_u64(parts[0]) ?? 999
+    let m = digits_u64(parts[1]) ?? 999
+    let s = digits_u64(parts[2]) ?? 999
+    if h > 23 || m > 59 || s > 60 { return .None }
+    let sec = if s == 60 { 59 } else { s }
+    .Some((h, m, sec))
+}
+
+fn normalize_year(n: u64, len: u64) -> u64 {
+    if len == 4 { n }
+    else if len == 3 { 1900 + n }
+    else if n >= 70 { 1900 + n }
+    else { 2000 + n }
+}
+
+fn is_leap_year(y: u64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_in_month(y: u64, m: u64) -> u64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(y) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+fn days_from_civil(y: u64, m: u64, d: u64) -> u64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Parses an HTTP-date (IMF-fixdate, RFC 850, or asctime; RFC 6265 §5.1.1) to Unix seconds.
+pub fn parse_http_date(s: str) -> Option<u64> {
+    let toks = date_tokens(s)
+    let month: Option<u64> = .None
+    let hms: Option<(u64, u64, u64)> = .None
+    let day: Option<u64> = .None
+    let year: Option<u64> = .None
+    let bad_time = false
+    for tok in toks {
+        if tok.contains(":") {
+            if hms.is_none() {
+                match parse_hms(tok) {
+                    .Some(v) => { hms = .Some(v) },
+                    .None => { bad_time = true },
+                }
+            }
+            continue
+        }
+        match month_from_token(tok) {
+            .Some(m) => {
+                if month.is_none() { month = .Some(m) }
+                continue
+            },
+            .None => {},
+        }
+        if all_digits(tok) {
+            let n = digits_u64(tok) ?? 0
+            if tok.len() <= 2 && day.is_none() {
+                day = .Some(n)
+            } else if tok.len() <= 4 && year.is_none() {
+                year = .Some(normalize_year(n, tok.len()))
+            }
+        }
+    }
+    if bad_time { return .None }
+    match month {
+        .None => return .None,
+        .Some(_) => {},
+    }
+    match hms {
+        .None => return .None,
+        .Some(_) => {},
+    }
+    let mo = month ?? 0
+    let dy = day ?? 0
+    let yr = year ?? 0
+    let default_hms: (u64, u64, u64) = (0, 0, 0)
+    let (hh, mm, ss) = hms ?? default_hms
+    if mo < 1 || mo > 12 || dy < 1 || dy > days_in_month(yr, mo) { return .None }
+    if yr < 1601 || yr > 9999 { return .None }
+    if yr < 1970 { return .Some(0) }
+    let days = days_from_civil(yr, mo, dy)
+    .Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if m <= 2 { y + 1 } else { y }
+    (yr, m, d)
+}
+
+fn push_pad2(mut b: std.bytes.Bytes, v: u64) {
+    if v < 10 { b.push_byte('0') }
+    b.push_u64(v)
+}
+
+fn push_year(mut b: std.bytes.Bytes, y: u64) {
+    if y < 1000 { b.push_byte('0') }
+    if y < 100 { b.push_byte('0') }
+    if y < 10 { b.push_byte('0') }
+    b.push_u64(y)
+}
+
+fn weekday_name(idx: u64) -> str {
+    match idx {
+        0 => "Sun",
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        _ => "Sat",
+    }
+}
+
+fn month_name(m: u64) -> str {
+    match m {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    }
+}
+
+/// Formats Unix seconds as an IMF-fixdate (e.g. `Sun, 06 Nov 1994 08:49:37 GMT`).
+pub fn format_http_date(unix: u64) -> str {
+    let days = unix / 86400
+    let rem = unix % 86400
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let ss = rem % 60
+    let (yr, mo, dy) = civil_from_days(days)
+    let wd = (days + 4) % 7
+    let b = std.bytes.Bytes.new()
+    b.push_str(weekday_name(wd))
+    b.push_str(", ")
+    push_pad2(mut b, dy)
+    b.push_byte(' ')
+    b.push_str(month_name(mo))
+    b.push_byte(' ')
+    push_year(mut b, yr)
+    b.push_byte(' ')
+    push_pad2(mut b, hh)
+    b.push_byte(':')
+    push_pad2(mut b, mm)
+    b.push_byte(':')
+    push_pad2(mut b, ss)
+    b.push_str(" GMT")
+    b.to_str() ?? ""
+}
+
+fn valid_cookie_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32 || b >= 127 { return false }
+        match b {
+            '(' | ')' | '<' | '>' | '@' | ',' | ';' | ':' | '\\' | '"' | '/' | '[' | ']' | '?' | '=' | '{' | '}' => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
+fn valid_cookie_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+fn valid_domain_attr(d: str) -> bool {
+    if d.is_empty() { return false }
+    for i in 0..d.len() {
+        let b = d.byte(i)
+        if b <= 32 || b >= 127 { return false }
+        match b {
+            '/' | ':' | ';' | ',' | '\\' | '"' | '(' | ')' | '<' | '>' | '@' | '[' | ']' | '?' | '=' | '{' | '}' => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
+/// RFC 6265 §5.1.4 default-path for a request path.
+pub fn default_cookie_path(request_path: str) -> str {
+    if request_path.is_empty() || !request_path.starts_with("/") { return "/" }
+    let mut_last: u64 = u64.MAX
+    let mut_i: u64 = 0
+    while mut_i < request_path.len() {
+        if request_path.byte(mut_i) == '/' { mut_last = mut_i }
+        mut_i += 1
+    }
+    if mut_last == u64.MAX || mut_last == 0 { return "/" }
+    request_path[0..mut_last].clone()
+}
+
+/// RFC 6265 §5.1.3 domain-match (no public-suffix list; IP hosts only match exactly).
+pub fn domain_match(host: str, domain: str) -> bool {
+    let h = normalize_host(strip_brackets(host))
+    let d = normalize_host(domain)
+    if h.is_empty() || d.is_empty() { return false }
+    if h == d { return true }
+    if is_ip_address(h) { return false }
+    if h.len() <= d.len() + 1 { return false }
+    h.ends_with(".$d") && h.byte(h.len() - d.len() - 1) == '.'
+}
+
+/// RFC 6265 §5.1.4 path-match.
+pub fn path_match(request_path: str, cookie_path: str) -> bool {
+    if cookie_path.is_empty() { return false }
+    if request_path == cookie_path { return true }
+    if !request_path.starts_with(cookie_path) { return false }
+    if cookie_path.ends_with("/") { return true }
+    request_path.len() > cookie_path.len() && request_path.byte(cookie_path.len()) == '/'
+}
+
+/// Parses one Set-Cookie header in the context of a request to `request_host` + `request_path`.
+/// Returns `None` for syntax that RFC 6265 §5.2 requires the user agent to ignore.
+pub fn parse_set_cookie(header: str, request_host: str, request_path: str, now_unix: u64) -> Option<Cookie> {
+    if header.len() > 4096 { return .None }
+    let parts = header.split(";")
+    if parts.len() == 0 { return .None }
+    let first = parts[0]
+    let eq = first.find("=") ?? u64.MAX
+    if eq == u64.MAX { return .None }
+    let name = first[0..eq].trim()
+    let value = first[eq + 1..].trim()
+    if !valid_cookie_name(name) || !valid_cookie_value(value) { return .None }
+    let host = normalize_host(request_host)
+    if host.is_empty() { return .None }
+    let mut_domain = host.clone()
+    let mut_host_only = true
+    let mut_path = default_cookie_path(request_path)
+    let mut_expires: Option<u64> = .None
+    let mut_secure = false
+    let mut_http_only = false
+    let mut_same_site = SameSite.Lax
+    let mut_max_age: Option<i64> = .None
+    let mut_domain_attr: Option<str> = .None
+    let mut_i: u64 = 1
+    while mut_i < parts.len() {
+        let seg = parts[mut_i].trim()
+        mut_i += 1
+        if seg.is_empty() { continue }
+        let aeq = seg.find("=") ?? u64.MAX
+        let raw_key = if aeq == u64.MAX { seg } else { seg[0..aeq].trim() }
+        let raw_val = if aeq == u64.MAX { "" } else { seg[aeq + 1..].trim() }
+        let key = unicode.to_lower_ascii(raw_key)
+        if key == "expires" {
+            match parse_http_date(raw_val) {
+                .Some(t) => { mut_expires = .Some(t) },
+                .None => {},
+            }
+        } else if key == "max-age" {
+            if !raw_val.is_empty() {
+                let first_b = raw_val.byte(0)
+                if ascii_digit(first_b) || first_b == '-' {
+                    let parsed: Option<i64> = try { .Some(std.num.parse_i64(raw_val)?) } catch { _ => .None }
+                    match parsed {
+                        .Some(v) => { mut_max_age = .Some(v) },
+                        .None => {},
+                    }
+                }
+            }
+        } else if key == "domain" {
+            if !raw_val.is_empty() {
+                let low = unicode.to_lower_ascii(raw_val)
+                let stripped = if low.starts_with(".") { low[1..].clone() } else { low }
+                if valid_domain_attr(stripped) {
+                    mut_domain_attr = .Some(stripped)
+                }
+            }
+        } else if key == "path" {
+            if raw_val.starts_with("/") {
+                mut_path = raw_val.clone()
+            }
+        } else if key == "secure" {
+            mut_secure = true
+        } else if key == "httponly" {
+            mut_http_only = true
+        } else if key == "samesite" {
+            let low = unicode.to_lower_ascii(raw_val)
+            if low == "strict" {
+                mut_same_site = SameSite.Strict
+            } else if low == "lax" {
+                mut_same_site = SameSite.Lax
+            } else if low == "none" {
+                mut_same_site = SameSite.None
+            }
+        }
+    }
+    match mut_max_age {
+        .Some(ma) => {
+            if ma <= 0 {
+                mut_expires = .Some(0)
+            } else {
+                mut_expires = .Some(std.u64.saturating_add(now_unix, ma.to_u64()))
+            }
+        },
+        .None => {},
+    }
+    match mut_domain_attr {
+        .Some(d) => {
+            if is_ip_address(host) {
+                if !host_eq(host, d) { return .None }
+                mut_domain = normalize_host(strip_brackets(d))
+                mut_host_only = false
+            } else if domain_match(host, d) {
+                mut_domain = normalize_host(d)
+                mut_host_only = false
+            } else {
+                return .None
+            }
+        },
+        .None => {
+            mut_domain = normalize_host(strip_brackets(host))
+            mut_host_only = true
+        },
+    }
+    .Some(Cookie {
+        name: name.clone(),
+        value: value.clone(),
+        domain: mut_domain,
+        host_only: mut_host_only,
+        path: mut_path,
+        expires: mut_expires,
+        secure: mut_secure,
+        http_only: mut_http_only,
+        same_site: mut_same_site,
+    })
+}
+
+pub fn Cookie.is_expired(c: Cookie, now_unix: u64) -> bool {
+    match c.expires {
+        .Some(t) => t <= now_unix,
+        .None => false,
+    }
+}
+
+pub fn Cookie.pair(c: Cookie) -> str {
+    "${c.name}=${c.value}"
+}
+
+/// True when `c` may be attached to a request for `host` + `path` in `ctx`.
+pub fn cookie_matches(c: Cookie, host: str, path: str, secure: bool, now_unix: u64, ctx: SameSiteContext) -> bool {
+    if c.is_expired(now_unix) { return false }
+    if c.secure && !secure { return false }
+    let h = normalize_host(strip_brackets(host))
+    if c.host_only {
+        if h != normalize_host(strip_brackets(c.domain)) { return false }
+    } else if !domain_match(h, c.domain) {
+        return false
+    }
+    if !path_match(path, c.path) { return false }
+    match c.same_site {
+        .Strict => ctx is .SameSite,
+        .Lax => ctx is .SameSite || ctx is .CrossSiteTopLevelNavigation,
+        .None => true,
+    }
+}
+
+/// In-memory RFC 6265 cookie jar (syntax + matching; persistence lives in `storage`).
+@derive(Eq, Show)
+pub struct CookieJar {
+    pub cookies: Vec<Cookie>,
+}
+
+pub fn CookieJar.new() -> CookieJar {
+    CookieJar { cookies: [] }
+}
+
+pub fn CookieJar.count(jar: CookieJar) -> u64 {
+    jar.cookies.len()
+}
+
+/// Stores `cookie`, replacing any cookie with the same name/domain/path. Expired cookies delete
+/// the matching entry instead of being stored.
+pub fn CookieJar.store(mut jar: CookieJar, move cookie: Cookie, now_unix: u64) {
+    let kept = Vec.new<Cookie>()
+    let old = std.mem.take(mut jar.cookies)
+    for c in move old {
+        let same = c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path
+        if !same { kept.push(move c) }
+    }
+    if !cookie.is_expired(now_unix) {
+        kept.push(move cookie)
+    }
+    jar.cookies = kept
+}
+
+/// Parses a Set-Cookie header and stores it; returns false when the header is ignored.
+pub fn CookieJar.set_from_header(mut jar: CookieJar, header: str, host: str, path: str, now_unix: u64) -> bool {
+    match parse_set_cookie(header, host, path, now_unix) {
+        .Some(c) => {
+            jar.store(move c, now_unix)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn CookieJar.remove_expired(mut jar: CookieJar, now_unix: u64) {
+    let kept = Vec.new<Cookie>()
+    let old = std.mem.take(mut jar.cookies)
+    for c in move old {
+        if !c.is_expired(now_unix) { kept.push(move c) }
+    }
+    jar.cookies = kept
+}
+
+/// Builds the Cookie header value for a same-site request (longest paths first).
+pub fn CookieJar.cookie_header(jar: CookieJar, host: str, path: str, secure: bool, now_unix: u64) -> str {
+    jar.cookie_header_for(host, path, secure, now_unix, .SameSite)
+}
+
+/// Builds the Cookie header value for a request in `ctx`.
+pub fn CookieJar.cookie_header_for(jar: CookieJar, host: str, path: str, secure: bool, now_unix: u64, ctx: SameSiteContext) -> str {
+    let matched = Vec.new<Cookie>()
+    for c in jar.cookies {
+        if cookie_matches(c, host, path, secure, now_unix, ctx) {
+            matched.push(c.clone())
+        }
+    }
+    matched.sort_by { a, b =>
+        if a.path.len() > b.path.len() { .Less }
+        else if a.path.len() < b.path.len() { .Greater }
+        else { .Equal }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..matched.len() {
+        if i > 0 { out.push_str("; ") }
+        out.push_str(matched[i].name)
+        out.push_byte('=')
+        out.push_str(matched[i].value)
+    }
+    out.to_str() ?? ""
+}

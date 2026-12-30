@@ -1,0 +1,161 @@
+namespace net.http
+
+/// Parsed Strict-Transport-Security header (RFC 6797 §6.1).
+@derive(Eq, Show)
+pub struct HstsPolicy {
+    pub max_age: u64,
+    pub include_subdomains: bool,
+}
+
+fn strip_quotes(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        s[1..s.len() - 1].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// Parses a Strict-Transport-Security header. Returns `None` when the header must be ignored
+/// (missing/invalid/duplicate max-age).
+pub fn parse_hsts(header: str) -> Option<HstsPolicy> {
+    let max_age: Option<u64> = .None
+    let seen_max_age = false
+    let include = false
+    for p in header.split(";") {
+        let seg = p.trim()
+        if seg.is_empty() { continue }
+        let eq = seg.find("=") ?? u64.MAX
+        let raw_key = if eq == u64.MAX { seg } else { seg[0..eq].trim() }
+        let key = unicode.to_lower_ascii(raw_key)
+        let raw_val = if eq == u64.MAX { "" } else { strip_quotes(seg[eq + 1..].trim()) }
+        if key == "max-age" {
+            if seen_max_age { return .None }
+            seen_max_age = true
+            if raw_val.is_empty() { return .None }
+            for i in 0..raw_val.len() {
+                if !ascii_digit(raw_val.byte(i)) { return .None }
+            }
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw_val)?) } catch { _ => .None }
+            match parsed {
+                .Some(v) => { max_age = .Some(v) },
+                .None => return .None,
+            }
+        } else if key == "includesubdomains" {
+            include = true
+        }
+    }
+    if !seen_max_age { return .None }
+    match max_age {
+        .Some(v) => .Some(HstsPolicy { max_age: v, include_subdomains: include }),
+        .None => .None,
+    }
+}
+
+/// One stored HSTS policy for an exact host.
+@derive(Eq, Show)
+pub struct HstsEntry {
+    pub host: str,
+    pub include_subdomains: bool,
+    pub expires_unix: u64,
+}
+
+/// In-memory HSTS policy store (RFC 6797 §8); persistence belongs to the Hub/storage.
+@derive(Eq, Show)
+pub struct HstsStore {
+    pub entries: Vec<HstsEntry>,
+}
+
+pub fn HstsStore.new() -> HstsStore {
+    HstsStore { entries: [] }
+}
+
+pub fn HstsStore.count(store: HstsStore) -> u64 {
+    store.entries.len()
+}
+
+/// Applies a Strict-Transport-Security header received from `host` at `now_unix`.
+/// `max-age=0` removes the host's policy. Returns true when a policy was stored.
+pub fn HstsStore.apply(mut store: HstsStore, header: str, host: str, now_unix: u64) -> bool {
+    match parse_hsts(header) {
+        .None => false,
+        .Some(pol) => {
+            let h = normalize_host(strip_brackets(host))
+            if h.is_empty() || is_ip_address(h) { return false }
+            let kept = Vec.new<HstsEntry>()
+            let old = std.mem.take(mut store.entries)
+            for e in move old {
+                if e.host != h { kept.push(move e) }
+            }
+            store.entries = kept
+            if pol.max_age == 0 { return false }
+            let expires = std.u64.saturating_add(now_unix, pol.max_age)
+            store.entries.push(HstsEntry { host: h.clone(), include_subdomains: pol.include_subdomains, expires_unix: expires })
+            true
+        },
+    }
+}
+
+/// Applies Strict-Transport-Security headers from a response; ignored over insecure transport.
+pub fn HstsStore.apply_response(mut store: HstsStore, headers: Vec<Header>, host: str, secure: bool, now_unix: u64) -> bool {
+    if !secure { return false }
+    let applied = false
+    for h in headers {
+        if unicode.to_lower_ascii(h.name) == "strict-transport-security" {
+            if store.apply(h.value, host, now_unix) { applied = true }
+        }
+    }
+    applied
+}
+
+/// Finds the active policy matching `host` (exact, or a parent domain with includeSubDomains).
+pub fn HstsStore.lookup(store: HstsStore, host: str, now_unix: u64) -> Option<HstsEntry> {
+    let h = normalize_host(strip_brackets(host))
+    if h.is_empty() || is_ip_address(h) { return .None }
+    let best: Option<HstsEntry> = .None
+    for e in store.entries {
+        if e.expires_unix <= now_unix { continue }
+        let matches = if h == e.host { true }
+            else if e.include_subdomains && domain_match(h, e.host) { true }
+            else { false }
+        if matches {
+            match best {
+                .None => { best = .Some(e.clone()) },
+                .Some(cur) => {
+                    if e.host.len() > cur.host.len() { best = .Some(e.clone()) }
+                },
+            }
+        }
+    }
+    best
+}
+
+pub fn HstsStore.should_upgrade(store: HstsStore, host: str, now_unix: u64) -> bool {
+    store.lookup(host, now_unix).is_some()
+}
+
+/// Rewrites an `http://` URL to `https://` when an active HSTS policy covers its host.
+pub fn HstsStore.upgrade_url(store: HstsStore, url_str: str, now_unix: u64) -> str {
+    let parsed: Option<url.Url> = try { .Some(url.parse(url_str)?) } catch { _ => .None }
+    match parsed {
+        .None => url_str.clone(),
+        .Some(u) => {
+            if u.scheme == "http" && store.should_upgrade(u.host, now_unix) {
+                u.scheme = "https"
+                if u.port == 80 { u.port = 0 }
+                url.serialize(u)
+            } else {
+                url_str.clone()
+            }
+        },
+    }
+}
+
+/// Returns a copy of `req` with its URL upgraded by HSTS when applicable.
+pub fn HstsStore.upgrade_request(store: HstsStore, req: Request, now_unix: u64) -> Request {
+    Request {
+        method: req.method.clone(),
+        url: store.upgrade_url(req.url, now_unix),
+        headers: req.headers.clone(),
+        body: req.body.clone(),
+    }
+}

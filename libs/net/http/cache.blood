@@ -1,0 +1,279 @@
+namespace net.http
+
+/// Parsed Cache-Control directives (RFC 9111 §5.2). Numeric directives keep the first valid
+/// occurrence; quoted directive values are unquoted.
+@derive(Eq, Show)
+pub struct CacheControl {
+    pub no_store: bool = false,
+    pub no_cache: bool = false,
+    pub private: bool = false,
+    pub public: bool = false,
+    pub must_revalidate: bool = false,
+    pub proxy_revalidate: bool = false,
+    pub immutable: bool = false,
+    pub no_transform: bool = false,
+    pub only_if_cached: bool = false,
+    pub max_stale_any: bool = false,
+    pub max_age: Option<u64> = .None,
+    pub s_maxage: Option<u64> = .None,
+    pub min_fresh: Option<u64> = .None,
+    pub max_stale: Option<u64> = .None,
+    pub stale_while_revalidate: Option<u64> = .None,
+}
+
+pub fn CacheControl.default() -> CacheControl {
+    CacheControl {}
+}
+
+fn parse_delta_seconds(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        if !ascii_digit(s.byte(i)) { return .None }
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parses one Cache-Control header value into directives.
+pub fn parse_cache_control(value: str) -> CacheControl {
+    let cc = CacheControl.default()
+    let parts = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '"' {
+            in_quotes = !in_quotes
+            cur.push_byte(b)
+        } else if b == ',' && !in_quotes {
+            parts.push(cur.to_str() ?? "")
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0 { parts.push(cur.to_str() ?? "") }
+    for p in parts {
+        let seg = p.trim()
+        if seg.is_empty() { continue }
+        let eq = seg.find("=") ?? u64.MAX
+        let raw_name = if eq == u64.MAX { seg } else { seg[0..eq].trim() }
+        let name = unicode.to_lower_ascii(raw_name)
+        let raw_val = if eq == u64.MAX { "" } else { seg[eq + 1..].trim() }
+        let val = strip_quotes(raw_val)
+        if name == "no-store" {
+            cc.no_store = true
+        } else if name == "no-cache" {
+            cc.no_cache = true
+        } else if name == "private" {
+            cc.private = true
+        } else if name == "public" {
+            cc.public = true
+        } else if name == "must-revalidate" {
+            cc.must_revalidate = true
+        } else if name == "proxy-revalidate" {
+            cc.proxy_revalidate = true
+        } else if name == "immutable" {
+            cc.immutable = true
+        } else if name == "no-transform" {
+            cc.no_transform = true
+        } else if name == "only-if-cached" {
+            cc.only_if_cached = true
+        } else if name == "max-age" {
+            if cc.max_age.is_none() { cc.max_age = parse_delta_seconds(val) }
+        } else if name == "s-maxage" {
+            if cc.s_maxage.is_none() { cc.s_maxage = parse_delta_seconds(val) }
+        } else if name == "min-fresh" {
+            if cc.min_fresh.is_none() { cc.min_fresh = parse_delta_seconds(val) }
+        } else if name == "max-stale" {
+            if val.is_empty() {
+                cc.max_stale_any = true
+            } else if cc.max_stale.is_none() {
+                cc.max_stale = parse_delta_seconds(val)
+            }
+        } else if name == "stale-while-revalidate" {
+            if cc.stale_while_revalidate.is_none() { cc.stale_while_revalidate = parse_delta_seconds(val) }
+        }
+    }
+    cc
+}
+
+/// Merges two parsed Cache-Control sets (boolean OR; first numeric value wins).
+pub fn merge_cache_control(a: CacheControl, b: CacheControl) -> CacheControl {
+    let out = CacheControl.default()
+    out.no_store = a.no_store || b.no_store
+    out.no_cache = a.no_cache || b.no_cache
+    out.private = a.private || b.private
+    out.public = a.public || b.public
+    out.must_revalidate = a.must_revalidate || b.must_revalidate
+    out.proxy_revalidate = a.proxy_revalidate || b.proxy_revalidate
+    out.immutable = a.immutable || b.immutable
+    out.no_transform = a.no_transform || b.no_transform
+    out.only_if_cached = a.only_if_cached || b.only_if_cached
+    out.max_stale_any = a.max_stale_any || b.max_stale_any
+    out.max_age = match a.max_age { .Some(v) => .Some(v), .None => match b.max_age { .Some(v) => .Some(v), .None => .None } }
+    out.s_maxage = match a.s_maxage { .Some(v) => .Some(v), .None => match b.s_maxage { .Some(v) => .Some(v), .None => .None } }
+    out.min_fresh = match a.min_fresh { .Some(v) => .Some(v), .None => match b.min_fresh { .Some(v) => .Some(v), .None => .None } }
+    out.max_stale = match a.max_stale { .Some(v) => .Some(v), .None => match b.max_stale { .Some(v) => .Some(v), .None => .None } }
+    out.stale_while_revalidate = match a.stale_while_revalidate { .Some(v) => .Some(v), .None => match b.stale_while_revalidate { .Some(v) => .Some(v), .None => .None } }
+    out
+}
+
+/// Parses and merges every Cache-Control header in `headers`.
+pub fn cache_control(headers: Vec<Header>) -> CacheControl {
+    let out = CacheControl.default()
+    for v in header_values(headers, "cache-control") {
+        out = merge_cache_control(out, parse_cache_control(v))
+    }
+    out
+}
+
+/// Entity-tag (RFC 9110 §8.8.3); `tag` is the opaque value without quotes.
+@derive(Eq, Show)
+pub struct ETag {
+    pub weak: bool,
+    pub tag: str,
+}
+
+pub fn parse_etag(value: str) -> Option<ETag> {
+    let s = value.trim()
+    let weak = s.starts_with("W/")
+    let rest = if weak { s[2..].trim().clone() } else { s.clone() }
+    if rest.len() < 2 || rest.byte(0) != '"' || rest.byte(rest.len() - 1) != '"' { return .None }
+    for i in 1..rest.len() - 1 {
+        let b = rest.byte(i)
+        if b == '"' || b < 0x21 || b == 0x7F { return .None }
+    }
+    .Some(ETag { weak, tag: rest[1..rest.len() - 1].clone() })
+}
+
+/// Formats an entity-tag as it appears in an ETag / If-None-Match header.
+pub fn ETag.format(e: ETag) -> str {
+    if e.weak { "W/\"${e.tag}\"" } else { "\"${e.tag}\"" }
+}
+
+/// RFC 9110 §8.8.3.2 strong comparison (weak tags never match strongly).
+pub fn etag_strong_match(a: ETag, b: ETag) -> bool {
+    !a.weak && !b.weak && a.tag == b.tag
+}
+
+/// RFC 9110 §8.8.3.2 weak comparison.
+pub fn etag_weak_match(a: ETag, b: ETag) -> bool {
+    a.tag == b.tag
+}
+
+/// Parses every Vary header into lower-cased field names; `*` collapses to a single `"*"`.
+pub fn vary_names(headers: Vec<Header>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for v in header_values(headers, "vary") {
+        for p in v.split(",") {
+            let n = unicode.to_lower_ascii(p.trim())
+            if n.is_empty() { continue }
+            if n == "*" {
+                out.clear()
+                out.push("*")
+                return out
+            }
+            if !out.contains(n) { out.push(n) }
+        }
+    }
+    out
+}
+
+fn normalized_header_value(headers: Vec<Header>, name: str) -> str {
+    let wanted = unicode.to_lower_ascii(name)
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for h in headers {
+        if unicode.to_lower_ascii(h.name) == wanted {
+            if !first { out.push_str(", ") }
+            out.push_str(h.value.trim())
+            first = false
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// True when the nominated request headers match the stored response's selecting headers.
+/// `*` never matches.
+pub fn vary_matches(vary: Vec<str>, request_headers: Vec<Header>, stored_headers: Vec<Header>) -> bool {
+    for name in vary {
+        if name == "*" { return false }
+        if normalized_header_value(request_headers, name) != normalized_header_value(stored_headers, name) {
+            return false
+        }
+    }
+    true
+}
+
+/// First HTTP-date value of header `name` in `headers`.
+pub fn header_http_date(headers: Vec<Header>, name: str) -> Option<u64> {
+    match header_value(headers, name) {
+        .Some(v) => parse_http_date(v),
+        .None => .None,
+    }
+}
+
+/// Freshness lifetime in seconds: s-maxage (shared only), max-age, or Expires - Date.
+pub fn freshness_lifetime_seconds(headers: Vec<Header>, shared: bool) -> Option<u64> {
+    let cc = cache_control(headers)
+    if shared {
+        match cc.s_maxage {
+            .Some(v) => return .Some(v),
+            .None => {},
+        }
+    }
+    match cc.max_age {
+        .Some(v) => return .Some(v),
+        .None => {},
+    }
+    match header_http_date(headers, "expires") {
+        .Some(exp) => {
+            let date = header_http_date(headers, "date") ?? 0
+            if exp > date { .Some(exp - date) } else { .Some(0) }
+        },
+        .None => .None,
+    }
+}
+
+/// Current age estimate: max(Age header, apparent age from Date).
+pub fn current_age_seconds(headers: Vec<Header>, now_unix: u64) -> u64 {
+    let age: u64 = 0
+    match header_value(headers, "age") {
+        .Some(v) => { age = parse_delta_seconds(v.trim()) ?? 0 },
+        .None => {},
+    }
+    let apparent: u64 = 0
+    match header_http_date(headers, "date") {
+        .Some(d) => { if now_unix > d { apparent = now_unix - d } },
+        .None => {},
+    }
+    if age > apparent { age } else { apparent }
+}
+
+/// True when a stored response may be served without revalidation at `now_unix`.
+pub fn is_response_fresh(headers: Vec<Header>, now_unix: u64, shared: bool) -> bool {
+    let cc = cache_control(headers)
+    if cc.no_store || cc.no_cache { return false }
+    match freshness_lifetime_seconds(headers, shared) {
+        .Some(life) => current_age_seconds(headers, now_unix) < life,
+        .None => false,
+    }
+}
+
+/// Heuristically cacheable status codes (RFC 9110 §15.1).
+pub fn is_cacheable_status(status: u64) -> bool {
+    match status {
+        200 | 203 | 204 | 206 | 300 | 301 | 404 | 405 | 410 | 414 | 501 => true,
+        _ => false,
+    }
+}
+
+/// True when the response requires revalidation before reuse (no-cache / must-revalidate).
+pub fn requires_revalidation(headers: Vec<Header>) -> bool {
+    let cc = cache_control(headers)
+    cc.no_cache || cc.must_revalidate || cc.proxy_revalidate
+}

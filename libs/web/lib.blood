@@ -1,7 +1,8 @@
 namespace web
 
-/// A loaded page: DOM, stylesheet, layout tree, display list and JS engine state.
-/// This is the Redfox equivalent of Ladybird's `Web::Page` + active `DOM::Document`.
+/// A loaded page: DOM, stylesheet, layout tree, display list, decoded image assets and
+/// JS engine state. This is the Redfox equivalent of Ladybird's `Web::Page` + active
+/// `DOM::Document`.
 pub struct Page {
     pub url: str,
     pub title: str,
@@ -13,24 +14,156 @@ pub struct Page {
     pub width: u64,
     pub height: u64,
     pub scripts_run: u64,
+    pub assets: paint.ImageAssets,
 }
 
-/// Collects all `<style>` elements into one stylesheet.
+fn append_effective_rules(mut out: Vec<css.Rule>, rules: Vec<css.Rule>, ctx: css.Context) {
+    for r in rules {
+        if r.at_rule == "" {
+            out.push(r.clone())
+        } else if r.at_rule == "@media" {
+            if css.media_matches(r.prelude, ctx) {
+                append_effective_rules(mut out, r.children.clone(), ctx)
+            }
+        } else if r.at_rule == "@supports" {
+            if css.supports_matches(r.prelude) {
+                append_effective_rules(mut out, r.children.clone(), ctx)
+            }
+        } else if r.at_rule == "@layer" {
+            append_effective_rules(mut out, r.children.clone(), ctx)
+        }
+    }
+}
+
+/// Collects all `<style>` elements into one author stylesheet. Nested `@media`,
+/// `@supports` and `@layer` blocks are flattened when they apply to the default
+/// viewport context; inline `style=""` attributes are handled by `css.compute` /
+/// `layout`'s style resolution. The UA default sheet is applied by `css.compute`
+/// (`css.ua_stylesheet()`), so `sheet` stays author-only.
 pub fn collect_styles(doc: dom.Document) -> css.StyleSheet {
     let sheet = css.StyleSheet { rules: [] }
+    let ctx = css.default_context()
     for id in doc.find_by_tag("style") {
+        let media = doc.attribute(id, "media") ?? ""
+        if !media.trim().is_empty() && !css.media_matches(media, ctx) { continue }
         let source = doc.text_content(id)
         let part = css.parse(source)
-        for r in part.rules {
-            sheet.rules.push(r.clone())
-        }
+        append_effective_rules(mut sheet.rules, part.rules.clone(), ctx)
     }
     sheet
 }
 
-/// Parses HTML, runs inline scripts, computes styles, lays out and records paint ops.
-pub fn load_html(url_text: str, source: str, width: u64, height: u64) -> Page {
-    let document = html.parse(source)
+/// Computes the full cascaded style (UA default sheet + author rules + inline
+/// `style=""`) for one DOM node.
+pub fn computed_style(doc: dom.Document, sheet: css.StyleSheet, node: u64) -> css.ComputedStyle {
+    css.compute(sheet, doc, node)
+}
+
+/// Computes a node's style starting from an already-computed parent style.
+pub fn computed_style_with_parent(doc: dom.Document, sheet: css.StyleSheet, node: u64, parent: css.ComputedStyle) -> css.ComputedStyle {
+    css.compute_with_parent(sheet, doc, node, parent)
+}
+
+/// The UA default computed style (`css.default_style()`).
+pub fn default_style() -> css.ComputedStyle {
+    css.default_style()
+}
+
+fn b64_val(b: u8) -> i64 {
+    if b >= 'A' && b <= 'Z' { (b - 'A').to_i64() }
+    else if b >= 'a' && b <= 'z' { (b - 'a').to_i64() + 26 }
+    else if b >= '0' && b <= '9' { (b - '0').to_i64() + 52 }
+    else if b == '+' { 62 }
+    else if b == '/' { 63 }
+    else { -1 }
+}
+
+fn decode_base64(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let buf: u32 = 0
+    let bits: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '=' { break }
+        let v = b64_val(b)
+        if v >= 0 {
+            buf = (buf << 6) | v.to_u32()
+            bits += 6
+            if bits >= 8 {
+                bits -= 8
+                out.push_byte(((buf >> bits) & 0xFF).to_u8())
+            }
+        }
+    }
+    out.into_vec()
+}
+
+fn decode_data_url(src: str) -> Vec<u8> {
+    let comma = src.find(",") ?? u64.MAX
+    if comma == u64.MAX { return Vec.new<u8>() }
+    let meta = src[0..comma].trim()
+    let payload: view str = src[comma + 1..]
+    if meta.ends_with(";base64") {
+        decode_base64(payload)
+    } else {
+        url.percent_decode(payload)
+    }
+}
+
+fn dir_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { return path[0..i].clone() }
+    }
+    ""
+}
+
+fn join_path(dir: str, rel: str) -> str {
+    if rel.contains("://") || rel.starts_with("/") || rel.starts_with("data:") || (rel.len() >= 2 && rel.byte(1) == ':') {
+        return rel.clone()
+    }
+    if dir.is_empty() { return rel.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str(dir)
+    out.push_byte('/')
+    out.push_str(rel)
+    out.to_str() ?? rel.clone()
+}
+
+fn file_base_dir(url_text: str) -> str {
+    if !url_text.starts_with("file://") { return "" }
+    let path = url_text[7..].clone()
+    dir_of(path)
+}
+
+fn collect_image_assets(doc: dom.Document, base_dir: str) -> paint.ImageAssets needs { std.sys.Fs } {
+    let assets = paint.ImageAssets.new()
+    for id in doc.find_by_tag("img") {
+        let src = doc.attribute(id, "src") ?? ""
+        if src.is_empty() { continue }
+        if assets.get(src).is_some() { continue }
+        let bytes = if src.starts_with("data:") {
+            decode_data_url(src)
+        } else {
+            let path = join_path(base_dir, src)
+            try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        }
+        if bytes.len() == 0 { continue }
+        let decoded: Result<image.Decoded, image.Error> = try { .Ok(image.decode(bytes.view_of())?) } catch { e => .Err(e) }
+        match decoded {
+            .Ok(img) => {
+                let bmp = gfx.Bitmap { width: img.width, height: img.height, pixels: img.rgba.clone() }
+                assets.add(src, bmp)
+            },
+            .Err(_) => {},
+        }
+    }
+    assets
+}
+
+fn assemble_page(url_text: str, move document: dom.Document, width: u64, height: u64, move assets: paint.ImageAssets) -> Page {
     let title = html.document_title(document)
     let sheet = collect_styles(document)
     let engine = js.Engine.new()
@@ -46,8 +179,51 @@ pub fn load_html(url_text: str, source: str, width: u64, height: u64) -> Page {
         }
     }
     let root = layout.build(document, sheet, width, height)
-    let display_list = paint.record(root, width, height)
-    Page { url: url_text.clone(), title, document, sheet, root, display_list, js: engine, width, height, scripts_run }
+    let display_list = paint.record_document_with_assets(document, root, width, height, assets.clone())
+    Page { url: url_text.clone(), title, document, sheet, root, display_list, js: engine, width, height, scripts_run, assets }
+}
+
+// TODO(Wave 3b): when `html.parse_fragment_into` lands from seam/html, register it on
+// every parsed document with `document.set_fragment_parser(html.parse_fragment_into)` so
+// `innerHTML`/`outerHTML` setters parse markup through the DOM fragment-parser hook.
+
+/// Parses HTML, runs inline scripts, computes styles, lays out and records paint ops.
+/// Pure: no subresources are fetched; `load_file` / `load_bytes` / `load_html_with_resources`
+/// also decode `<img>` sources into paint image assets.
+pub fn load_html(url_text: str, source: str, width: u64, height: u64) -> Page {
+    let document = html.parse(source)
+    assemble_page(url_text, move document, width, height, paint.ImageAssets.new())
+}
+
+/// Like `load_html`, also decoding `<img src>` from `data:` URLs and local paths relative
+/// to the document directory (for `file://` URLs).
+pub fn load_html_with_resources(url_text: str, source: str, width: u64, height: u64) -> Page needs { std.sys.Fs } {
+    let document = html.parse(source)
+    let base = file_base_dir(url_text)
+    let assets = collect_image_assets(document, base)
+    assemble_page(url_text, move document, width, height, move assets)
+}
+
+/// Reads a local HTML file, sniffs/decodes its charset with `textcodec`, decodes local
+/// `<img>` resources via the `image` seam and builds a page.
+pub fn load_file(path: str, width: u64, height: u64) -> Page needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+    let enc = textcodec.sniff("text/html", bytes.view_of())
+    let source = textcodec.decode(bytes.view_of(), enc)
+    let document = html.parse(source)
+    let assets = collect_image_assets(document, dir_of(path))
+    assemble_page("file://$path", move document, width, height, move assets)
+}
+
+/// Builds a page from fetched bytes: charset sniff/decode (`textcodec.sniff`/`decode`),
+/// HTML parse, styles, inline scripts, layout, paint and image decoding.
+pub fn load_bytes(url_text: str, content_type: str, bytes: Vec<u8>, width: u64, height: u64) -> Page needs { std.sys.Fs } {
+    let enc = textcodec.sniff(content_type, bytes.view_of())
+    let source = textcodec.decode(bytes.view_of(), enc)
+    let document = html.parse(source)
+    let base = file_base_dir(url_text)
+    let assets = collect_image_assets(document, base)
+    assemble_page(url_text, move document, width, height, move assets)
 }
 
 /// Recomputes styles, layout and paint ops after a DOM or script mutation.
@@ -55,7 +231,9 @@ pub fn relayout(mut p: Page) {
     p.title = html.document_title(p.document)
     p.sheet = collect_styles(p.document)
     p.root = layout.build(p.document, p.sheet, p.width, p.height)
-    p.display_list = paint.record(p.root, p.width, p.height)
+    let assets = p.assets.clone()
+    let display_list = paint.record_document_with_assets(p.document, p.root, p.width, p.height, assets)
+    p.display_list = display_list
 }
 
 /// Runs a script in the page's JS engine and relayouts.
@@ -66,9 +244,24 @@ pub fn Page.run_script(mut p: Page, code: str) -> js.Value fails { js.Error } {
     value
 }
 
-/// Rasterizes the page's display list into a fresh white canvas.
+/// Rasterizes the page's display list into a fresh white canvas with the built-in
+/// 5x7 bitmap font fallback.
 pub fn render_page(p: Page) -> gfx.Bitmap {
     let bmp = gfx.Bitmap.new(p.width, p.height, core.Color.white())
     paint.rasterize(p.display_list, mut bmp)
     bmp
 }
+
+/// Rasterizes the page using a real TrueType font for text (bitmap font for
+/// transformed/clipped text runs).
+pub fn render_page_with_font(p: Page, font: gfx.Font) -> gfx.Bitmap {
+    let bmp = gfx.Bitmap.new(p.width, p.height, core.Color.white())
+    paint.rasterize_with_font(p.display_list, mut bmp, font)
+    bmp
+}
+
+/// Renders the page and encodes the frame as PNG via `gfx.encode_png`.
+pub fn render_page_png(p: Page) -> Vec<u8> {
+    gfx.encode_png(render_page(p))
+}
+

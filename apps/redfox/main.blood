@@ -11,10 +11,10 @@ fn read_text_or(path: str) -> str needs { std.sys.Fs } {
 }
 
 fn usage() -> str {
-    "redfox ${core.version()} — Ladybird rewritten in Blood\n\nUsage:\n  redfox version\n  redfox doctor\n  redfox render <file|url> [-o out.bmp] [--width N] [--height N]\n  redfox fetch <url>\n  redfox eval <file|code>\n  redfox dump <file>\n  redfox help\n"
+    "redfox ${core.version()} — Ladybird rewritten in Blood\n\nUsage:\n  redfox version\n  redfox doctor\n  redfox render <file|url> [-o out.bmp|out.png] [--width N] [--height N] [--font <ttf>]\n  redfox fetch <url>\n  redfox eval <file|code>\n  redfox dump <file>\n  redfox help\n"
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Env } {
     let args = std.os.args()
     if args.len() == 0 {
         out(usage())
@@ -51,7 +51,7 @@ fn cmd_doctor() -> u8 needs { std.sys.Stdio } {
     out("  network:    net.http, net.ws, requests, requestserver, storage, security\n")
     out("  engine:     html, dom, css, layout, gfx, image, paint, js, web\n")
     out("  services:   compositor, imagedecoder, webcontent, shell\n")
-    out("status: skeleton — block layout, inline text, 5x7 font, tree-walk JS, data/about/file/http(curl) transport\n")
+    out("status: native HTTPS (net.http + TLS 1.3), CSS/UA cascade, flex/table/float/positioned layout, paint tree (shadows, gradients, images, clips), PNG encode, PNG/JPEG/GIF/WebP/BMP/ICO decode, 5x7 fallback + TTF fonts\n")
     0
 }
 
@@ -74,15 +74,27 @@ fn describe_js_error(e: js.Error) -> str {
     }
 }
 
-fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+fn load_font_file(path: str) -> Option<gfx.Font> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+    if bytes.len() == 0 { return .None }
+    let res: Result<gfx.Font, gfx.Error> = try { .Ok(gfx.load_font(bytes.view_of())?) } catch { e => .Err(e) }
+    match res {
+        .Ok(f) => .Some(f),
+        .Err(_) => .None,
+    }
+}
+
+fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     if args.len() < 2 {
-        out("usage: redfox render <file|url> [-o out.bmp] [--width N] [--height N]\n")
+        out("usage: redfox render <file|url> [-o out.bmp|out.png] [--width N] [--height N] [--font <ttf>]\n")
         return 2
     }
     let input = args[1].clone()
     let out_path = "out.bmp"
     let width: u64 = 800
     let height: u64 = 600
+    let font_path = ""
     let i: u64 = 2
     while i < args.len() {
         let a = args[i]
@@ -95,9 +107,16 @@ fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.P
         } else if a == "--height" && i + 1 < args.len() {
             height = std.num.parse_u64(args[i + 1]) ?? 600
             i += 2
+        } else if a == "--font" && i + 1 < args.len() {
+            font_path = args[i + 1].clone()
+            i += 2
         } else {
             i += 1
         }
+    }
+    let font_opt = load_font_file(font_path)
+    if !font_path.is_empty() && font_opt is .None {
+        out("render: cannot load font '$font_path'; using the built-in 5x7 bitmap font\n")
     }
     let title = ""
     let final_url = ""
@@ -119,10 +138,17 @@ fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.P
         title = t.title.clone()
         final_url = t.url.clone()
         bmp = b.render_active()
-        if b.active_page is .Some(pg) {
-            nodes = pg.document.node_count()
-            boxes = layout.count_boxes(pg.root)
-            ops = paint.op_count(pg.display_list)
+        match b.active_page {
+            .Some(pg) => {
+                nodes = pg.document.node_count()
+                boxes = layout.count_boxes(pg.root)
+                ops = paint.op_count(pg.display_list)
+                match font_opt {
+                    .Some(f) => { bmp = web.render_page_with_font(pg, f) },
+                    .None => {},
+                }
+            },
+            .None => {},
         }
     } else {
         let is_file = std.sys.Fs.exists(input) ?? false
@@ -130,26 +156,30 @@ fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.P
             out("render: cannot read '$input'\n")
             return 1
         }
-        let text = read_text_or(input)
-        let page = web.load_html("file://$input", text, width, height)
+        let page = web.load_file(input, width, height)
         title = page.title.clone()
         final_url = page.url.clone()
         nodes = page.document.node_count()
         boxes = layout.count_boxes(page.root)
         ops = paint.op_count(page.display_list)
-        bmp = web.render_page(page)
+        match font_opt {
+            .Some(f) => { bmp = web.render_page_with_font(page, f) },
+            .None => { bmp = web.render_page(page) },
+        }
     }
-    let bytes = gfx.encode_bmp(bmp)
+    let is_png = out_path.ends_with(".png") || out_path.ends_with(".PNG")
+    let bytes = if is_png { gfx.encode_png(bmp) } else { gfx.encode_bmp(bmp) }
     let wrote = try { std.sys.Fs.write(out_path.clone(), bytes)?; true } catch { std.sys.IoError { .. } => false }
     if !wrote {
         out("render: cannot write '$out_path'\n")
         return 1
     }
-    out("title: $title\nurl: $final_url\nnodes: $nodes  boxes: $boxes  paint-ops: $ops\nwrote $out_path (${bmp.width}x${bmp.height} BMP)\n")
+    let kind = if is_png { "PNG" } else { "BMP" }
+    out("title: $title\nurl: $final_url\nnodes: $nodes  boxes: $boxes  paint-ops: $ops\nwrote $out_path (${bmp.width}x${bmp.height} ${kind})\n")
     0
 }
 
-fn cmd_fetch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+fn cmd_fetch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     if args.len() < 2 {
         out("usage: redfox fetch <url>\n")
         return 2
@@ -208,8 +238,7 @@ fn cmd_dump(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         out("dump: cannot read file\n")
         return 1
     }
-    let text = read_text_or(args[1])
-    let page = web.load_html("file://${args[1]}", text, 800, 600)
+    let page = web.load_file(args[1], 800, 600)
     out("DOM:\n")
     dump_dom(page.document, 0, 0)
     out("\nJS output:\n")

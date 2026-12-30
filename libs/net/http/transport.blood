@@ -600,7 +600,7 @@ fn pool_put(mut pool: ConnectionPool, key: str, raw: i32, now_ns: u64) needs { s
     }
 }
 
-fn send_once(mut pool: ConnectionPool, req: Request, transport: Transport) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } fails { Error } {
+fn send_once(mut pool: ConnectionPool, req: Request, transport: Transport) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let parsed: Option<url.Url> = try { .Some(url.parse(req.url)?) } catch { _ => .None }
     let u = match parsed {
         .Some(x) => x,
@@ -613,14 +613,7 @@ fn send_once(mut pool: ConnectionPool, req: Request, transport: Transport) -> Re
     let port = if u.port != 0 { u.port } else { url.default_port(u.scheme) }
     if port == 0 || port > 65535 { fail .Malformed { what: "invalid port" } }
     if u.scheme == "https" {
-        match transport.proxy.clone() {
-            .Some(p) => {
-                let fd = connect_tunnel(p, u.host, port, transport)?
-                std.sys.Net.close_quiet(fd)
-                fail .Tls { what: "TLS handshake is not wired in net.http Wave 2 (tls seam scaffold only)" }
-            },
-            .None => fail .Tls { what: "TLS handshake is not wired in net.http Wave 2 (tls seam scaffold only)" },
-        }
+        return send_https_once(req, transport, u, port)?
     }
     let proxy_opt = transport.proxy.clone()
     let via_proxy = proxy_opt.is_some()
@@ -707,7 +700,7 @@ fn send_once(mut pool: ConnectionPool, req: Request, transport: Transport) -> Re
 
 /// Sends one request, following redirects (per `transport`), and returns the final response.
 /// Reuses keep-alive connections within the redirect chain and closes them when done.
-pub fn send(request: Request, transport: Transport) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } fails { Error } {
+pub fn send(request: Request, transport: Transport) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let client = Client.new(transport)
     let res: Result<Response, Error> = try { .Ok(client.send(request)?) } catch { e => .Err(e) }
     match res {
@@ -723,7 +716,7 @@ pub fn send(request: Request, transport: Transport) -> Response needs { std.sys.
 }
 
 /// Sends a request using `c`'s pool and transport, following redirects.
-pub fn Client.send(mut c: Client, request: Request) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } fails { Error } {
+pub fn Client.send(mut c: Client, request: Request) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let req = prepare_request(request, c.transport)
     let redirects: u64 = 0
     while true {
@@ -740,4 +733,264 @@ pub fn Client.send(mut c: Client, request: Request) -> Response needs { std.sys.
         return resp
     }
     fail .Protocol { what: "unreachable" }
+}
+
+// --- HTTPS: TLS 1.3 over TCP (or a proxy CONNECT tunnel) via the tls seam ---
+
+fn tls_error(e: tls.Error) -> Error {
+    match e {
+        .Timeout { .. } => Error.Timeout,
+        .Io { reason } => Error.Io { what: "tls: $reason" },
+        .Closed => Error.Io { what: "tls: connection closed" },
+        _ => Error.Tls { what: "tls error: ${e}" },
+    }
+}
+
+struct TlsStream {
+    raw: i32,
+    client: tls.TlsClient,
+    rx: std.bytes.Bytes,
+}
+
+fn tls_connect(raw: i32, host: str, connect_deadline: u64) -> tls.TlsClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let config = tls.default_config(host)
+    let roots_res: Result<tls.RootStore, tls.Error> = try { .Ok(tls.RootStore.system()?) } catch { e => .Err(e) }
+    let roots = match roots_res {
+        .Ok(r) => r,
+        .Err(e) => fail tls_error(e),
+    }
+    let seed_res: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(32)?) } catch { e => .Err(e) }
+    let seed = match seed_res {
+        .Ok(v) => v,
+        .Err(_) => fail .Tls { what: "system random source unavailable" },
+    }
+    let now_unix = std.sys.Clock.wall().ns / 1_000_000_000
+    let start_res: Result<tls.TlsClient, tls.Error> = try { .Ok(tls.TlsClient.start(config, move roots, seed.view_of(), now_unix)?) } catch { e => .Err(e) }
+    let client = match start_res {
+        .Ok(c) => c,
+        .Err(e) => fail tls_error(e),
+    }
+    let hello = client.take_output()
+    let send_res: Result<(), Error> = try { raw_send_all(raw, hello.view_of(), connect_deadline)?; .Ok(()) } catch { e => .Err(e) }
+    match send_res {
+        .Ok(_) => {},
+        .Err(e) => {
+            client.abort()
+            fail e
+        },
+    }
+    let cbuf = std.bytes.Bytes.new()
+    while !client.is_established() {
+        if std.sys.Clock.now() >= connect_deadline {
+            client.abort()
+            fail .Timeout
+        }
+        cbuf.clear()
+        let recv_res: Result<u64, Error> = try { .Ok(raw_recv_more(raw, mut cbuf, 16640, connect_deadline)?) } catch { e => .Err(e) }
+        let n = match recv_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                client.abort()
+                fail e
+            },
+        }
+        if n == 0 {
+            client.abort()
+            fail .Tls { what: "connection closed during TLS handshake" }
+        }
+        let feed_res: Result<Vec<u8>, tls.Error> = try { .Ok(client.feed(cbuf.view_of())?) } catch { e => .Err(e) }
+        match feed_res {
+            .Ok(out) => {
+                if out.len() > 0 {
+                    let sres: Result<(), Error> = try { raw_send_all(raw, out.view_of(), connect_deadline)?; .Ok(()) } catch { e => .Err(e) }
+                    match sres {
+                        .Ok(_) => {},
+                        .Err(e) => {
+                            client.abort()
+                            fail e
+                        },
+                    }
+                }
+            },
+            .Err(e) => {
+                let alert = client.take_output()
+                if alert.len() > 0 {
+                    let _ = try { raw_send_all(raw, alert.view_of(), connect_deadline)?; true } catch { _ => false }
+                }
+                client.abort()
+                fail tls_error(e)
+            },
+        }
+    }
+    client
+}
+
+fn tls_send(mut s: TlsStream, data: [u8], deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if data.len() == 0 { return }
+    let out_res: Result<Vec<u8>, tls.Error> = try { .Ok(s.client.write(data)?) } catch { e => .Err(e) }
+    match out_res {
+        .Ok(out) => raw_send_all(s.raw, out.view_of(), deadline_ns)?,
+        .Err(e) => fail tls_error(e),
+    }
+}
+
+fn tls_pump(mut s: TlsStream, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let cbuf = std.bytes.Bytes.new()
+    while !s.client.has_plaintext() {
+        if s.client.peer_closed() { return }
+        cbuf.clear()
+        let n = raw_recv_more(s.raw, mut cbuf, 16640, deadline_ns)?
+        if n == 0 { return }
+        let out_res: Result<Vec<u8>, tls.Error> = try { .Ok(s.client.feed(cbuf.view_of())?) } catch { e => .Err(e) }
+        match out_res {
+            .Ok(out) => { if out.len() > 0 { raw_send_all(s.raw, out.view_of(), deadline_ns)? } },
+            .Err(e) => fail tls_error(e),
+        }
+    }
+}
+
+fn tls_read_more(mut s: TlsStream, max_bytes: u64, deadline_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !s.client.has_plaintext() {
+        tls_pump(mut s, deadline_ns)?
+    }
+    let plain = s.client.read_plaintext(max_bytes)
+    let n = plain.len()
+    if n > 0 {
+        s.rx.push_bytes(plain.view_of())
+    }
+    n
+}
+
+fn tls_read_head(mut s: TlsStream, deadline_ns: u64, max_header: u64) -> ResponseHead needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while true {
+        if find_header_end(s.rx.view_of()) != u64.MAX {
+            return parse_response_head(s.rx.view_of(), max_header)?
+        }
+        if max_header > 0 && s.rx.len() > max_header { fail .TooLarge { limit: max_header } }
+        if std.sys.Clock.now() >= deadline_ns { fail .Timeout }
+        let mut_want: u64 = 65536
+        if max_header > 0 {
+            let room = max_header + 1 - s.rx.len()
+            if room < mut_want { mut_want = room }
+        }
+        let n = tls_read_more(mut s, mut_want, deadline_ns)?
+        if n == 0 { fail .Protocol { what: "connection closed before response head" } }
+    }
+    fail .Protocol { what: "unreachable" }
+}
+
+fn tls_read_final_head(mut s: TlsStream, deadline_ns: u64, max_header: u64) -> ResponseHead needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while true {
+        let head = tls_read_head(mut s, deadline_ns, max_header)?
+        if head.status >= 100 && head.status < 200 && head.status != 101 {
+            let next = bytes_drop_prefix(s.rx, head.head_len)
+            s.rx = next
+            continue
+        }
+        return head
+    }
+    fail .Protocol { what: "unreachable" }
+}
+
+fn exchange_tls(mut s: TlsStream, req: Request, transport: Transport, total_deadline: u64) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let bytes = req.serialize()
+    tls_send(mut s, bytes.view_of(), op_deadline(total_deadline, transport.write_timeout_ms))?
+    let head = tls_read_final_head(mut s, op_deadline(total_deadline, transport.read_timeout_ms), transport.max_header_bytes)?
+    let framing = response_framing(head.status, req.method, head.headers)?
+    let max_body = transport.max_body_bytes
+    let body = Vec.new<u8>()
+    match framing {
+        .None => {},
+        .Length { len } => {
+            if len > max_body { fail .TooLarge { limit: max_body } }
+            let target = head.head_len + len
+            while s.rx.len() < target {
+                let want = target - s.rx.len()
+                let capped = if want > 65536 { 65536 } else { want }
+                let rd = op_deadline(total_deadline, transport.read_timeout_ms)
+                let n = tls_read_more(mut s, capped, rd)?
+                if n == 0 { fail .Protocol { what: "truncated response body" } }
+            }
+            body.push_bytes(s.rx.view_range(head.head_len, target))
+        },
+        .Chunked => {
+            let dec = ChunkedDecoder.new(max_body)
+            let wire_base = head.head_len
+            let fed: u64 = 0
+            while !dec.done {
+                if s.rx.len() > wire_base + fed {
+                    let n = dec.push(s.rx.view_range(wire_base + fed, s.rx.len()))?
+                    fed += n
+                }
+                if dec.done { break }
+                let wire_len = s.rx.len() - wire_base
+                if wire_len > std.u64.saturating_add(std.u64.saturating_mul(max_body, 6), 65536) {
+                    fail .TooLarge { limit: max_body }
+                }
+                let rd = op_deadline(total_deadline, transport.read_timeout_ms)
+                let n = tls_read_more(mut s, 65536, rd)?
+                if n == 0 { fail .Malformed { what: "truncated chunked body" } }
+            }
+            let trailers = std.mem.take(mut dec.trailers)
+            for t in trailers {
+                if !is_forbidden_trailer(t.name) { head.headers.push(Header { name: t.name.clone(), value: t.value.clone() }) }
+            }
+            body = std.mem.take(mut dec.body)
+        },
+        .UntilClose => {
+            while true {
+                let have = s.rx.len() - head.head_len
+                if have > max_body { fail .TooLarge { limit: max_body } }
+                let room = max_body - have
+                if room == 0 { fail .TooLarge { limit: max_body } }
+                let capped = if room > 65536 { 65536 } else { room }
+                let rd = op_deadline(total_deadline, transport.read_timeout_ms)
+                let n = tls_read_more(mut s, capped, rd)?
+                if n == 0 { break }
+            }
+            body.push_bytes(s.rx.view_range(head.head_len, s.rx.len()))
+        },
+    }
+    let decoded = decode_content_encoding(head.headers, body, max_body)?
+    Response { status: head.status, reason: head.reason, headers: head.headers, body: decoded }
+}
+
+fn send_https_once(req: Request, transport: Transport, u: url.Url, port: u64) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let start = std.sys.Clock.now()
+    let total_deadline = if transport.total_timeout_ms == 0 { u64.MAX } else { std.u64.saturating_add(start, std.u64.saturating_mul(transport.total_timeout_ms, 1_000_000)) }
+    let raw: i32 = 0
+    let proxy_opt = transport.proxy.clone()
+    match proxy_opt {
+        .Some(p) => {
+            let fd = connect_tunnel(p, u.host, port, transport)?
+            raw = std.os.into_raw(move fd)
+        },
+        .None => {
+            let fd_raw = connect_raw(u.host, port, transport.connect_timeout_ms)?
+            raw_set_nonblocking(fd_raw)?
+            raw = fd_raw
+        },
+    }
+    let connect_deadline = op_deadline(total_deadline, transport.connect_timeout_ms)
+    let client_res: Result<tls.TlsClient, Error> = try { .Ok(tls_connect(raw, u.host, connect_deadline)?) } catch { e => .Err(e) }
+    let client = match client_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            raw_close(raw)
+            fail e
+        },
+    }
+    let s = TlsStream { raw, client, rx: std.bytes.Bytes.new() }
+    let outcome: Result<Response, Error> = try { .Ok(exchange_tls(mut s, req, transport, total_deadline)?) } catch { e => .Err(e) }
+    let TlsStream { raw: rfd, client: tclient, rx: _ } = move s
+    let notify = tclient.close()
+    if notify.len() > 0 {
+        let _ = try { raw_send_all(rfd, notify.view_of(), op_deadline(total_deadline, 1000))?; true } catch { _ => false }
+    }
+    tclient.abort()
+    raw_close(rfd)
+    match outcome {
+        .Ok(resp) => resp,
+        .Err(e) => fail e,
+    }
 }

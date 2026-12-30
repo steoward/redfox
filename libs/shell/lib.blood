@@ -33,7 +33,7 @@ fn find_active_index(b: Browser) -> u64 {
     u64.MAX
 }
 
-fn navigate_into(mut b: Browser, idx: u64, url_text: str, record: bool) -> () needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+fn navigate_into(mut b: Browser, idx: u64, url_text: str, record: bool) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { webcontent.Error } {
     let page = b.session.navigate(url_text, b.width, b.height)?
     let final_url = page.url.clone()
     let page_title = page.title.clone()
@@ -58,7 +58,7 @@ fn navigate_into(mut b: Browser, idx: u64, url_text: str, record: bool) -> () ne
     b.active_page = .Some(page)
 }
 
-pub fn Browser.open_tab(mut b: Browser, url_text: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+pub fn Browser.open_tab(mut b: Browser, url_text: str) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { webcontent.Error } {
     let id = b.next_tab
     b.next_tab += 1
     b.tabs.push(Tab { id, url: "", title: "New Tab", history: [], history_index: 0 })
@@ -68,7 +68,7 @@ pub fn Browser.open_tab(mut b: Browser, url_text: str) -> u64 needs { std.sys.Fs
     id
 }
 
-pub fn Browser.navigate(mut b: Browser, url_text: str) -> () needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+pub fn Browser.navigate(mut b: Browser, url_text: str) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { webcontent.Error } {
     let idx = find_active_index(b)
     if idx == u64.MAX {
         let id = b.next_tab
@@ -82,7 +82,7 @@ pub fn Browser.navigate(mut b: Browser, url_text: str) -> () needs { std.sys.Fs,
     navigate_into(mut b, idx, url_text, true)?
 }
 
-pub fn Browser.back(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+pub fn Browser.back(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { webcontent.Error } {
     let idx = find_active_index(b)
     if idx == u64.MAX { return false }
     if b.tabs[idx].history_index == 0 { return false }
@@ -93,7 +93,7 @@ pub fn Browser.back(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Process 
     true
 }
 
-pub fn Browser.forward(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+pub fn Browser.forward(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { webcontent.Error } {
     let idx = find_active_index(b)
     if idx == u64.MAX { return false }
     let next = b.tabs[idx].history_index + 1

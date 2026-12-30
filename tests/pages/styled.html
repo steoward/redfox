@@ -1,0 +1,107 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Redfox Styled Fixture</title>
+  <style>
+    html, body { margin: 0; }
+    body { background: #f4f1ea; color: #222222; font-size: 16px; }
+    h1 { color: #b03030; font-size: 28px; margin: 16px 20px 6px 20px; }
+    .sub { color: #555555; font-size: 14px; margin: 0 20px 12px 20px; }
+    #hero {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      margin: 0 20px 14px 20px;
+      padding: 16px;
+      width: 740px;
+      height: 96px;
+      background: #2b5876;
+      border: 2px solid #d8d0c0;
+    }
+    #hero-title { color: #ffffff; font-size: 20px; width: 380px; height: 30px; }
+    #hero-tag { color: #ffd200; font-size: 14px; width: 180px; height: 20px; }
+    #badge {
+      position: absolute;
+      left: 620px;
+      top: 18px;
+      width: 120px;
+      height: 30px;
+      padding: 6px;
+      background: #4e4376;
+      color: #ffffff;
+      font-size: 14px;
+      text-align: center;
+    }
+    #banner {
+      margin: 0 20px 16px 20px;
+      width: 740px;
+      height: 44px;
+      padding: 10px;
+      color: #222222;
+      font-size: 18px;
+    }
+    .card {
+      float: left;
+      width: 220px;
+      height: 92px;
+      margin: 0 0 14px 20px;
+      padding: 12px;
+      background: #ffffff;
+      border: 1px solid #cccccc;
+      font-size: 14px;
+    }
+    .clear { clear: both; }
+    #clipbox {
+      margin: 0 20px 14px 20px;
+      width: 380px;
+      height: 52px;
+      background: #e8e2d4;
+      border: 1px solid #b0a890;
+      padding: 6px;
+    }
+    #clipped { margin-left: 220px; width: 280px; height: 80px; background: #d06030; color: #ffffff; font-size: 14px; padding: 6px; }
+    table { margin: 0 20px 14px 20px; width: 740px; border: 2px solid #8a8270; }
+    th { background: #4e4376; color: #ffffff; font-size: 14px; padding: 6px; border: 1px solid #8a8270; }
+    td { background: #ffffff; color: #222222; font-size: 14px; padding: 6px; border: 1px solid #c0b8a8; }
+    #pic { margin: 0 20px 14px 20px; width: 560px; height: 72px; padding: 8px; background: #ffffff; border: 1px solid #cccccc; }
+    #pic-label { color: #333333; font-size: 14px; }
+    .footer { color: #666666; font-size: 12px; margin: 0 20px; }
+    code { color: #2e7d32; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <h1>Redfox Styled Fixture</h1>
+  <p class="sub">Flex row, floats, table, gradients, shadows, clipped overflow and a decoded PNG logo.</p>
+  <div id="hero" style="background: linear-gradient(to right, #2b5876, #4e4376); border-radius: 12px; box-shadow: 4px 4px 8px 0 #c8c0b0">
+    <div id="hero-title">Native CSS + Layout + Paint</div>
+    <div id="hero-tag">TLS + HTTP/1.1</div>
+    <img src="logo.png" width="48" height="48">
+  </div>
+  <div id="badge" style="z-index: 5; opacity: 0.9; border-radius: 8px; box-shadow: 2px 2px 4px 0 #333333">BADGE</div>
+  <div id="banner" style="background: linear-gradient(to right, #f7971e, #ffd200); border-radius: 10px; outline: 2px solid #4e4376; outline-offset: 3px">Gradient banner with outline and rounded corners</div>
+  <div class="card" style="border-radius: 8px; box-shadow: 2px 3px 6px 0 #bbb3a5">Card one floats left with a soft box shadow and rounded corners.</div>
+  <div class="card" style="border-radius: 8px; box-shadow: 2px 3px 6px 0 #bbb3a5">Card two sits beside it in the same float row.</div>
+  <div class="card" style="background-color: #fff6e0; border-radius: 8px; box-shadow: 2px 3px 6px 0 #bbb3a5">Card three is tinted and outlined.</div>
+  <div class="clear"></div>
+  <div id="clipbox" style="overflow: hidden; border-radius: 6px">
+    <div id="clipped">This orange box is wider than its overflow:hidden parent and gets clipped at the padding box.</div>
+  </div>
+  <table>
+    <thead>
+      <tr><th>Feature</th><th>Seam</th><th>Status</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Flexbox</td><td>layout</td><td>live</td></tr>
+      <tr><td>Shadows</td><td>paint</td><td>live</td></tr>
+      <tr><td>PNG decode</td><td>image</td><td>live</td></tr>
+    </tbody>
+  </table>
+  <div id="pic" style="border-radius: 8px; box-shadow: 1px 2px 4px 0 #ccc4b4">
+    <img src="logo.png" width="48" height="48">
+    <span id="pic-label"> Decoded logo.png via the image seam</span>
+  </div>
+  <p class="footer">Built with <code>redfox render</code> on Blood 0.0.25.</p>
+</body>
+</html>

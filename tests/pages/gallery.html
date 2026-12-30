@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Redfox Card Gallery</title>
+  <style>
+    html, body { margin: 0; }
+    body { background: #101820; color: #f2f2f2; font-size: 16px; }
+    h1 { color: #fbd14b; font-size: 26px; margin: 18px 24px 6px 24px; }
+    .tagline { color: #9fb3c8; font-size: 14px; margin: 0 24px 14px 24px; }
+    #row { display: flex; gap: 16px; margin: 0 24px 16px 24px; width: 752px; height: 150px; align-items: stretch; }
+    .tile { flex: 1; padding: 14px; background: #1b2733; border: 1px solid #2e4052; font-size: 14px; color: #dfe8f0; }
+    .tile-title { color: #fbd14b; font-size: 18px; height: 24px; }
+    #promo { margin: 0 24px 16px 24px; width: 752px; height: 56px; padding: 12px; color: #101820; font-size: 20px; }
+    #ribbon { position: absolute; right: 30px; top: 24px; width: 140px; height: 30px; padding: 4px; background: #e4572e; color: #ffffff; font-size: 14px; text-align: center; }
+    table { margin: 0 24px 16px 24px; width: 752px; border: 2px solid #2e4052; }
+    th { background: #2e4052; color: #fbd14b; font-size: 14px; padding: 6px; border: 1px solid #2e4052; }
+    td { background: #16212c; color: #dfe8f0; font-size: 14px; padding: 6px; border: 1px solid #2e4052; }
+    #logo-row { margin: 0 24px 12px 24px; width: 752px; height: 70px; padding: 10px; background: #1b2733; border: 1px solid #2e4052; }
+    #logo-caption { color: #9fb3c8; font-size: 14px; }
+    .foot { color: #7d8fa3; font-size: 12px; margin: 0 24px; }
+  </style>
+</head>
+<body>
+  <h1>Redfox Card Gallery</h1>
+  <p class="tagline">Flex tiles, absolute ribbon, gradient promo, table and PNG logo on a dark canvas.</p>
+  <div id="ribbon" style="z-index: 10; border-radius: 6px; box-shadow: 2px 2px 6px 0 #000000; opacity: 0.95">LIVE</div>
+  <div id="promo" style="background: linear-gradient(to right, #fbd14b, #e4572e); border-radius: 14px; outline: 2px solid #f2f2f2; outline-offset: 2px">Styled rendering pipeline</div>
+  <div id="row">
+    <div class="tile" style="border-radius: 10px; box-shadow: 3px 4px 8px 0 #000000">
+      <div class="tile-title">Flex</div>
+      Three equal tiles share the row via flex: 1 with a 16px gap.
+    </div>
+    <div class="tile" style="border-radius: 10px; box-shadow: 3px 4px 8px 0 #000000">
+      <div class="tile-title">Paint</div>
+      Rounded corners, box shadows, outlines and gradients.
+    </div>
+    <div class="tile" style="border-radius: 10px; box-shadow: 3px 4px 8px 0 #000000">
+      <div class="tile-title">Image</div>
+      PNG decoded by the image seam and blitted by paint.
+    </div>
+  </div>
+  <table>
+    <thead>
+      <tr><th>Stage</th><th>Owner</th><th>Result</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Parse</td><td>html + dom</td><td>ok</td></tr>
+      <tr><td>Cascade</td><td>css</td><td>ok</td></tr>
+      <tr><td>Layout</td><td>layout</td><td>ok</td></tr>
+      <tr><td>Paint</td><td>paint + gfx</td><td>ok</td></tr>
+    </tbody>
+  </table>
+  <div id="logo-row" style="border-radius: 10px; box-shadow: 2px 3px 6px 0 #000000">
+    <img src="logo.png" width="48" height="48">
+    <span id="logo-caption"> logo.png decoded from disk</span>
+  </div>
+  <p class="foot">Redfox Wave 3 integration fixture · Blood 0.0.25</p>
+</body>
+</html>

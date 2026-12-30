@@ -10,5 +10,8 @@ Package {
         Dep { name: "paint" },
         Dep { name: "js" },
         Dep { name: "gfx" },
+        Dep { name: "image" },
+        Dep { name: "textcodec" },
+        Dep { name: "url" },
     ]
 }

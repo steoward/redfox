@@ -15,7 +15,7 @@ pub struct FetchResult {
 }
 
 /// Client-side fetch: follows up to 5 redirects and returns the final response and URL.
-pub fn fetch(mut rs: requestserver.RequestServer, url_text: str) -> FetchResult needs { std.sys.Fs, std.sys.Process } fails { FetchError } {
+pub fn fetch(mut rs: requestserver.RequestServer, url_text: str) -> FetchResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { FetchError } {
     let _parsed = try { url.parse(url_text)? } catch { _ => fail .InvalidUrl { url: url_text.clone() } }
     let target = url_text.clone()
     let hops: u64 = 0

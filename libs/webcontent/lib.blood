@@ -35,15 +35,13 @@ pub fn Session.new(width: u64, height: u64) -> Session {
 
 /// Navigates the renderer to a URL: RequestServer fetch, charset decode, HTML parse,
 /// style/layout/paint, then hands the display list to the compositor.
-pub fn Session.navigate(mut s: Session, url_text: str, width: u64, height: u64) -> web.Page needs { std.sys.Fs, std.sys.Process } fails { Error } {
+pub fn Session.navigate(mut s: Session, url_text: str, width: u64, height: u64) -> web.Page needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let fetched = try { requests.fetch(mut s.rs, url_text)? } catch { requests.FetchError.InvalidUrl { url } => fail .Fetch { reason: "invalid url: $url" }, requests.FetchError.Network { reason } => fail .Fetch { reason }, requests.FetchError.TooManyRedirects => fail .Fetch { reason: "too many redirects" } }
     let resp = fetched.response.clone()
     let final_url = fetched.final_url.clone()
     if resp.status >= 400 { fail .Http { status: resp.status } }
     let content_type = resp.header("content-type") ?? "text/html; charset=utf-8"
-    let encoding = textcodec.sniff(content_type, resp.body.view_of())
-    let body_text = textcodec.decode(resp.body.view_of(), encoding)
-    let page = web.load_html(final_url, body_text, width, height)
+    let page = web.load_bytes(final_url, content_type, resp.body.clone(), width, height)
     s.width = width
     s.height = height
     s.compositor = compositor.Compositor.new(width, height)

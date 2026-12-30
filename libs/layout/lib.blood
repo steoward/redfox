@@ -890,6 +890,13 @@ fn compute_lstyle(sheet: css.StyleSheet, doc: dom.Document, node: u64) -> LStyle
             base.line_height = st.line_height
             base.white_space = st.white_space
             st = apply_lstyle_rules(sheet, doc, id, base)
+            let inline_text = doc.attribute(id, "style") ?? ""
+            if !inline_text.is_empty() {
+                let decls = css.parse_inline_style(inline_text)
+                for d in decls {
+                    apply_lstyle_decl(mut st, d.name, d.value)
+                }
+            }
         }
     }
     st
@@ -2113,7 +2120,10 @@ fn layout_block_children(doc: dom.Document, sheet: css.StyleSheet, node: u64, ls
         } else {
             border_y = cursor_y + collapse_margins(pending_margin, eff_top)
         }
-        if clear_y > border_y { border_y = clear_y }
+        if clear_y > border_y {
+            border_y = clear_y
+            through = false
+        }
         let bx = layout_block(doc, sheet, child, cl, cst, content_x, border_y, content_w, child_cb_h, WidthMode.Fill, 0, 0, abs_cb, icb, false, mut floats)
         if through {
             pending_margin = collapse_margins(collapse_margins(pending_margin, eff_top), eff_bottom)
@@ -2424,6 +2434,7 @@ fn align_offset(align: css.TextAlign, avail: i64, line_w: i64) -> i64 {
         .Left => 0,
         .Center => free / 2,
         .Right => free,
+        .Justify => 0,
     }
 }
 

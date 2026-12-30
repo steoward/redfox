@@ -1181,6 +1181,12 @@ struct RenderState {
     opacity_stack: Vec<OpacityFrame>,
     scroll_x: i64,
     scroll_y: i64,
+    font: Option<gfx.Font>,
+    text_active: bool,
+    text_pen_x: i64,
+    text_layout_x: i64,
+    text_layout_w: i64,
+    text_line_y: i64,
 }
 
 fn transform_mat(t: Transform) -> Mat2D {
@@ -1583,10 +1589,35 @@ fn draw_text_generic(mut target: gfx.Bitmap, st: RenderState, x: i64, y: i64, te
     }
 }
 
-fn draw_text_op(mut target: gfx.Bitmap, st: RenderState, x: i64, y: i64, text: str, color: core.Color, font_size: i64) {
+fn draw_text_op(mut target: gfx.Bitmap, mut st: RenderState, x: i64, y: i64, text: str, color: core.Color, font_size: i64) {
     if text.is_empty() || color.a == 0 { return }
     if st.transform.is_identity() && st.clips.is_empty() {
-        gfx.draw_text(mut target, x - st.scroll_x, y - st.scroll_y, text, color, font_size)
+        match st.font {
+            .Some(font) => {
+                let size = font_size.to_f64()
+                let layout_w = gfx.text_width(text, font_size)
+                let space_w = gfx.char_advance(font_size)
+                let real_w = gfx.measure_text(font, text, size)
+                let real_space = gfx.measure_text(font, " ", size).round().to_i64()
+                let dx: i64 = x - st.scroll_x
+                if st.text_active && y == st.text_line_y {
+                    if x == st.text_layout_x + st.text_layout_w + space_w {
+                        dx = st.text_pen_x + real_space
+                    } else if x == st.text_layout_x + st.text_layout_w {
+                        dx = st.text_pen_x
+                    }
+                }
+                gfx.draw_text_font(mut target, font, dx, y - st.scroll_y, text, color, size)
+                st.text_pen_x = dx + real_w.round().to_i64()
+                st.text_layout_x = x
+                st.text_layout_w = layout_w
+                st.text_line_y = y
+                st.text_active = true
+            },
+            .None => {
+                gfx.draw_text(mut target, x - st.scroll_x, y - st.scroll_y, text, color, font_size)
+            },
+        }
         return
     }
     draw_text_generic(mut target, st, x, y, text, color, font_size)
@@ -1662,6 +1693,30 @@ pub fn apply_ops(mut bitmap: gfx.Bitmap, list: DisplayList, scroll_y: i64) {
     apply_ops_xy(mut bitmap, list, 0, scroll_y)
 }
 
+/// Rasterizes a display list using a real TrueType font for text runs. Text boxes are
+/// placed at their layout positions with the font's ascent box at the box top; adjacent
+/// word boxes on the same line are joined with the real font's space advance so natural
+/// word spacing is preserved despite the bitmap-metric layout. Falls back to the built-in
+/// 5x7 font when no font is loaded (`rasterize`).
+pub fn rasterize_with_font(list: DisplayList, mut bitmap: gfx.Bitmap, font: gfx.Font) {
+    bitmap.clear(core.Color.white())
+    let st = RenderState {
+        transform: Transform.identity(),
+        transform_stack: [],
+        clips: [],
+        opacity_stack: [],
+        scroll_x: 0,
+        scroll_y: 0,
+        font: .Some(font.clone()),
+        text_active: false,
+        text_pen_x: 0,
+        text_layout_x: 0,
+        text_layout_w: 0,
+        text_line_y: 0,
+    }
+    apply_ops_state(mut bitmap, list, mut st)
+}
+
 /// Rasterizes a single layer with horizontal and vertical scroll offsets.
 pub fn apply_ops_xy(mut target: gfx.Bitmap, list: DisplayList, scroll_x: i64, scroll_y: i64) {
     let st = RenderState {
@@ -1671,12 +1726,22 @@ pub fn apply_ops_xy(mut target: gfx.Bitmap, list: DisplayList, scroll_x: i64, sc
         opacity_stack: [],
         scroll_x,
         scroll_y,
+        font: .None,
+        text_active: false,
+        text_pen_x: 0,
+        text_layout_x: 0,
+        text_layout_w: 0,
+        text_line_y: 0,
     }
+    apply_ops_state(mut target, list, mut st)
+}
+
+fn apply_ops_state(mut target: gfx.Bitmap, list: DisplayList, mut st: RenderState) {
     for op in list.ops {
         match op {
             .FillRect { rect, color } => draw_fill_rect(mut target, st, rect, color),
             .Border { rect, width, color } => draw_border(mut target, st, rect, width, color),
-            .Text { x, y, text, color, font_size } => draw_text_op(mut target, st, x, y, text, color, font_size),
+            .Text { x, y, text, color, font_size } => draw_text_op(mut target, mut st, x, y, text, color, font_size),
             .RoundedRect { rect, radius, color } => draw_rounded(mut target, st, rect, radius, color),
             .RoundedBorder { rect, radius, width, color } => draw_rounded_border(mut target, st, rect, radius, width, color),
             .LinearGradient { rect, radius, from, to, horizontal } => draw_gradient(mut target, st, rect, radius, from, to, horizontal),

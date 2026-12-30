@@ -4,16 +4,16 @@ Package {
     entry: "redfox.main"
     deps: [
         Dep { name: "core" },
-        Dep { name: "shell" },
+        Dep { name: "shell", caps: [.Fs, .Net, .Clock, .Random] },
         Dep { name: "dom" },
         Dep { name: "gfx" },
         Dep { name: "js" },
         Dep { name: "layout" },
-        Dep { name: "net.http" },
+        Dep { name: "net.http", caps: [.Fs, .Net, .Clock, .Random] },
         Dep { name: "paint" },
-        Dep { name: "requestserver" },
+        Dep { name: "requestserver", caps: [.Fs, .Net, .Clock, .Random] },
         Dep { name: "sandbox" },
         Dep { name: "web" },
-        Dep { name: "webcontent" },
+        Dep { name: "webcontent", caps: [.Fs, .Net, .Clock, .Random] },
     ]
 }

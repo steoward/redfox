@@ -1,5 +1,5 @@
 Package {
     name: "requests"
     version: "0.1.0"
-    deps: [Dep { name: "core" }, Dep { name: "net.http" }, Dep { name: "url" }, Dep { name: "requestserver" }]
+    deps: [Dep { name: "core" }, Dep { name: "net.http", caps: [.Fs, .Net, .Clock, .Random] }, Dep { name: "url" }, Dep { name: "requestserver", caps: [.Fs, .Net, .Clock, .Random] }]
 }

@@ -4,14 +4,14 @@ Package {
     deps: [
         Dep { name: "core" },
         Dep { name: "web" },
-        Dep { name: "requests" },
-        Dep { name: "requestserver" },
+        Dep { name: "requests", caps: [.Fs, .Net, .Clock, .Random] },
+        Dep { name: "requestserver", caps: [.Fs, .Net, .Clock, .Random] },
         Dep { name: "storage" },
         Dep { name: "imagedecoder" },
         Dep { name: "compositor" },
         Dep { name: "gfx" },
         Dep { name: "textcodec" },
         Dep { name: "dom" },
-        Dep { name: "net.http" },
+        Dep { name: "net.http", caps: [.Fs, .Net, .Clock, .Random] },
     ]
 }

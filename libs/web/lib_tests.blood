@@ -28,3 +28,35 @@ test "run_script and relayout after dom mutation" {
     assert layout.count_text_boxes(page.root) == 2
     assert layout.count_boxes(page.root) >= before
 }
+
+test "collect_styles flattens matching media rules and css computes inline styles" {
+    let src = "<html><head><style>@media (min-width: 1px) { p { color: #ff0000; } } @media print { p { color: #00ff00; } }</style></head><body><p style=\"font-size: 20px\">x</p></body></html>"
+    let page = load_html("about:test", src, 100, 100)
+    assert page.sheet.rules.len() == 1
+    let pid = page.document.find_by_tag("p")[0]
+    let st = computed_style(page.document, page.sheet, pid)
+    assert st.color == core.Color.rgb(255, 0, 0)
+    assert st.font_size == 20
+}
+
+test "inline paint styles produce shadows rounds clips and png output" {
+    let src = "<html><body style=\"background: #ffffff\"><div id=\"box\" style=\"width: 80px; height: 40px; background: #224466; border-radius: 8px; box-shadow: 2px 2px 4px 0 #000000; overflow: hidden\"></div></body></html>"
+    let page = load_html("about:test", src, 200, 100)
+    let desc = paint.describe(page.display_list)
+    assert desc.contains("shadow #000000")
+    assert desc.contains("round-fill #224466")
+    assert desc.contains("clip-push")
+    let png = render_page_png(page)
+    assert png.len() > 8
+    assert png[0] == 0x89 && png[1] == 0x50 && png[2] == 0x4E && png[3] == 0x47
+}
+
+test "decodes data url png into image assets and emits an image op" {
+    provide { std.sys.Host } {
+        let src = "<html><body><img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==\" width=\"1\" height=\"1\"></body></html>"
+        let page = load_html_with_resources("about:test", src, 50, 50)
+        assert page.assets.len() == 1
+        let desc = paint.describe(page.display_list)
+        assert desc.contains("image ")
+    }
+}

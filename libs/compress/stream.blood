@@ -1,0 +1,381 @@
+namespace compress
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    Detect,
+    GzipHeader,
+    ZlibHeader,
+    Inflate,
+    ZlibTrailer,
+    GzipTrailer,
+    GzipMemberEnd,
+    ZstdBuffer,
+    BrotliBuffer,
+    Done,
+}
+
+priv enum HeaderResult {
+    NeedMore,
+    Ok { len: u64, crc_ok: bool },
+    Bad { what: str },
+    Unsupported { what: str },
+}
+
+/// Streaming decompressor with a hard output cap (decompression-bomb guard).
+///
+/// Feed compressed bytes with `push` (returns newly decoded bytes) and call `finish` once
+/// the stream ends (returns any remaining bytes and verifies checksums/trailers). Formats:
+/// raw DEFLATE (RFC 1951), zlib (RFC 1950), gzip (RFC 1952, concatenated members allowed),
+/// zstd (RFC 8878, buffered until `finish`), and `Auto` which sniffs gzip/zstd magic,
+/// then the zlib header, and otherwise assumes raw DEFLATE.
+///
+/// For raw and zlib streams, bytes after the end of the stream are ignored; for gzip,
+/// trailing bytes that are not another member are `Malformed`. Output beyond `max_output`
+/// fails with `OutputTooLarge`.
+pub struct Decompressor {
+    priv format: Format,
+    priv mode: Format,
+    priv stage: Stage,
+    priv inf: Inflater,
+    priv max_output: u64,
+    priv zlib_adler: u32,
+    priv gzip_crc: u32,
+    priv gzip_isize: u64,
+    priv trailer: [u8; 8],
+    priv trailer_len: u32,
+    priv buffer: Vec<u8>,
+}
+
+/// Auto-detecting decompressor with the default 64 MiB output cap.
+pub fn Decompressor.new() -> Decompressor {
+    Decompressor.with_limit(Format.Auto, DEFAULT_MAX_OUTPUT)
+}
+
+/// Decompressor for an explicit format with the default 64 MiB output cap.
+pub fn Decompressor.with_format(format: Format) -> Decompressor {
+    Decompressor.with_limit(format, DEFAULT_MAX_OUTPUT)
+}
+
+/// Decompressor for `format` that fails with `OutputTooLarge` past `max_output` bytes.
+pub fn Decompressor.with_limit(format: Format, max_output: u64) -> Decompressor {
+    let stage: Stage = if format == Format.Raw {
+        .Inflate
+    } else if format == Format.Zlib {
+        .ZlibHeader
+    } else if format == Format.Gzip {
+        .GzipHeader
+    } else if format == Format.Zstd {
+        .ZstdBuffer
+    } else if format == Format.Brotli {
+        .BrotliBuffer
+    } else {
+        .Detect
+    }
+    Decompressor {
+        format,
+        mode: format,
+        stage,
+        inf: inflater_new(max_output),
+        max_output,
+        zlib_adler: 1,
+        gzip_crc: 0,
+        gzip_isize: 0,
+        trailer: [0; 8],
+        trailer_len: 0,
+        buffer: Vec.new<u8>(),
+    }
+}
+
+/// True once the stream has ended cleanly (or for raw/zlib, at end of the last block).
+pub fn Decompressor.is_finished(d: Decompressor) -> bool {
+    d.stage == .Done
+}
+
+/// Total decoded bytes produced so far (across all `push`/`finish` calls).
+pub fn Decompressor.total_out(d: Decompressor) -> u64 {
+    d.inf.total_out
+}
+
+/// The configured output cap in bytes.
+pub fn Decompressor.max_output(d: Decompressor) -> u64 {
+    d.max_output
+}
+
+/// The active format (`Format.Auto` until auto-detection resolves).
+pub fn Decompressor.format(d: Decompressor) -> Format {
+    d.mode
+}
+
+/// Appends `chunk` to the compressed input and decodes as much as possible, returning the
+/// newly decoded bytes.
+pub fn Decompressor.push(mut d: Decompressor, chunk: [u8]) -> Vec<u8> fails { Error } {
+    if d.stage == .Done { return Vec.new<u8>() }
+    if d.stage is .ZstdBuffer | .BrotliBuffer {
+        d.buffer.push_bytes(chunk)
+        return d.drive(false)?
+    }
+    if d.inf.br.pos > 65536 {
+        let p = d.inf.br.pos
+        d.inf.br.input.consume(p)
+        d.inf.br.pos = 0
+    }
+    d.inf.br.input.push_bytes(chunk)
+    d.drive(false)?
+}
+
+/// Signals end of input: returns any remaining decoded bytes and verifies the trailer
+/// (Adler-32 for zlib, CRC-32 + ISIZE for gzip). A stream that ended early fails `Truncated`.
+pub fn Decompressor.finish(mut d: Decompressor) -> Vec<u8> fails { Error } {
+    if d.stage == .Done { return Vec.new<u8>() }
+    d.drive(true)?
+}
+
+priv fn Decompressor.absorb(mut d: Decompressor, data: [u8]) {
+    if d.mode == Format.Gzip {
+        d.gzip_crc = crc32_update(d.gzip_crc, data)
+        d.gzip_isize = (d.gzip_isize + data.len()) & 0xFFFFFFFF
+    } else if d.mode == Format.Zlib {
+        d.zlib_adler = adler32_update(d.zlib_adler, data)
+    }
+}
+
+/// Sniffs the format from the buffered input; `.None` waits for more bytes.
+priv fn Decompressor.detect(d: Decompressor) -> Option<Format> {
+    let pos = d.inf.br.pos
+    let len = d.inf.br.input.len()
+    let avail = len - pos
+    if avail == 0 {
+        if d.inf.eof { return .Some(Format.Raw) }
+        return .None
+    }
+    let b0 = d.inf.br.input[pos]
+    if b0 == 0x1F {
+        if avail < 2 {
+            if !d.inf.eof { return .None }
+            return .Some(Format.Raw)
+        }
+        if d.inf.br.input[pos + 1] == 0x8B { return .Some(Format.Gzip) }
+    }
+    if b0 == 0x28 {
+        if avail < 4 {
+            if !d.inf.eof { return .None }
+        } else if d.inf.br.input[pos + 1] == 0xB5 && d.inf.br.input[pos + 2] == 0x2F && d.inf.br.input[pos + 3] == 0xFD {
+            return .Some(Format.Zstd)
+        }
+    }
+    if avail < 2 {
+        if d.inf.eof { return .Some(Format.Raw) }
+        return .None
+    }
+    let cmf = b0
+    let flg = d.inf.br.input[pos + 1]
+    if (cmf & 0x0F) == 8 && (cmf >> 4) <= 7 && ((cmf.to_u32() * 256 + flg.to_u32()) % 31) == 0 {
+        return .Some(Format.Zlib)
+    }
+    .Some(Format.Raw)
+}
+
+/// Parses one gzip header starting at `start` (RFC 1952 §2.3). Returns the total header
+/// length (including the optional CRC16) and whether the FHCRC check passed.
+priv fn parse_gzip_header(input: [u8], start: u64) -> HeaderResult {
+    let total = input.len()
+    if start + 2 > total { return .NeedMore }
+    if input[start] != 0x1F || input[start + 1] != 0x8B { return .Bad { what: "gzip magic" } }
+    if start + 10 > total { return .NeedMore }
+    if input[start + 2] != 8 { return .Unsupported { what: "gzip compression method" } }
+    let flg = input[start + 3]
+    if (flg & 0xE0) != 0 { return .Bad { what: "gzip reserved flags" } }
+    let pos: u64 = start + 10
+    if (flg & 4) != 0 {
+        if pos + 2 > total { return .NeedMore }
+        let xlen = input[pos].to_u64() | (input[pos + 1].to_u64() << 8)
+        pos += 2
+        if pos + xlen > total { return .NeedMore }
+        pos += xlen
+    }
+    if (flg & 8) != 0 {
+        let found = false
+        while pos < total {
+            if input[pos] == 0 {
+                pos += 1
+                found = true
+                break
+            }
+            pos += 1
+        }
+        if !found { return .NeedMore }
+    }
+    if (flg & 16) != 0 {
+        let found = false
+        while pos < total {
+            if input[pos] == 0 {
+                pos += 1
+                found = true
+                break
+            }
+            pos += 1
+        }
+        if !found { return .NeedMore }
+    }
+    if (flg & 2) != 0 {
+        if pos + 2 > total { return .NeedMore }
+        let expected = input[pos].to_u32() | (input[pos + 1].to_u32() << 8)
+        let actual = crc32(input[start..pos]) & 0xFFFF
+        return .Ok { len: pos + 2 - start, crc_ok: actual == expected }
+    }
+    .Ok { len: pos - start, crc_ok: true }
+}
+
+/// Runs wrapper + inflater states until output is exhausted or input is needed.
+priv fn Decompressor.drive(mut d: Decompressor, eof: bool) -> Vec<u8> fails { Error } {
+    let result: Vec<u8> = Vec.new<u8>()
+    d.inf.eof = eof
+    while true {
+        let st = d.stage
+        match st {
+            .Detect => {
+                let resolved = d.detect()
+                match resolved {
+                    .None => {
+                        if eof { fail .Truncated { what: "compressed stream" } }
+                        return result
+                    },
+                    .Some(fmt) => {
+                        d.mode = fmt
+                        inflater_reset(mut d.inf)
+                        if fmt == Format.Gzip {
+                            d.stage = .GzipHeader
+                        } else if fmt == Format.Zlib {
+                            d.stage = .ZlibHeader
+                        } else if fmt == Format.Zstd {
+                            d.stage = .ZstdBuffer
+                        } else {
+                            d.stage = .Inflate
+                        }
+                    },
+                }
+            },
+            .GzipHeader => {
+                let hdr = parse_gzip_header(d.inf.br.input, d.inf.br.pos)
+                match hdr {
+                    .NeedMore => {
+                        if eof { fail .Truncated { what: "gzip header" } }
+                        return result
+                    },
+                    .Bad { what } => fail .Malformed { what },
+                    .Unsupported { what } => fail .Unsupported { what },
+                    .Ok { len, crc_ok } => {
+                        if !crc_ok { fail .ChecksumMismatch { what: "gzip header crc16" } }
+                        d.inf.br.pos += len
+                        d.inf.br.bit = 0
+                        d.gzip_crc = 0
+                        d.gzip_isize = 0
+                        inflater_reset(mut d.inf)
+                        d.stage = .Inflate
+                    },
+                }
+            },
+            .ZlibHeader => {
+                let avail = d.inf.br.input.len() - d.inf.br.pos
+                if avail < 2 {
+                    if eof { fail .Truncated { what: "zlib header" } }
+                    return result
+                }
+                let cmf = d.inf.br.input[d.inf.br.pos]
+                let flg = d.inf.br.input[d.inf.br.pos + 1]
+                if (cmf & 0x0F) != 8 { fail .Unsupported { what: "zlib compression method" } }
+                if (cmf >> 4) > 7 { fail .Malformed { what: "zlib window size" } }
+                if ((cmf.to_u32() * 256 + flg.to_u32()) % 31) != 0 { fail .Malformed { what: "zlib header check" } }
+                if (flg & 0x20) != 0 { fail .Unsupported { what: "zlib preset dictionary" } }
+                d.inf.br.pos += 2
+                d.inf.br.bit = 0
+                d.zlib_adler = 1
+                inflater_reset(mut d.inf)
+                d.stage = .Inflate
+            },
+            .Inflate => {
+                let step = inflater_run(mut d.inf)?
+                let fresh = std.mem.take(mut d.inf.out)
+                if fresh.len() > 0 {
+                    d.absorb(fresh)
+                    result.push_bytes(fresh)
+                }
+                if step == .StreamDone {
+                    if d.mode == Format.Raw {
+                        d.stage = .Done
+                    } else if d.mode == Format.Zlib {
+                        d.trailer_len = 0
+                        d.stage = .ZlibTrailer
+                    } else {
+                        d.trailer_len = 0
+                        d.stage = .GzipTrailer
+                    }
+                } else {
+                    if eof { fail .Truncated { what: "deflate stream" } }
+                    return result
+                }
+            },
+            .ZlibTrailer => {
+                while d.trailer_len < 4 {
+                    let b = match bit_read_byte(mut d.inf.br, eof)? {
+                        .Some(v) => v,
+                        .None => return result,
+                    }
+                    d.trailer[d.trailer_len.to_u64()] = b
+                    d.trailer_len += 1
+                }
+                let expected = (d.trailer[0].to_u32() << 24) | (d.trailer[1].to_u32() << 16) | (d.trailer[2].to_u32() << 8) | d.trailer[3].to_u32()
+                if expected != d.zlib_adler { fail .ChecksumMismatch { what: "adler32" } }
+                d.stage = .Done
+            },
+            .GzipTrailer => {
+                while d.trailer_len < 8 {
+                    let b = match bit_read_byte(mut d.inf.br, eof)? {
+                        .Some(v) => v,
+                        .None => return result,
+                    }
+                    d.trailer[d.trailer_len.to_u64()] = b
+                    d.trailer_len += 1
+                }
+                let crc = d.trailer[0].to_u32() | (d.trailer[1].to_u32() << 8) | (d.trailer[2].to_u32() << 16) | (d.trailer[3].to_u32() << 24)
+                let isize_lo = d.trailer[4].to_u64() | (d.trailer[5].to_u64() << 8) | (d.trailer[6].to_u64() << 16) | (d.trailer[7].to_u64() << 24)
+                if crc != d.gzip_crc { fail .ChecksumMismatch { what: "crc32" } }
+                if isize_lo != (d.gzip_isize & 0xFFFFFFFF) { fail .ChecksumMismatch { what: "gzip isize" } }
+                d.stage = .GzipMemberEnd
+            },
+            .GzipMemberEnd => {
+                if d.inf.br.pos < d.inf.br.input.len() {
+                    d.inf.br.bit = 0
+                    d.stage = .GzipHeader
+                } else if eof {
+                    d.stage = .Done
+                } else {
+                    return result
+                }
+            },
+            .ZstdBuffer | .BrotliBuffer => {
+                let rest = d.inf.br.input.len() - d.inf.br.pos
+                if rest > 0 {
+                    let tail = d.inf.br.input.slice(d.inf.br.pos, d.inf.br.input.len())
+                    d.buffer.push_bytes(tail)
+                    d.inf.br.input.clear()
+                    d.inf.br.pos = 0
+                    d.inf.br.bit = 0
+                }
+                if !eof { return result }
+                let raw = std.mem.take(mut d.buffer)
+                let out = if d.mode == Format.Zstd {
+                    zstd_decompress_with_limit(raw, d.max_output)?
+                } else {
+                    brotli_decompress_with_limit(raw, d.max_output)?
+                }
+                d.stage = .Done
+                result.push_bytes(out)
+            },
+            .Done => {
+                return result
+            },
+        }
+    }
+    result
+}

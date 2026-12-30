@@ -1,0 +1,290 @@
+namespace compress
+
+/// LSB-first bit writer for DEFLATE output. Data elements are written LSB-first; Huffman
+/// codes are bit-reversed by `write_huff` so their MSB reaches the stream first.
+priv struct BitWriter {
+    out: Vec<u8>,
+    buf: u64,
+    count: u32,
+}
+
+priv fn BitWriter.new() -> BitWriter {
+    BitWriter { out: Vec.new<u8>(), buf: 0, count: 0 }
+}
+
+priv fn BitWriter.write_bits(mut w: BitWriter, value: u32, n: u32) {
+    if n == 0 { return }
+    let masked = value & ((1u32 << n) - 1)
+    w.buf |= masked.to_u64() << w.count.to_u64()
+    w.count += n
+    while w.count >= 8 {
+        w.out.push((w.buf & 0xFF).to_u8())
+        w.buf = w.buf >> 8
+        w.count -= 8
+    }
+}
+
+/// Pads with zero bits to the next byte boundary.
+priv fn BitWriter.align(mut w: BitWriter) {
+    if w.count > 0 {
+        w.out.push((w.buf & 0xFF).to_u8())
+        w.buf = 0
+        w.count = 0
+    }
+}
+
+priv fn reverse_bits(code: u32, len: u32) -> u32 {
+    let v = code
+    let r: u32 = 0
+    let i: u32 = 0
+    while i < len {
+        r = (r << 1) | (v & 1)
+        v = v >> 1
+        i += 1
+    }
+    r
+}
+
+priv fn write_huff(mut w: BitWriter, code: u32, len: u32) {
+    w.write_bits(reverse_bits(code, len), len)
+}
+
+/// Emits a fixed-Huffman literal/length symbol (RFC 1951 §3.2.6).
+priv fn write_fixed_symbol(mut w: BitWriter, sym: u32) {
+    if sym <= 143 {
+        write_huff(mut w, 0x30 + sym, 8)
+    } else if sym <= 255 {
+        write_huff(mut w, 0x190 + (sym - 144), 9)
+    } else if sym <= 279 {
+        write_huff(mut w, sym - 256, 7)
+    } else {
+        write_huff(mut w, 0xC0 + (sym - 280), 8)
+    }
+}
+
+priv fn hash3(data: [u8], pos: u64) -> u64 {
+    ((data[pos].to_u64() << 10) ^ (data[pos + 1].to_u64() << 5) ^ data[pos + 2].to_u64()) & 32767
+}
+
+/// Greedy LZ77 match search over the hash chain for `pos` (requires `pos + 2 < len`).
+/// Returns `(length, distance)`; `length` is 0 when no match of 3+ bytes exists.
+priv fn find_match(data: [u8], pos: u64, head: Vec<i64>, prev: Vec<i64>, max_chain: u64) -> (u64, u64) {
+    let n = data.len()
+    let max_len: u64 = if n - pos < 258 { n - pos } else { 258 }
+    let h = hash3(data, pos)
+    let cand: i64 = head[h]
+    let chain: u64 = 0
+    let best_len: u64 = 0
+    let best_dist: u64 = 0
+    while cand >= 0 && chain < max_chain {
+        let c = cand.to_u64()
+        if c >= pos { break }
+        let dist = pos - c
+        if dist > WINDOW { break }
+        if best_len < max_len && data[c + best_len] == data[pos + best_len] {
+            let l: u64 = 0
+            while l < max_len && data[c + l] == data[pos + l] {
+                l += 1
+            }
+            if l > best_len {
+                best_len = l
+                best_dist = dist
+                if best_len >= 128 { break }
+            }
+        }
+        let next = prev[c & WINDOW_MASK]
+        if next < 0 || next >= cand { break }
+        cand = next
+        chain += 1
+    }
+    (best_len, best_dist)
+}
+
+/// Writes a length/distance pair using fixed Huffman codes (5-bit distance codes).
+priv fn emit_match(mut w: BitWriter, len: u64, dist: u64) {
+    let li: u64 = 0
+    while li < 28 && len >= LENGTH_BASE[li + 1].to_u64() {
+        li += 1
+    }
+    write_fixed_symbol(mut w, (257 + li).to_u32())
+    let leb = LENGTH_EXTRA[li].to_u32()
+    if leb > 0 {
+        w.write_bits((len - LENGTH_BASE[li].to_u64()).to_u32(), leb)
+    }
+    let di: u64 = 0
+    while di < 29 && dist >= DIST_BASE[di + 1].to_u64() {
+        di += 1
+    }
+    write_huff(mut w, di.to_u32(), 5)
+    let deb = DIST_EXTRA[di].to_u32()
+    if deb > 0 {
+        w.write_bits((dist - DIST_BASE[di].to_u64()).to_u32(), deb)
+    }
+}
+
+priv fn write_stored_blocks(mut w: BitWriter, data: [u8]) {
+    let n = data.len()
+    if n == 0 {
+        w.write_bits(1, 1)
+        w.write_bits(0, 2)
+        w.align()
+        w.out.push(0)
+        w.out.push(0)
+        w.out.push(0xFF)
+        w.out.push(0xFF)
+        return
+    }
+    let at: u64 = 0
+    while at < n {
+        let remain = n - at
+        let chunk: u64 = if remain > 65535 { 65535 } else { remain }
+        let last = at + chunk >= n
+        w.write_bits(if last { 1 } else { 0 }, 1)
+        w.write_bits(0, 2)
+        w.align()
+        w.out.push((chunk & 0xFF).to_u8())
+        w.out.push(((chunk >> 8) & 0xFF).to_u8())
+        let nlen = chunk ^ 0xFFFF
+        w.out.push((nlen & 0xFF).to_u8())
+        w.out.push(((nlen >> 8) & 0xFF).to_u8())
+        let i: u64 = 0
+        while i < chunk {
+            w.out.push(data[at + i])
+            i += 1
+        }
+        at += chunk
+    }
+}
+
+/// Raw DEFLATE compression (RFC 1951), default level 6.
+///
+/// Level 0 emits stored blocks; levels 1..9 emit a single fixed-Huffman block with greedy
+/// LZ77 matching (hash chains; the level selects the chain budget). The output inflates
+/// with any RFC 1951 decoder.
+pub fn deflate(data: [u8]) -> Vec<u8> {
+    deflate_level(data, 6)
+}
+
+/// Raw DEFLATE compression at `level` (0 stored, 1..9 fixed Huffman + LZ77; >9 clamps to 9).
+pub fn deflate_level(data: [u8], level: u8) -> Vec<u8> {
+    let lvl: u8 = if level > 9 { 9 } else { level }
+    let w = BitWriter.new()
+    if lvl == 0 {
+        write_stored_blocks(mut w, data)
+        return std.mem.take(mut w.out)
+    }
+    w.write_bits(1, 1)
+    w.write_bits(1, 2)
+    let n = data.len()
+    let max_chain: u64 = if lvl <= 1 {
+        4
+    } else if lvl <= 3 {
+        16
+    } else if lvl <= 6 {
+        48
+    } else {
+        128
+    }
+    let head = Vec.filled<i64>(32768, -1i64)
+    let prev = Vec.filled<i64>(32768, -1i64)
+    let pos: u64 = 0
+    while pos < n {
+        if pos + 2 >= n {
+            while pos < n {
+                write_fixed_symbol(mut w, data[pos].to_u32())
+                pos += 1
+            }
+            break
+        }
+        let (best_len, best_dist) = find_match(data, pos, head, prev, max_chain)
+        let h = hash3(data, pos)
+        prev[pos & WINDOW_MASK] = head[h]
+        head[h] = pos.to_i64()
+        if best_len >= 3 {
+            emit_match(mut w, best_len, best_dist)
+            let k: u64 = 1
+            while k < best_len && pos + k + 2 < n {
+                let p2 = pos + k
+                let h2 = hash3(data, p2)
+                prev[p2 & WINDOW_MASK] = head[h2]
+                head[h2] = p2.to_i64()
+                k += 1
+            }
+            pos += best_len
+        } else {
+            write_fixed_symbol(mut w, data[pos].to_u32())
+            pos += 1
+        }
+    }
+    write_fixed_symbol(mut w, 256)
+    w.align()
+    std.mem.take(mut w.out)
+}
+
+/// zlib-wrapped DEFLATE compression (RFC 1950), default level 6, with Adler-32 trailer.
+pub fn zlib_compress(data: [u8]) -> Vec<u8> {
+    zlib_compress_level(data, 6)
+}
+
+pub fn zlib_compress_level(data: [u8], level: u8) -> Vec<u8> {
+    let lvl: u8 = if level > 9 { 9 } else { level }
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len() + 32)
+    let cmf: u32 = 0x78
+    let flevel: u32 = if lvl <= 1 {
+        0
+    } else if lvl <= 5 {
+        1
+    } else if lvl == 6 {
+        2
+    } else {
+        3
+    }
+    let flg_base: u32 = flevel << 6
+    let rem: u32 = (cmf * 256 + flg_base) % 31
+    let flg: u32 = if rem == 0 { flg_base } else { flg_base + (31 - rem) }
+    out.push(cmf.to_u8())
+    out.push(flg.to_u8())
+    let body = deflate_level(data, lvl)
+    out.push_bytes(body)
+    let ad = adler32(data)
+    out.push(((ad >> 24) & 0xFF).to_u8())
+    out.push(((ad >> 16) & 0xFF).to_u8())
+    out.push(((ad >> 8) & 0xFF).to_u8())
+    out.push((ad & 0xFF).to_u8())
+    out
+}
+
+/// gzip compression (RFC 1952), default level 6, with CRC-32/ISIZE trailer. The header
+/// uses MTIME=0 and OS=3 (Unix), so output is deterministic.
+pub fn gzip_compress(data: [u8]) -> Vec<u8> {
+    gzip_compress_level(data, 6)
+}
+
+pub fn gzip_compress_level(data: [u8], level: u8) -> Vec<u8> {
+    let lvl: u8 = if level > 9 { 9 } else { level }
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len() + 32)
+    out.push(0x1F)
+    out.push(0x8B)
+    out.push(8)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    let xfl: u8 = if lvl >= 9 { 2 } else if lvl == 1 { 4 } else { 0 }
+    out.push(xfl)
+    out.push(3)
+    let body = deflate_level(data, lvl)
+    out.push_bytes(body)
+    let crc = crc32(data)
+    out.push((crc & 0xFF).to_u8())
+    out.push(((crc >> 8) & 0xFF).to_u8())
+    out.push(((crc >> 16) & 0xFF).to_u8())
+    out.push(((crc >> 24) & 0xFF).to_u8())
+    let isize = data.len() & 0xFFFFFFFF
+    out.push((isize & 0xFF).to_u8())
+    out.push(((isize >> 8) & 0xFF).to_u8())
+    out.push(((isize >> 16) & 0xFF).to_u8())
+    out.push(((isize >> 24) & 0xFF).to_u8())
+    out
+}

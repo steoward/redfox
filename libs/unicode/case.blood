@@ -1,0 +1,138 @@
+namespace unicode
+
+// Full and simple case mapping, full and simple case folding, from Unicode 15.1.0
+// SpecialCasing.txt, CaseFolding.txt and UnicodeData.txt.
+
+priv fn simple_map(cp: u32, from: [u32], to: [u32]) -> u32 {
+    let i = lookup_u32(from, cp)
+    if i < 0 { cp } else { to[i.to_u64()] }
+}
+
+/// Simple (single-scalar) uppercase mapping of `cp` (UnicodeData.txt field 12).
+pub fn to_upper_char(cp: u32) -> u32 {
+    simple_map(cp, SIMPLE_UPPER_FROM, SIMPLE_UPPER_TO)
+}
+
+/// Simple (single-scalar) lowercase mapping of `cp` (UnicodeData.txt field 13).
+pub fn to_lower_char(cp: u32) -> u32 {
+    simple_map(cp, SIMPLE_LOWER_FROM, SIMPLE_LOWER_TO)
+}
+
+/// Simple (single-scalar) titlecase mapping of `cp` (UnicodeData.txt field 14,
+/// defaulting to field 12 as UAX #44 specifies).
+pub fn to_title_char(cp: u32) -> u32 {
+    simple_map(cp, SIMPLE_TITLE_FROM, SIMPLE_TITLE_TO)
+}
+
+/// Simple (C + S) case folding of one scalar (CaseFolding.txt).
+pub fn case_fold_char(cp: u32) -> u32 {
+    simple_map(cp, FOLD_SIMPLE_FROM, FOLD_SIMPLE_TO)
+}
+
+priv fn emit_full(mut out: std.bytes.Bytes, cp: u32, cps: [u32], offs: [u32], data: [u32]) -> bool {
+    let i = lookup_u32(cps, cp)
+    if i < 0 { return false }
+    let k = i.to_u64()
+    let a = offs[k]
+    let b = offs[k + 1]
+    for j in a..b {
+        encode_codepoint(mut out, data[j])
+    }
+    true
+}
+
+priv fn is_final_sigma(cps: [u32], i: u64) -> bool {
+    let j = i
+    let before = false
+    while j > 0 {
+        j -= 1
+        let c = cps[j]
+        if is_case_ignorable(c) { continue }
+        before = is_cased(c)
+        break
+    }
+    if !before { return false }
+    let k: u64 = i + 1
+    let n = cps.len()
+    while k < n {
+        let c = cps[k]
+        if is_case_ignorable(c) { k += 1; continue }
+        if is_cased(c) { return false }
+        return true
+    }
+    true
+}
+
+/// Full Unicode lowercase mapping (`toLowercase` in UAX #44 / Unicode §3.13).
+/// Applies SpecialCasing.txt unconditional mappings (e.g. U+0130 -> `i` + U+0307)
+/// and the Final_Sigma context rule for U+03A3; locale-tailored mappings (Turkic,
+/// Lithuanian) are not applied.
+pub fn to_lower(s: str) -> str {
+    let cps = codepoints(s)
+    let out = std.bytes.Bytes.new()
+    let n = cps.len()
+    for i in 0..n {
+        let cp = cps[i]
+        if cp == 0x3A3 {
+            if is_final_sigma(cps, i) {
+                encode_codepoint(mut out, 0x3C2)
+            } else {
+                encode_codepoint(mut out, 0x3C3)
+            }
+        } else if !emit_full(mut out, cp, FULL_LOWER_CP, FULL_LOWER_OFF, FULL_LOWER_DATA) {
+            encode_codepoint(mut out, to_lower_char(cp))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Full Unicode uppercase mapping (`toUppercase` in Unicode §3.13), including
+/// multi-scalar expansions such as U+00DF -> `SS` and U+FB03 -> `FFI`.
+pub fn to_upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for cp: u32 in s.chars() {
+        if !emit_full(mut out, cp, FULL_UPPER_CP, FULL_UPPER_OFF, FULL_UPPER_DATA) {
+            encode_codepoint(mut out, to_upper_char(cp))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Full Unicode titlecase mapping (`toTitlecase` in Unicode §3.13): applies the
+/// titlecase mapping to each scalar (e.g. U+00DF -> `Ss`, U+FB03 -> `Ffi`).
+/// Word segmentation / locale-specific titlecasing is the caller's job.
+pub fn to_title(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for cp: u32 in s.chars() {
+        if !emit_full(mut out, cp, FULL_TITLE_CP, FULL_TITLE_OFF, FULL_TITLE_DATA) {
+            encode_codepoint(mut out, to_title_char(cp))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Full Unicode case folding (CaseFolding.txt statuses C + F): `ß` -> `ss`,
+/// `ẞ` -> `ss`, `İ` -> `i` + U+0307, `ſ` -> `s`, `ς` -> `σ`.
+pub fn case_fold(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for cp: u32 in s.chars() {
+        if !emit_full(mut out, cp, FOLD_FULL_CP, FOLD_FULL_OFF, FOLD_FULL_DATA) {
+            encode_codepoint(mut out, cp)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Simple Unicode case folding (CaseFolding.txt statuses C + S), one scalar to one scalar.
+pub fn case_fold_simple(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for cp: u32 in s.chars() {
+        encode_codepoint(mut out, case_fold_char(cp))
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether `a` and `b` are equal under full Unicode case folding.
+pub fn eq_fold(a: str, b: str) -> bool {
+    case_fold(a) == case_fold(b)
+}

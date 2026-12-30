@@ -1,0 +1,154 @@
+namespace unicode
+
+// Unicode Normalization Forms (UAX #15), Unicode 15.1.0 tables.
+
+/// Normalization form for `normalize`.
+@derive(Copy, Eq, Show)
+pub enum NormalizationForm {
+    Nfc,
+    Nfd,
+    Nfkc,
+    Nfkd,
+}
+
+priv fn ccc(cp: u32) -> u8 {
+    range_val(CCC_START, CCC_END, CCC_VAL, cp, 0)
+}
+
+priv fn decompose_into(mut out: Vec<u32>, cp: u32, compat: bool) {
+    let stack: Vec<u32> = Vec.new()
+    stack.push(cp)
+    while stack.len() > 0 {
+        let c = stack.pop() ?? 0u32
+        if c >= 0xAC00 && c <= 0xD7A3 {
+            let s = c - 0xAC00
+            let t = s % 28
+            if t != 0 { stack.push(0x11A7 + t) }
+            stack.push(0x1161 + (s % 588) / 28)
+            stack.push(0x1100 + s / 588)
+            continue
+        }
+        let i = lookup_u32(DECOMP_CP, c)
+        let expanded = false
+        if i >= 0 {
+            let k = i.to_u64()
+            if compat || DECOMP_COMPAT[k] == 0 {
+                let a = DECOMP_OFF[k]
+                let b = DECOMP_OFF[k + 1]
+                let j = b
+                while j > a {
+                    j -= 1
+                    stack.push(DECOMP_DATA[j])
+                }
+                expanded = true
+            }
+        }
+        if !expanded { out.push(c) }
+    }
+}
+
+priv fn canonical_order(mut cps: Vec<u32>) {
+    let n = cps.len()
+    let i: u64 = 1
+    while i < n {
+        let c = cps[i]
+        let cc = ccc(c)
+        if cc != 0 {
+            let j = i
+            while j > 0 && ccc(cps[j - 1]) > cc {
+                cps[j] = cps[j - 1]
+                j -= 1
+            }
+            cps[j] = c
+        }
+        i += 1
+    }
+}
+
+priv fn compose_pair(a: u32, b: u32) -> Option<u32> {
+    if a >= 0x1100 && a <= 0x1112 && b >= 0x1161 && b <= 0x1175 {
+        return .Some(0xAC00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28)
+    }
+    if a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b >= 0x11A8 && b <= 0x11C2 {
+        return .Some(a + (b - 0x11A7))
+    }
+    let key = (a.to_u64() << 21) | b.to_u64()
+    let i = lookup_u64(COMP_KEY, key)
+    if i < 0 { .None } else { .Some(COMP_VAL[i.to_u64()]) }
+}
+
+priv fn compose_all(cps: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let n = cps.len()
+    let starter: i64 = -1
+    let last_cc: u8 = 0
+    for i in 0..n {
+        let c = cps[i]
+        let cc = ccc(c)
+        if starter >= 0 && (last_cc == 0 || last_cc < cc) {
+            let si = starter.to_u64()
+            let s = out[si]
+            let comp = compose_pair(s, c)
+            if comp is .Some(x) {
+                out[si] = x
+                continue
+            }
+        }
+        if cc == 0 {
+            starter = out.len().to_i64()
+            last_cc = 0
+        } else {
+            last_cc = cc
+        }
+        out.push(c)
+    }
+    out
+}
+
+priv fn normalize_impl(s: str, compat: bool, compose: bool) -> str {
+    let src = codepoints(s)
+    let out: Vec<u32> = Vec.new()
+    let n = src.len()
+    for i in 0..n {
+        decompose_into(mut out, src[i], compat)
+    }
+    canonical_order(mut out)
+    let bytes = std.bytes.Bytes.new()
+    if compose {
+        for cp in compose_all(out) {
+            encode_codepoint(mut bytes, cp)
+        }
+    } else {
+        for cp in out {
+            encode_codepoint(mut bytes, cp)
+        }
+    }
+    bytes.to_str() ?? ""
+}
+
+/// Normalizes `s` to the requested Unicode normalization form (UAX #15).
+pub fn normalize(s: str, form: NormalizationForm) -> str {
+    match form {
+        .Nfc => normalize_impl(s, false, true),
+        .Nfd => normalize_impl(s, false, false),
+        .Nfkc => normalize_impl(s, true, true),
+        .Nfkd => normalize_impl(s, true, false),
+    }
+}
+
+/// Unicode Normalization Form C (canonical decomposition, canonical composition).
+pub fn nfc(s: str) -> str { normalize_impl(s, false, true) }
+
+/// Unicode Normalization Form D (canonical decomposition).
+pub fn nfd(s: str) -> str { normalize_impl(s, false, false) }
+
+/// Unicode Normalization Form KC (compatibility decomposition, canonical composition).
+pub fn nfkc(s: str) -> str { normalize_impl(s, true, true) }
+
+/// Unicode Normalization Form KD (compatibility decomposition).
+pub fn nfkd(s: str) -> str { normalize_impl(s, true, false) }
+
+/// Whether `s` is already in the requested normalization form.
+pub fn is_normalized(s: str, form: NormalizationForm) -> bool {
+    normalize(s, form) == s
+}

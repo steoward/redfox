@@ -1,0 +1,312 @@
+namespace unicode
+
+// Unicode Text Segmentation (UAX #29) for extended grapheme clusters (Unicode 15.1,
+// including GB9c Indic_Conjunct_Break) and word boundaries.
+
+priv const GCB_OTHER: u8 = 0
+priv const GCB_CR: u8 = 1
+priv const GCB_LF: u8 = 2
+priv const GCB_CONTROL: u8 = 3
+priv const GCB_EXTEND: u8 = 4
+priv const GCB_ZWJ: u8 = 5
+priv const GCB_RI: u8 = 6
+priv const GCB_PREPEND: u8 = 7
+priv const GCB_SPACINGMARK: u8 = 8
+priv const GCB_L: u8 = 9
+priv const GCB_V: u8 = 10
+priv const GCB_T: u8 = 11
+priv const GCB_LV: u8 = 12
+priv const GCB_LVT: u8 = 13
+
+priv const WB_OTHER: u8 = 0
+priv const WB_CR: u8 = 1
+priv const WB_LF: u8 = 2
+priv const WB_NEWLINE: u8 = 3
+priv const WB_EXTEND: u8 = 4
+priv const WB_ZWJ: u8 = 5
+priv const WB_RI: u8 = 6
+priv const WB_FORMAT: u8 = 7
+priv const WB_KATAKANA: u8 = 8
+priv const WB_HEBREW: u8 = 9
+priv const WB_ALETTER: u8 = 10
+priv const WB_SINGLE_QUOTE: u8 = 11
+priv const WB_DOUBLE_QUOTE: u8 = 12
+priv const WB_MIDNUMLET: u8 = 13
+priv const WB_MIDLETTER: u8 = 14
+priv const WB_MIDNUM: u8 = 15
+priv const WB_NUMERIC: u8 = 16
+priv const WB_EXTENDNUMLET: u8 = 17
+priv const WB_WSEGSPACE: u8 = 18
+
+priv const INCB_LINKER: u8 = 1
+priv const INCB_CONSONANT: u8 = 2
+priv const INCB_EXTEND: u8 = 4
+
+priv fn gcb_of(cp: u32) -> u8 {
+    range_val(GCB_START, GCB_END, GCB_VAL, cp, 0)
+}
+
+priv fn wb_of(cp: u32) -> u8 {
+    range_val(WB_START, WB_END, WB_VAL, cp, 0)
+}
+
+priv fn incb_of(cp: u32) -> u8 {
+    range_val(INCB_START, INCB_END, INCB_VAL, cp, 0)
+}
+
+priv fn is_extpict(cp: u32) -> bool {
+    range_has(EXTPICT_START, EXTPICT_END, cp)
+}
+
+priv fn decode_offsets(s: str, mut cps: Vec<u32>, mut offs: Vec<u64>) {
+    offs.push(0)
+    let at: u64 = 0
+    let n = s.len()
+    while at < n {
+        let r = utf8_decode_at(s, at)
+        if r is .Some(p) {
+            cps.push(p.0)
+            at += p.1
+            offs.push(at)
+        } else {
+            cps.push(0xFFFD)
+            at += 1
+            offs.push(at)
+        }
+    }
+}
+
+/// Extended grapheme cluster boundaries of `s` (UAX #29), as UTF-8 byte offsets.
+/// Always starts with `0` and ends with `s.len()`; an empty string yields `[0]`.
+pub fn grapheme_breaks(s: str) -> Vec<u64> {
+    let cps: Vec<u32> = Vec.new()
+    let offs: Vec<u64> = Vec.new()
+    decode_offsets(s, mut cps, mut offs)
+    let res: Vec<u64> = Vec.new()
+    res.push(0)
+    let n = cps.len()
+    if n == 0 { return res }
+    let prev0 = gcb_of(cps[0])
+    let ri_run: u64 = if prev0 == GCB_RI { 1 } else { 0 }
+    let ep_state: u8 = if is_extpict(cps[0]) { 1 } else { 0 }
+    let incb0 = incb_of(cps[0])
+    let incb_state: u8 = if (incb0 & INCB_CONSONANT) != 0 { 1 } else { 0 }
+    let prev_gcb = prev0
+    let i: u64 = 1
+    while i < n {
+        let cur = cps[i]
+        let cg = gcb_of(cur)
+        let brk = true
+        if prev_gcb == GCB_CR && cg == GCB_LF {
+            brk = false
+        } else if prev_gcb == GCB_CR || prev_gcb == GCB_LF || prev_gcb == GCB_CONTROL {
+            brk = true
+        } else if cg == GCB_CR || cg == GCB_LF || cg == GCB_CONTROL {
+            brk = true
+        } else if prev_gcb == GCB_L && (cg == GCB_L || cg == GCB_V || cg == GCB_LV || cg == GCB_LVT) {
+            brk = false
+        } else if (prev_gcb == GCB_LV || prev_gcb == GCB_V) && (cg == GCB_V || cg == GCB_T) {
+            brk = false
+        } else if (prev_gcb == GCB_LVT || prev_gcb == GCB_T) && cg == GCB_T {
+            brk = false
+        } else if cg == GCB_EXTEND || cg == GCB_ZWJ {
+            brk = false
+        } else if cg == GCB_SPACINGMARK {
+            brk = false
+        } else if prev_gcb == GCB_PREPEND {
+            brk = false
+        } else if incb_state == 2 && (incb_of(cur) & INCB_CONSONANT) != 0 {
+            brk = false
+        } else if prev_gcb == GCB_ZWJ && ep_state == 2 && is_extpict(cur) {
+            brk = false
+        } else if prev_gcb == GCB_RI && cg == GCB_RI && (ri_run % 2) == 1 {
+            brk = false
+        } else {
+            brk = true
+        }
+        if brk { res.push(offs[i]) }
+        if cg == GCB_RI { ri_run += 1 } else { ri_run = 0 }
+        if cg == GCB_ZWJ {
+            if ep_state == 1 { ep_state = 2 } else { ep_state = 0 }
+        } else if cg == GCB_EXTEND {
+            if ep_state == 1 { ep_state = 1 } else { ep_state = 0 }
+        } else if is_extpict(cur) {
+            ep_state = 1
+        } else {
+            ep_state = 0
+        }
+        let ib = incb_of(cur)
+        if (ib & INCB_CONSONANT) != 0 {
+            incb_state = 1
+        } else if incb_state == 1 && (ib & (INCB_EXTEND | INCB_LINKER)) != 0 {
+            if (ib & INCB_LINKER) != 0 { incb_state = 2 }
+        } else if incb_state == 2 && (ib & (INCB_EXTEND | INCB_LINKER)) != 0 {
+            incb_state = 2
+        } else {
+            incb_state = 0
+        }
+        prev_gcb = cg
+        i += 1
+    }
+    res.push(offs[n])
+    res
+}
+
+/// Number of extended grapheme clusters in `s`.
+pub fn grapheme_count(s: str) -> u64 {
+    let b = grapheme_breaks(s)
+    if b.len() == 0 { return 0 }
+    b.len() - 1
+}
+
+/// Byte offset of the next extended grapheme cluster boundary after byte `at`
+/// (clamped to `s.len()`).
+pub fn next_grapheme(s: str, at: u64) -> u64 {
+    let b = grapheme_breaks(s)
+    let n = s.len()
+    if at >= n { return n }
+    for i in 0..b.len() {
+        if b[i] > at { return b[i] }
+    }
+    n
+}
+
+/// The extended grapheme clusters of `s`, in order.
+pub fn graphemes(s: str) -> Vec<str> {
+    let b = grapheme_breaks(s)
+    let out: Vec<str> = Vec.new()
+    let k: u64 = 0
+    while k + 1 < b.len() {
+        out.push(s[b[k]..b[k + 1]].clone())
+        k += 1
+    }
+    out
+}
+
+/// Word boundaries of `s` (UAX #29 WB rules, Unicode 15.1.0), as UTF-8 byte offsets.
+/// Always starts with `0` and ends with `s.len()`; an empty string yields `[0]`.
+pub fn word_breaks(s: str) -> Vec<u64> {
+    let cps: Vec<u32> = Vec.new()
+    let offs: Vec<u64> = Vec.new()
+    decode_offsets(s, mut cps, mut offs)
+    let res: Vec<u64> = Vec.new()
+    res.push(0)
+    let n = cps.len()
+    if n == 0 { return res }
+
+    // Significant sequence: WB4 ignores Extend, Format and ZWJ in rule matching
+    // (except right after sot/CR/LF/Newline, where no rule joins them to anything).
+    let sig_prev: Vec<i64> = Vec.new()
+    let sig_next: Vec<i64> = Vec.new()
+    let ri_at: Vec<u64> = Vec.new()
+    let sig_idx: i64 = -1
+    let ri_run: u64 = 0
+    for i in 0..n {
+        let v = wb_of(cps[i])
+        if v == WB_EXTEND || v == WB_FORMAT || v == WB_ZWJ {
+            sig_prev.push(sig_idx)
+            ri_at.push(0)
+        } else {
+            sig_idx = i.to_i64()
+            sig_prev.push(sig_idx)
+            if v == WB_RI { ri_run += 1 } else { ri_run = 0 }
+            ri_at.push(ri_run)
+        }
+    }
+    let next_idx: i64 = -1
+    let k = n
+    while k > 0 {
+        k -= 1
+        let v = wb_of(cps[k])
+        if !(v == WB_EXTEND || v == WB_FORMAT || v == WB_ZWJ) {
+            next_idx = k.to_i64()
+        }
+        sig_next.push(next_idx)
+    }
+    // sig_next was filled in reverse; index via sig_next[n - 1 - i].
+    let i: u64 = 1
+    while i < n {
+        let pv = wb_of(cps[i - 1])
+        let cv = wb_of(cps[i])
+        let brk = true
+        if pv == WB_CR && cv == WB_LF {
+            brk = false
+        } else if pv == WB_CR || pv == WB_LF || pv == WB_NEWLINE {
+            brk = true
+        } else if cv == WB_CR || cv == WB_LF || cv == WB_NEWLINE {
+            brk = true
+        } else if pv == WB_ZWJ && is_extpict(cps[i]) {
+            brk = false
+        } else if pv == WB_WSEGSPACE && cv == WB_WSEGSPACE {
+            brk = false
+        } else if cv == WB_EXTEND || cv == WB_FORMAT || cv == WB_ZWJ {
+            brk = false
+        } else {
+            let left_i = sig_prev[i - 1]
+            let left_v = if left_i >= 0 { wb_of(cps[left_i.to_u64()]) } else { WB_OTHER }
+            let prev2_i = if left_i > 0 { sig_prev[(left_i - 1).to_u64()] } else { -1 }
+            let prev2_v = if prev2_i >= 0 { wb_of(cps[prev2_i.to_u64()]) } else { WB_OTHER }
+            let next_i = if i + 1 < n { sig_next[n - 2 - i] } else { -1 }
+            let next_v = if next_i >= 0 { wb_of(cps[next_i.to_u64()]) } else { WB_OTHER }
+            let right_v = cv
+            let ah_left = left_v == WB_ALETTER || left_v == WB_HEBREW
+            let ah_right = right_v == WB_ALETTER || right_v == WB_HEBREW
+            if ah_left && ah_right {
+                brk = false
+            } else if ah_left && (right_v == WB_MIDLETTER || right_v == WB_MIDNUMLET || right_v == WB_SINGLE_QUOTE) && (next_v == WB_ALETTER || next_v == WB_HEBREW) {
+                brk = false
+            } else if (left_v == WB_MIDLETTER || left_v == WB_MIDNUMLET || left_v == WB_SINGLE_QUOTE) && (prev2_v == WB_ALETTER || prev2_v == WB_HEBREW) && ah_right {
+                brk = false
+            } else if left_v == WB_HEBREW && right_v == WB_SINGLE_QUOTE {
+                brk = false
+            } else if left_v == WB_HEBREW && right_v == WB_DOUBLE_QUOTE && next_v == WB_HEBREW {
+                brk = false
+            } else if left_v == WB_DOUBLE_QUOTE && prev2_v == WB_HEBREW && right_v == WB_HEBREW {
+                brk = false
+            } else if left_v == WB_NUMERIC && right_v == WB_NUMERIC {
+                brk = false
+            } else if ah_left && right_v == WB_NUMERIC {
+                brk = false
+            } else if left_v == WB_NUMERIC && ah_right {
+                brk = false
+            } else if (left_v == WB_MIDNUM || left_v == WB_MIDNUMLET || left_v == WB_SINGLE_QUOTE) && prev2_v == WB_NUMERIC && right_v == WB_NUMERIC {
+                brk = false
+            } else if left_v == WB_NUMERIC && (right_v == WB_MIDNUM || right_v == WB_MIDNUMLET || right_v == WB_SINGLE_QUOTE) && next_v == WB_NUMERIC {
+                brk = false
+            } else if left_v == WB_KATAKANA && right_v == WB_KATAKANA {
+                brk = false
+            } else if (ah_left || left_v == WB_NUMERIC || left_v == WB_KATAKANA || left_v == WB_EXTENDNUMLET) && right_v == WB_EXTENDNUMLET {
+                brk = false
+            } else if left_v == WB_EXTENDNUMLET && (ah_right || right_v == WB_NUMERIC || right_v == WB_KATAKANA) {
+                brk = false
+            } else if left_v == WB_RI && right_v == WB_RI && left_i >= 0 && (ri_at[left_i.to_u64()] % 2) == 1 {
+                brk = false
+            } else {
+                brk = true
+            }
+        }
+        if brk { res.push(offs[i]) }
+        i += 1
+    }
+    res.push(offs[n])
+    res
+}
+
+/// Number of UAX #29 word segments in `s`.
+pub fn word_count(s: str) -> u64 {
+    let b = word_breaks(s)
+    if b.len() == 0 { return 0 }
+    b.len() - 1
+}
+
+/// The UAX #29 word segments of `s`, in order.
+pub fn words(s: str) -> Vec<str> {
+    let b = word_breaks(s)
+    let out: Vec<str> = Vec.new()
+    let k: u64 = 0
+    while k + 1 < b.len() {
+        out.push(s[b[k]..b[k + 1]].clone())
+        k += 1
+    }
+    out
+}

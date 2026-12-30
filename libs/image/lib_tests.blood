@@ -40,3 +40,952 @@ test "unsupported codecs fail cleanly" {
     let unsupported = try { let _ = decode(png_header)?; false } catch { Error.Unsupported { format } => format == "png", Error.Malformed { .. } => false, Error.TooLarge => false }
     assert unsupported
 }
+
+// ---------------------------------------------------------------------------
+// Test helpers: fixture builders (PNG, GIF, BMP, ICO) and pixel assertions.
+// ---------------------------------------------------------------------------
+
+fn b64(s: str) -> Vec<u8> {
+    let res = try std.enc.base64_decode_vec(std.bytes.of_str(s).view_of(), std.enc.Base64.Standard)
+    match res {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFF).to_u8())
+    out.push((v >> 8).to_u8())
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push((v >> 24).to_u8())
+}
+
+fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+fn png_chunk(mut out: Vec<u8>, kind: [u8; 4], data: [u8]) {
+    push_u32_be(mut out, data.len().to_u32())
+    let start = out.len()
+    out.push(kind[0])
+    out.push(kind[1])
+    out.push(kind[2])
+    out.push(kind[3])
+    out.push_bytes(data)
+    let crc = compress.crc32(out[start..out.len()])
+    push_u32_be(mut out, crc)
+}
+
+fn zlib_store(raw: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(0x78)
+    out.push(0x01)
+    let n = raw.len()
+    let at: u64 = 0
+    let done = false
+    while !done {
+        let chunk = if n - at > 65535 { 65535u64 } else { n - at }
+        let final = at + chunk == n
+        out.push(if final { 1u8 } else { 0u8 })
+        out.push((chunk & 0xFF).to_u8())
+        out.push(((chunk >> 8) & 0xFF).to_u8())
+        let nlen = 65535u64 - chunk
+        out.push((nlen & 0xFF).to_u8())
+        out.push(((nlen >> 8) & 0xFF).to_u8())
+        let i: u64 = 0
+        while i < chunk {
+            out.push(raw[at + i])
+            i += 1
+        }
+        at += chunk
+        if final { done = true }
+    }
+    let adler = compress.adler32(raw)
+    push_u32_be(mut out, adler)
+    out
+}
+
+fn build_png(w: u32, h: u32, bit_depth: u8, color_type: u8, interlace: u8, rows: [u8], palette: [u8], trns: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr = Vec.new<u8>()
+    push_u32_be(mut ihdr, w)
+    push_u32_be(mut ihdr, h)
+    ihdr.push(bit_depth)
+    ihdr.push(color_type)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(interlace)
+    png_chunk(mut out, b"IHDR", ihdr.view_of())
+    if palette.len() > 0 { png_chunk(mut out, b"PLTE", palette) }
+    if trns.len() > 0 { png_chunk(mut out, b"tRNS", trns) }
+    let z = zlib_store(rows)
+    png_chunk(mut out, b"IDAT", z.view_of())
+    png_chunk(mut out, b"IEND", b"")
+    out
+}
+
+fn build_png_raw_idat(w: u32, h: u32, bit_depth: u8, color_type: u8, idat: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr = Vec.new<u8>()
+    push_u32_be(mut ihdr, w)
+    push_u32_be(mut ihdr, h)
+    ihdr.push(bit_depth)
+    ihdr.push(color_type)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    png_chunk(mut out, b"IHDR", ihdr.view_of())
+    png_chunk(mut out, b"IDAT", idat)
+    png_chunk(mut out, b"IEND", b"")
+    out
+}
+
+fn adam7_rows(w: u64, h: u64) -> Vec<u8> {
+    let rows = Vec.new<u8>()
+    let x0s: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+    let y0s: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+    let dxs: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+    let dys: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+    let pass: u64 = 0
+    while pass < 7 {
+        let x0 = x0s[pass]
+        let y0 = y0s[pass]
+        let dx = dxs[pass]
+        let dy = dys[pass]
+        if w > x0 && h > y0 {
+            let pw = (w - x0 + dx - 1) / dx
+            let ph = (h - y0 + dy - 1) / dy
+            let py: u64 = 0
+            while py < ph {
+                let y = y0 + py * dy
+                rows.push(0)
+                let px_i: u64 = 0
+                while px_i < pw {
+                    let x = x0 + px_i * dx
+                    rows.push((x * 32).to_u8())
+                    rows.push((y * 32).to_u8())
+                    rows.push(((x + y) * 16).to_u8())
+                    rows.push(255)
+                    px_i += 1
+                }
+                py += 1
+            }
+        }
+        pass += 1
+    }
+    rows
+}
+
+fn rgba_at(img: Decoded, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let i = (y * img.width + x) * 4
+    (img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3])
+}
+
+fn px_is(img: Decoded, x: u64, y: u64, r: u8, g: u8, b: u8, a: u8) -> bool {
+    let (pr, pg, pb, pa) = rgba_at(img, x, y)
+    pr == r && pg == g && pb == b && pa == a
+}
+
+fn frame_px_is(f: GifFrame, x: u64, y: u64, r: u8, g: u8, b: u8, a: u8) -> bool {
+    let i = (y * f.width + x) * 4
+    f.rgba[i] == r && f.rgba[i + 1] == g && f.rgba[i + 2] == b && f.rgba[i + 3] == a
+}
+
+fn near(v: u8, want: u8, tol: u8) -> bool {
+    let d = if v > want { v - want } else { want - v }
+    d <= tol
+}
+
+fn decode_kind(bytes: [u8]) -> str {
+    try {
+        let _ = decode(bytes)?
+        "ok"
+    } catch {
+        Error.Unsupported { format } => "unsupported: $format",
+        Error.Malformed { what } => "malformed: $what",
+        Error.TooLarge => "toolarge",
+    }
+}
+
+fn png_kind(bytes: [u8]) -> str {
+    try {
+        let _ = decode_png(bytes)?
+        "ok"
+    } catch {
+        Error.Unsupported { format } => "unsupported: $format",
+        Error.Malformed { what } => "malformed: $what",
+        Error.TooLarge => "toolarge",
+    }
+}
+
+fn gif_word(mut out: Vec<u8>, value: u32) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+}
+
+fn gif_palette_bits(entries: u64) -> u8 {
+    let bits: u8 = 0
+    let n: u64 = 2
+    while n < entries && bits < 7 {
+        n = n * 2
+        bits += 1
+    }
+    bits
+}
+
+fn gif_begin(mut out: Vec<u8>, width: u32, height: u32, palette: [u8]) {
+    out.push_bytes(b"GIF89a")
+    gif_word(mut out, width)
+    gif_word(mut out, height)
+    let entries = palette.len() / 3
+    if entries > 0 {
+        out.push(0x80u8 | gif_palette_bits(entries))
+    } else {
+        out.push(0)
+    }
+    out.push(0)
+    out.push(0)
+    if entries > 0 { out.push_bytes(palette) }
+}
+
+fn gif_control(mut out: Vec<u8>, disposal: u8, delay_cs: u32, transparent: i32) {
+    out.push(0x21)
+    out.push(0xF9)
+    out.push(4)
+    let flags: u8 = if transparent >= 0 { (disposal << 2) | 1 } else { disposal << 2 }
+    out.push(flags)
+    gif_word(mut out, delay_cs)
+    out.push(if transparent >= 0 { transparent.to_u8() } else { 0 })
+    out.push(0)
+}
+
+fn gif_loop(mut out: Vec<u8>, count: u32) {
+    out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
+    gif_word(mut out, count)
+    out.push(0)
+}
+
+fn gif_put_code(mut out: Vec<u8>, mut acc: u32, mut have: u32, code: u32, width: u32) {
+    acc |= code << have
+    have += width
+    while have >= 8 {
+        out.push((acc & 0xFF).to_u8())
+        acc >>= 8
+        have -= 8
+    }
+}
+
+fn gif_pack_literals(indices: [u8], min_code: u8) -> Vec<u8> {
+    let clear = 1u32 << min_code.to_u32()
+    let end = clear + 1
+    let width = min_code.to_u32() + 1
+    let out = Vec.new<u8>()
+    let acc: u32 = 0
+    let have: u32 = 0
+    let i: u64 = 0
+    while i < indices.len() {
+        gif_put_code(mut out, mut acc, mut have, clear, width)
+        gif_put_code(mut out, mut acc, mut have, indices[i].to_u32(), width)
+        if i + 1 < indices.len() {
+            gif_put_code(mut out, mut acc, mut have, indices[i + 1].to_u32(), width)
+        }
+        i += 2
+    }
+    gif_put_code(mut out, mut acc, mut have, end, width)
+    if have > 0 { out.push((acc & 0xFF).to_u8()) }
+    out
+}
+
+fn gif_write_image(mut out: Vec<u8>, left: u32, top: u32, fw: u32, fh: u32, interlaced: bool, local: [u8], min_code: u8, indices: [u8]) {
+    out.push(0x2C)
+    gif_word(mut out, left)
+    gif_word(mut out, top)
+    gif_word(mut out, fw)
+    gif_word(mut out, fh)
+    let entries = local.len() / 3
+    let flags: u8 = (if interlaced { 0x40u8 } else { 0u8 }) | (if entries > 0 { 0x80u8 | gif_palette_bits(entries) } else { 0u8 })
+    out.push(flags)
+    if entries > 0 { out.push_bytes(local) }
+    out.push(min_code)
+    let packed = gif_pack_literals(indices, min_code)
+    let at: u64 = 0
+    while at < packed.len() {
+        let take = if packed.len() - at > 255 { 255 } else { packed.len() - at }
+        out.push(take.to_u8())
+        out.push_bytes(packed.view_of()[at..at + take])
+        at += take
+    }
+    out.push(0)
+}
+
+fn gif_end(mut out: Vec<u8>) {
+    out.push(0x3B)
+}
+
+fn dib40(w: i32, h: i32, bpp: u16, compression: u32, clr_used: u32, size_image: u32) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    push_u32_le(mut d, 40)
+    push_u32_le(mut d, w.to_u32())
+    push_u32_le(mut d, h.to_u32())
+    push_u16_le(mut d, 1)
+    push_u16_le(mut d, bpp)
+    push_u32_le(mut d, compression)
+    push_u32_le(mut d, size_image)
+    push_u32_le(mut d, 2835)
+    push_u32_le(mut d, 2835)
+    push_u32_le(mut d, clr_used)
+    push_u32_le(mut d, 0)
+    d
+}
+
+fn bmp_file_extra(dib: [u8], extra: [u8], pixels: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push('B')
+    out.push('M')
+    let offset = 14 + dib.len() + extra.len()
+    push_u32_le(mut out, (offset + pixels.len()).to_u32())
+    push_u16_le(mut out, 0)
+    push_u16_le(mut out, 0)
+    push_u32_le(mut out, offset.to_u32())
+    out.push_bytes(dib)
+    out.push_bytes(extra)
+    out.push_bytes(pixels)
+    out
+}
+
+fn bmp_file(dib: [u8], pixels: [u8]) -> Vec<u8> {
+    bmp_file_extra(dib, b"", pixels)
+}
+
+struct IcoTestEntry {
+    w: u8,
+    h: u8,
+    bpp: u16,
+    payload: Vec<u8>,
+}
+
+fn ico_build(entries: Vec<IcoTestEntry>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    push_u16_le(mut out, 0)
+    push_u16_le(mut out, 1)
+    push_u16_le(mut out, entries.len().to_u16())
+    let offset: u64 = 6 + entries.len() * 16
+    let i: u64 = 0
+    while i < entries.len() {
+        out.push(entries[i].w)
+        out.push(entries[i].h)
+        out.push(0)
+        out.push(0)
+        push_u16_le(mut out, 1)
+        push_u16_le(mut out, entries[i].bpp)
+        push_u32_le(mut out, entries[i].payload.len().to_u32())
+        push_u32_le(mut out, offset.to_u32())
+        offset += entries[i].payload.len()
+        i += 1
+    }
+    for e in entries {
+        out.push_bytes(e.payload.view_of())
+    }
+    out
+}
+
+fn ico_dib(w: u64, h: u64, bpp: u16, palette: [u8], xor_rows: [u8], and_rows: [u8]) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    push_u32_le(mut d, 40)
+    push_u32_le(mut d, w.to_u32())
+    push_u32_le(mut d, (h * 2).to_u32())
+    push_u16_le(mut d, 1)
+    push_u16_le(mut d, bpp)
+    push_u32_le(mut d, 0)
+    push_u32_le(mut d, 0)
+    push_u32_le(mut d, 0)
+    push_u32_le(mut d, 0)
+    push_u32_le(mut d, (palette.len() / 4).to_u32())
+    push_u32_le(mut d, 0)
+    d.push_bytes(palette)
+    d.push_bytes(xor_rows)
+    d.push_bytes(and_rows)
+    d
+}
+
+// ---------------------------------------------------------------------------
+// PNG
+// ---------------------------------------------------------------------------
+
+test "png decodes rgba 8-bit to exact pixels" {
+    let rows: Vec<u8> = [0u8, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 255, 128, 255, 255, 255, 0]
+    let png = build_png(2, 2, 8, 6, 0, rows, b"", b"")
+    assert sniff(png) == Format.Png
+    let dims = dimensions(png) ?? core.Size { width: 0, height: 0 }
+    assert dims.width == 2 && dims.height == 2
+    let img = decode_png(png)?
+    assert img.width == 2 && img.height == 2 && img.rgba.len() == 16
+    assert px_is(img, 0, 0, 255, 0, 0, 255)
+    assert px_is(img, 1, 0, 0, 255, 0, 255)
+    assert px_is(img, 0, 1, 0, 0, 255, 128)
+    assert px_is(img, 1, 1, 255, 255, 255, 0)
+    assert decode(png)? == img
+}
+
+test "png filters sub up average paeth" {
+    let sub: Vec<u8> = [1u8, 10, 20, 30, 30, 30, 30, 30, 30, 30]
+    let img = decode_png(build_png(3, 1, 8, 2, 0, sub, b"", b""))?
+    assert px_is(img, 0, 0, 10, 20, 30, 255)
+    assert px_is(img, 1, 0, 40, 50, 60, 255)
+    assert px_is(img, 2, 0, 70, 80, 90, 255)
+    let up: Vec<u8> = [0u8, 100, 2, 50]
+    let img2 = decode_png(build_png(1, 2, 8, 0, 0, up, b"", b""))?
+    assert px_is(img2, 0, 0, 100, 100, 100, 255)
+    assert px_is(img2, 0, 1, 150, 150, 150, 255)
+    let avg: Vec<u8> = [3u8, 100, 20]
+    let img3 = decode_png(build_png(2, 1, 8, 0, 0, avg, b"", b""))?
+    assert px_is(img3, 0, 0, 100, 100, 100, 255)
+    assert px_is(img3, 1, 0, 70, 70, 70, 255)
+    let paeth: Vec<u8> = [0u8, 10, 20, 4, 20, 20]
+    let img4 = decode_png(build_png(2, 2, 8, 0, 0, paeth, b"", b""))?
+    assert px_is(img4, 0, 0, 10, 10, 10, 255)
+    assert px_is(img4, 1, 0, 20, 20, 20, 255)
+    assert px_is(img4, 0, 1, 30, 30, 30, 255)
+    assert px_is(img4, 1, 1, 50, 50, 50, 255)
+}
+
+test "png grayscale and color types at all bit depths" {
+    let rows1: Vec<u8> = [0u8, 0xA1]
+    let g1 = decode_png(build_png(8, 1, 1, 0, 0, rows1, b"", b""))?
+    assert px_is(g1, 0, 0, 255, 255, 255, 255)
+    assert px_is(g1, 1, 0, 0, 0, 0, 255)
+    assert px_is(g1, 2, 0, 255, 255, 255, 255)
+    assert px_is(g1, 3, 0, 0, 0, 0, 255)
+    assert px_is(g1, 4, 0, 0, 0, 0, 255)
+    assert px_is(g1, 5, 0, 0, 0, 0, 255)
+    assert px_is(g1, 6, 0, 0, 0, 0, 255)
+    assert px_is(g1, 7, 0, 255, 255, 255, 255)
+    let rows2: Vec<u8> = [0u8, 0x1B]
+    let g2 = decode_png(build_png(4, 1, 2, 0, 0, rows2, b"", b""))?
+    assert px_is(g2, 0, 0, 0, 0, 0, 255)
+    assert px_is(g2, 1, 0, 85, 85, 85, 255)
+    assert px_is(g2, 2, 0, 170, 170, 170, 255)
+    assert px_is(g2, 3, 0, 255, 255, 255, 255)
+    let rows4: Vec<u8> = [0u8, 0xF0]
+    let g4 = decode_png(build_png(2, 1, 4, 0, 0, rows4, b"", b""))?
+    assert px_is(g4, 0, 0, 255, 255, 255, 255)
+    assert px_is(g4, 1, 0, 0, 0, 0, 255)
+    let rows8: Vec<u8> = [0u8, 100, 200]
+    let g8 = decode_png(build_png(2, 1, 8, 0, 0, rows8, b"", b""))?
+    assert px_is(g8, 0, 0, 100, 100, 100, 255)
+    assert px_is(g8, 1, 0, 200, 200, 200, 255)
+    let rows16: Vec<u8> = [0u8, 0x12, 0x34, 0xFF, 0xFF]
+    let g16 = decode_png(build_png(2, 1, 16, 0, 0, rows16, b"", b""))?
+    assert px_is(g16, 0, 0, 0x12, 0x12, 0x12, 255)
+    assert px_is(g16, 1, 0, 0xFF, 0xFF, 0xFF, 255)
+    let rowsga: Vec<u8> = [0u8, 100, 200, 50, 128]
+    let ga = decode_png(build_png(2, 1, 8, 4, 0, rowsga, b"", b""))?
+    assert px_is(ga, 0, 0, 100, 100, 100, 200)
+    assert px_is(ga, 1, 0, 50, 50, 50, 128)
+    let rowsrgb: Vec<u8> = [0u8, 1, 2, 3]
+    let rgb = decode_png(build_png(1, 1, 8, 2, 0, rowsrgb, b"", b""))?
+    assert px_is(rgb, 0, 0, 1, 2, 3, 255)
+    let rowsrgb16: Vec<u8> = [0u8, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]
+    let rgb16 = decode_png(build_png(1, 1, 16, 2, 0, rowsrgb16, b"", b""))?
+    assert px_is(rgb16, 0, 0, 0x12, 0x56, 0x9A, 255)
+}
+
+test "png palette and trns transparency" {
+    let pal: Vec<u8> = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]
+    let trns: Vec<u8> = [255u8, 128, 0, 255]
+    let rows4: Vec<u8> = [0u8, 0x01, 0x23]
+    let p4 = decode_png(build_png(4, 1, 4, 3, 0, rows4, pal, trns))?
+    assert px_is(p4, 0, 0, 255, 0, 0, 255)
+    assert px_is(p4, 1, 0, 0, 255, 0, 128)
+    assert px_is(p4, 2, 0, 0, 0, 255, 0)
+    assert px_is(p4, 3, 0, 255, 255, 0, 255)
+    let rows2: Vec<u8> = [0u8, 0x1B]
+    let p2 = decode_png(build_png(4, 1, 2, 3, 0, rows2, pal, b""))?
+    assert px_is(p2, 0, 0, 255, 0, 0, 255)
+    assert px_is(p2, 1, 0, 0, 255, 0, 255)
+    assert px_is(p2, 2, 0, 0, 0, 255, 255)
+    assert px_is(p2, 3, 0, 255, 255, 0, 255)
+    let pal2: Vec<u8> = [255u8, 0, 0, 0, 255, 0]
+    let rows8: Vec<u8> = [0u8, 0, 1]
+    let p8 = decode_png(build_png(2, 1, 8, 3, 0, rows8, pal2, b""))?
+    assert px_is(p8, 0, 0, 255, 0, 0, 255)
+    assert px_is(p8, 1, 0, 0, 255, 0, 255)
+    let gtrns: Vec<u8> = [0u8, 100]
+    let rowsg: Vec<u8> = [0u8, 100, 200]
+    let gt = decode_png(build_png(2, 1, 8, 0, 0, rowsg, b"", gtrns))?
+    assert px_is(gt, 0, 0, 100, 100, 100, 0)
+    assert px_is(gt, 1, 0, 200, 200, 200, 255)
+    let rtrns: Vec<u8> = [0u8, 1, 0, 2, 0, 3]
+    let rowsr: Vec<u8> = [0u8, 1, 2, 3, 4, 5, 6]
+    let rt = decode_png(build_png(2, 1, 8, 2, 0, rowsr, b"", rtrns))?
+    assert px_is(rt, 0, 0, 1, 2, 3, 0)
+    assert px_is(rt, 1, 0, 4, 5, 6, 255)
+}
+
+test "png adam7 interlaced decodes" {
+    let rows = adam7_rows(8, 8)
+    let png = build_png(8, 8, 8, 6, 1, rows, b"", b"")
+    let img = decode_png(png)?
+    assert img.width == 8 && img.height == 8
+    let y: u64 = 0
+    while y < 8 {
+        let x: u64 = 0
+        while x < 8 {
+            assert px_is(img, x, y, (x * 32).to_u8(), (y * 32).to_u8(), ((x + y) * 16).to_u8(), 255)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+test "png rejects corrupt and oversized inputs" {
+    let rows: Vec<u8> = [0u8, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 255, 128, 255, 255, 255, 0]
+    let png = build_png(2, 2, 8, 6, 0, rows, b"", b"")
+    let bad = png.clone()
+    bad[50] = bad[50] ^ 0xFF
+    assert decode_kind(bad) == "malformed: png"
+    let half = png[0..png.len() / 2]
+    assert decode_kind(half) == "malformed: png"
+    let garbage: Vec<u8> = [0x78u8, 0x01, 0xFF, 0xFF, 0xFF, 0x00]
+    let badz = build_png_raw_idat(2, 2, 8, 6, garbage)
+    assert decode_kind(badz) == "malformed: png"
+    let zero = build_png(0, 1, 8, 6, 0, b"", b"", b"")
+    assert decode_kind(zero) == "malformed: png"
+    assert dimensions(zero) == .None
+    let bomb = build_png(50000, 50000, 8, 6, 0, b"", b"", b"")
+    assert decode_kind(bomb) == "toolarge"
+    assert dimensions(bomb) == .None
+    let jpg = b64("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAQABADAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD50r8MP9Uz7Gr8SP8AmPPy8r/ozP7lP6W6/wArD7g//9k=")
+    assert png_kind(jpg) == "unsupported: jpeg"
+}
+
+// ---------------------------------------------------------------------------
+// JPEG
+// ---------------------------------------------------------------------------
+
+test "jpeg baseline 4:4:4 decodes quadrants" {
+    let jpg = b64("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAQABADAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD50r8MP9Uz7Gr8SP8AmPPy8r/ozP7lP6W6/wArD7g//9k=")
+    assert sniff(jpg) == Format.Jpeg
+    let dims = dimensions(jpg) ?? core.Size { width: 0, height: 0 }
+    assert dims.width == 16 && dims.height == 16
+    let img = decode_jpeg(jpg)?
+    assert img.width == 16 && img.height == 16 && img.rgba.len() == 16 * 16 * 4
+    let (r0, g0, b0, a0) = rgba_at(img, 4, 4)
+    assert r0 >= 235 && g0 <= 20 && b0 <= 20 && a0 == 255
+    let (r1, g1, b1, a1) = rgba_at(img, 12, 4)
+    assert g1 >= 235 && r1 <= 20 && b1 <= 20 && a1 == 255
+    let (r2, g2, b2, a2) = rgba_at(img, 4, 12)
+    assert b2 >= 235 && r2 <= 20 && g2 <= 20 && a2 == 255
+    let (r3, g3, b3, a3) = rgba_at(img, 12, 12)
+    assert r3 >= 235 && g3 >= 235 && b3 >= 235 && a3 == 255
+    assert decode(jpg)? == img
+}
+
+test "jpeg baseline 4:2:0 decodes quadrants" {
+    let jpg = b64("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD50r7Gr8vK/pbo8Zfozf6ofUv+FT2vtfaf8uOW3L7P/p9K9+by2F9IHOf+JjP7O9z6l9S9t19tz+29l5UuXl9l/evzdLa//9k=")
+    let dims = dimensions(jpg) ?? core.Size { width: 0, height: 0 }
+    assert dims.width == 16 && dims.height == 16
+    let img = decode_jpeg(jpg)?
+    assert img.width == 16 && img.height == 16
+    let (r0, g0, b0, a0) = rgba_at(img, 4, 4)
+    assert r0 >= 230 && g0 <= 25 && b0 <= 25 && a0 == 255
+    let (r1, g1, b1, a1) = rgba_at(img, 12, 4)
+    assert g1 >= 230 && r1 <= 25 && b1 <= 25 && a1 == 255
+    let (r2, g2, b2, a2) = rgba_at(img, 4, 12)
+    assert b2 >= 230 && r2 <= 25 && g2 <= 25 && a2 == 255
+    let (r3, g3, b3, a3) = rgba_at(img, 12, 12)
+    assert r3 >= 230 && g3 >= 230 && b3 >= 230 && a3 == 255
+}
+
+test "jpeg progressive decodes quadrants" {
+    let jpg = b64("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wgARCAAQABADASIAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAABwgJ/8QAFQEBAQAAAAAAAAAAAAAAAAAAAAH/2gAMAwEAAhADEAAAATljl7S1P//EABQQAQAAAAAAAAAAAAAAAAAAACD/2gAIAQEAAQUCH//EAB0RAAECBwAAAAAAAAAAAAAAABIREwAEBhYhYnL/2gAIAQMBAT8BrCZvRjDTRbKQ8ogx/8QAHREAAQIHAAAAAAAAAAAAAAAAEgYRABMVJDFCYv/aAAgBAgEBPwFTIanSbkiLVsN1H//EABQQAQAAAAAAAAAAAAAAAAAAACD/2gAIAQEABj8CH//EABQQAQAAAAAAAAAAAAAAAAAAACD/2gAIAQEAAT8hH//aAAwDAQACAAMAAAAQ1//EABkRAAEFAAAAAAAAAAAAAAAAABEhQZGhsf/aAAgBAwEBPxDf+ukCWC//xAAXEQEAAwAAAAAAAAAAAAAAAAARAIHR/9oACAECAQE/EMYK2rP/xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAE/EB//2Q==")
+    let dims = dimensions(jpg) ?? core.Size { width: 0, height: 0 }
+    assert dims.width == 16 && dims.height == 16
+    let img = decode_jpeg(jpg)?
+    assert img.width == 16 && img.height == 16
+    let (r0, g0, b0, a0) = rgba_at(img, 4, 4)
+    assert r0 >= 230 && g0 <= 25 && b0 <= 25 && a0 == 255
+    let (r1, g1, b1, a1) = rgba_at(img, 12, 4)
+    assert g1 >= 230 && r1 <= 25 && b1 <= 25 && a1 == 255
+    let (r2, g2, b2, a2) = rgba_at(img, 4, 12)
+    assert b2 >= 230 && r2 <= 25 && g2 <= 25 && a2 == 255
+    let (r3, g3, b3, a3) = rgba_at(img, 12, 12)
+    assert r3 >= 230 && g3 >= 230 && b3 >= 230 && a3 == 255
+}
+
+test "jpeg grayscale decodes" {
+    let jpg = b64("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsKDAkKCgr/wAALCAAIAAgBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/ACv/2Q==")
+    let img = decode_jpeg(jpg)?
+    assert img.width == 8 && img.height == 8
+    let (r, g, b, a) = rgba_at(img, 0, 0)
+    assert near(r, 128, 5) && near(g, 128, 5) && near(b, 128, 5) && a == 255
+    let (r2, g2, b2, a2) = rgba_at(img, 7, 7)
+    assert near(r2, 128, 5) && near(g2, 128, 5) && near(b2, 128, 5) && a2 == 255
+}
+
+test "jpeg rejects corrupt and oversized inputs" {
+    let jpg = b64("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAQABADAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD50r8MP9Uz7Gr8SP8AmPPy8r/ozP7lP6W6/wArD7g//9k=")
+    let cut = jpg[0..100]
+    assert decode_kind(cut) == "malformed: jpeg"
+    let bomb: Vec<u8> = [0xFFu8, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x9C, 0x40, 0x9C, 0x40, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9]
+    assert decode_kind(bomb) == "toolarge"
+    assert dimensions(bomb) == .None
+    let junk: Vec<u8> = [1u8, 2, 3]
+    assert decode_kind(junk) == "unsupported: unknown"
+}
+
+// ---------------------------------------------------------------------------
+// GIF
+// ---------------------------------------------------------------------------
+
+test "gif decodes palette transparency and interlace" {
+    let pal: Vec<u8> = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]
+    let order: [u64; 8] = [0, 4, 2, 6, 1, 3, 5, 7]
+    let stored = Vec.new<u8>()
+    for y in order {
+        let x: u64 = 0
+        while x < 8 {
+            stored.push(((x + y) % 4).to_u8())
+            x += 1
+        }
+    }
+    let out = Vec.new<u8>()
+    gif_begin(mut out, 8, 8, pal)
+    gif_write_image(mut out, 0, 0, 8, 8, true, b"", 2, stored)
+    gif_end(mut out)
+    assert sniff(out) == Format.Gif
+    let dims = dimensions(out) ?? core.Size { width: 0, height: 0 }
+    assert dims.width == 8 && dims.height == 8
+    let img = decode_gif(out)?
+    assert img.width == 8 && img.height == 8 && img.rgba.len() == 256
+    let y2: u64 = 0
+    while y2 < 8 {
+        let x2: u64 = 0
+        while x2 < 8 {
+            let idx = (x2 + y2) % 4
+            if idx == 0 {
+                assert px_is(img, x2, y2, 255, 0, 0, 255)
+            } else if idx == 1 {
+                assert px_is(img, x2, y2, 0, 255, 0, 255)
+            } else if idx == 2 {
+                assert px_is(img, x2, y2, 0, 0, 255, 255)
+            } else {
+                assert px_is(img, x2, y2, 255, 255, 0, 255)
+            }
+            x2 += 1
+        }
+        y2 += 1
+    }
+    let t = Vec.new<u8>()
+    gif_begin(mut t, 4, 2, pal)
+    gif_control(mut t, 1, 0, 2)
+    let idxs: Vec<u8> = [0u8, 1, 2, 3, 3, 2, 1, 0]
+    gif_write_image(mut t, 0, 0, 4, 2, false, b"", 2, idxs)
+    gif_end(mut t)
+    let timg = decode_gif(t)?
+    assert px_is(timg, 0, 0, 255, 0, 0, 255)
+    assert px_is(timg, 1, 0, 0, 255, 0, 255)
+    assert px_is(timg, 2, 0, 0, 0, 255, 0)
+    assert px_is(timg, 3, 0, 255, 255, 0, 255)
+    assert px_is(timg, 0, 1, 255, 255, 0, 255)
+    assert px_is(timg, 1, 1, 0, 0, 255, 0)
+    assert px_is(timg, 2, 1, 0, 255, 0, 255)
+    assert px_is(timg, 3, 1, 255, 0, 0, 255)
+    assert decode(t)? == timg
+}
+
+test "gif animation frames composite with delays and disposal" {
+    let pal: Vec<u8> = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]
+    let out = Vec.new<u8>()
+    gif_begin(mut out, 4, 4, pal)
+    gif_loop(mut out, 3)
+    gif_control(mut out, 1, 10, 2)
+    let f0: Vec<u8> = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    gif_write_image(mut out, 0, 0, 4, 4, false, b"", 2, f0)
+    gif_control(mut out, 1, 5, 2)
+    let f1: Vec<u8> = [1u8, 2, 2, 1]
+    gif_write_image(mut out, 1, 1, 2, 2, false, b"", 2, f1)
+    gif_end(mut out)
+    let anim = decode_gif_frames(out)?
+    assert anim.width == 4 && anim.height == 4
+    assert anim.frames.len() == 2
+    assert anim.loop_count == .Some(3)
+    assert anim.frames[0].width == 4 && anim.frames[0].height == 4
+    assert anim.frames[0].delay_ms == 100
+    assert anim.frames[0].disposal == GifDisposal.Keep
+    assert anim.frames[1].delay_ms == 50
+    assert frame_px_is(anim.frames[0], 0, 0, 255, 0, 0, 255)
+    assert frame_px_is(anim.frames[0], 3, 3, 255, 0, 0, 255)
+    assert frame_px_is(anim.frames[1], 0, 0, 255, 0, 0, 255)
+    assert frame_px_is(anim.frames[1], 1, 1, 0, 255, 0, 255)
+    assert frame_px_is(anim.frames[1], 2, 1, 255, 0, 0, 255)
+    assert frame_px_is(anim.frames[1], 1, 2, 255, 0, 0, 255)
+    assert frame_px_is(anim.frames[1], 2, 2, 0, 255, 0, 255)
+    assert frame_px_is(anim.frames[1], 3, 3, 255, 0, 0, 255)
+    let first = decode_gif(out)?
+    assert first.width == 4 && px_is(first, 0, 0, 255, 0, 0, 255)
+}
+
+test "gif rejects corrupt and oversized inputs" {
+    let short: Vec<u8> = [0x47u8, 0x49, 0x46, 0x38, 0x39, 0x61]
+    assert sniff(short) == Format.Gif
+    assert dimensions(short) == .None
+    assert decode_kind(short) == "malformed: gif"
+    let bomb: Vec<u8> = [0x47u8, 0x49, 0x46, 0x38, 0x39, 0x61, 0x50, 0xC3, 0x50, 0xC3]
+    assert dimensions(bomb) == .None
+    assert decode_kind(bomb) == "toolarge"
+    let pal: Vec<u8> = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]
+    let noframes = Vec.new<u8>()
+    gif_begin(mut noframes, 2, 2, pal)
+    gif_end(mut noframes)
+    assert decode_kind(noframes) == "malformed: gif"
+}
+
+// ---------------------------------------------------------------------------
+// BMP
+// ---------------------------------------------------------------------------
+
+test "bmp 32-bit rgb and v4 bitfields" {
+    let d1 = dib40(2, 1, 32, 0, 0, 0)
+    let px1: Vec<u8> = [1u8, 2, 3, 4, 5, 6, 7, 8]
+    let b1 = bmp_file(d1, px1)
+    let img1 = decode_bmp(b1)?
+    assert img1.width == 2 && img1.height == 1
+    assert px_is(img1, 0, 0, 3, 2, 1, 255)
+    assert px_is(img1, 1, 0, 7, 6, 5, 255)
+    let d2 = dib40(1, 1, 32, 3, 0, 4)
+    push_u32_le(mut d2, 0x00FF0000)
+    push_u32_le(mut d2, 0x0000FF00)
+    push_u32_le(mut d2, 0x000000FF)
+    push_u32_le(mut d2, 0xFF000000)
+    let z: u64 = 0
+    while z < 52 {
+        d2.push(0)
+        z += 1
+    }
+    d2[0] = 108
+    let px2: Vec<u8> = [10u8, 20, 30, 128]
+    let b2 = bmp_file(d2, px2)
+    let img2 = decode_bmp(b2)?
+    assert px_is(img2, 0, 0, 30, 20, 10, 128)
+    let dims = dimensions(b2) ?? core.Size { width: 0, height: 0 }
+    assert dims.width == 1 && dims.height == 1
+    assert decode(b2)? == img2
+}
+
+test "bmp top-down and palette" {
+    let d1 = dib40(2, -2, 24, 0, 0, 0)
+    let px1: Vec<u8> = [0u8, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0]
+    let b1 = bmp_file(d1, px1)
+    let img1 = decode_bmp(b1)?
+    assert img1.width == 2 && img1.height == 2
+    assert px_is(img1, 0, 0, 255, 0, 0, 255)
+    assert px_is(img1, 1, 0, 255, 0, 0, 255)
+    assert px_is(img1, 0, 1, 0, 0, 255, 255)
+    assert px_is(img1, 1, 1, 0, 0, 255, 255)
+    let dims = dimensions(b1) ?? core.Size { width: 0, height: 0 }
+    assert dims.width == 2 && dims.height == 2
+    let d2 = dib40(2, 1, 8, 0, 2, 0)
+    let pal: Vec<u8> = [0u8, 0, 255, 0, 0, 255, 0, 0]
+    let row: Vec<u8> = [0u8, 1, 0, 0]
+    let b2 = bmp_file_extra(d2, pal, row)
+    let img2 = decode_bmp(b2)?
+    assert img2.width == 2 && img2.height == 1
+    assert px_is(img2, 0, 0, 255, 0, 0, 255)
+    assert px_is(img2, 1, 0, 0, 255, 0, 255)
+}
+
+test "bmp rejects corrupt and oversized inputs" {
+    let d = dib40(50000, 50000, 24, 0, 0, 0)
+    let bomb = bmp_file(d, b"")
+    assert decode_kind(bomb) == "toolarge"
+    assert dimensions(bomb) == .None
+    let d2 = dib40(2, 2, 24, 0, 0, 0)
+    let cut = bmp_file(d2, b"")
+    assert decode_kind(cut) == "malformed: bmp"
+    let zero = bmp_file(dib40(0, 2, 24, 0, 0, 0), b"")
+    assert decode_kind(zero) == "malformed: bmp"
+    let junk: Vec<u8> = [1u8, 2, 3]
+    assert decode_kind(junk) == "unsupported: unknown"
+}
+
+// ---------------------------------------------------------------------------
+// ICO
+// ---------------------------------------------------------------------------
+
+test "ico decodes 32-bit dib with alpha" {
+    let xor_rows: Vec<u8> = [255u8, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 0, 255, 0, 128]
+    let and_rows: Vec<u8> = [0u8, 0, 0, 0, 0, 0, 0, 0]
+    let payload = ico_dib(2, 2, 32, b"", xor_rows, and_rows)
+    let entries = Vec.new<IcoTestEntry>()
+    entries.push(IcoTestEntry { w: 2, h: 2, bpp: 32, payload: payload })
+    let ico = ico_build(entries)
+    assert sniff(ico) == Format.Ico
+    let dims = dimensions(ico) ?? core.Size { width: 0, height: 0 }
+    assert dims.width == 2 && dims.height == 2
+    let img = decode_ico(ico)?
+    assert img.width == 2 && img.height == 2 && img.rgba.len() == 16
+    assert px_is(img, 0, 0, 255, 0, 0, 255)
+    assert px_is(img, 1, 0, 0, 255, 0, 128)
+    assert px_is(img, 0, 1, 0, 0, 255, 0)
+    assert px_is(img, 1, 1, 255, 255, 255, 255)
+    assert decode(ico)? == img
+}
+
+test "ico decodes 24-bit dib with and mask" {
+    let xor_rows: Vec<u8> = [255u8, 0, 0, 255, 255, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0]
+    let and_rows: Vec<u8> = [0x40u8, 0, 0, 0, 0x80, 0, 0, 0]
+    let payload = ico_dib(2, 2, 24, b"", xor_rows, and_rows)
+    let entries = Vec.new<IcoTestEntry>()
+    entries.push(IcoTestEntry { w: 2, h: 2, bpp: 24, payload: payload })
+    let img = decode_ico(ico_build(entries))?
+    assert px_is(img, 0, 0, 255, 0, 0, 0)
+    assert px_is(img, 1, 0, 0, 255, 0, 255)
+    assert px_is(img, 0, 1, 0, 0, 255, 255)
+    assert px_is(img, 1, 1, 255, 255, 255, 0)
+}
+
+test "ico decodes palette dib and embedded png" {
+    let palette: Vec<u8> = [0u8, 0, 255, 0, 0, 255, 0, 0]
+    let xor_rows: Vec<u8> = [0u8, 1, 0, 0]
+    let and_rows: Vec<u8> = [0u8, 0, 0, 0]
+    let payload = ico_dib(2, 1, 8, palette, xor_rows, and_rows)
+    let entries = Vec.new<IcoTestEntry>()
+    entries.push(IcoTestEntry { w: 2, h: 1, bpp: 8, payload: payload })
+    let img = decode_ico(ico_build(entries))?
+    assert img.width == 2 && img.height == 1
+    assert px_is(img, 0, 0, 255, 0, 0, 255)
+    assert px_is(img, 1, 0, 0, 255, 0, 255)
+    let png_ico = b64("AAABAAEAEBAAAAAAIABmAAAAFgAAAIlQTkcNChoKAAAADUlIRFIAAAAQAAAAEAgGAAAAH/P/YQAAAC1JREFUeJxj/M/A8J8BD2DEL83AxEAhYBo1gGHgw4CFCDWNNHUB06gBDAMfBgA9rgOhKHjQxAAAAABJRU5ErkJggg==")
+    let dims = dimensions(png_ico) ?? core.Size { width: 0, height: 0 }
+    assert dims.width == 16 && dims.height == 16
+    let pimg = decode_ico(png_ico)?
+    assert pimg.width == 16 && pimg.height == 16
+    assert px_is(pimg, 0, 0, 255, 0, 0, 255)
+    assert px_is(pimg, 15, 0, 0, 0, 255, 255)
+    assert px_is(pimg, 15, 15, 0, 0, 255, 128)
+    assert decode(png_ico)? == pimg
+}
+
+test "ico selects largest entry and rejects malformed" {
+    let xor1: Vec<u8> = [0u8, 0, 255, 255]
+    let and1: Vec<u8> = [0u8, 0, 0, 0]
+    let p1 = ico_dib(1, 1, 32, b"", xor1, and1)
+    let xor2: Vec<u8> = [0u8, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255]
+    let and2: Vec<u8> = [0u8, 0, 0, 0, 0, 0, 0, 0]
+    let p2 = ico_dib(2, 2, 32, b"", xor2, and2)
+    let entries = Vec.new<IcoTestEntry>()
+    entries.push(IcoTestEntry { w: 1, h: 1, bpp: 32, payload: p1 })
+    entries.push(IcoTestEntry { w: 2, h: 2, bpp: 32, payload: p2 })
+    let img = decode_ico(ico_build(entries))?
+    assert img.width == 2 && img.height == 2
+    assert px_is(img, 0, 0, 255, 0, 0, 255)
+    assert px_is(img, 1, 1, 255, 0, 0, 255)
+    let empty: Vec<u8> = [0u8, 0, 1, 0, 0, 0]
+    assert decode_kind(empty) == "malformed: ico directory"
+    let oob: Vec<u8> = [0u8, 0, 1, 0, 1, 0, 2, 2, 0, 0, 1, 0, 32, 0, 16, 0, 0, 0, 250, 0, 0, 0]
+    assert decode_kind(oob) == "malformed: ico directory"
+    let xor3: Vec<u8> = [0u8, 0, 255, 255]
+    let and3: Vec<u8> = [0u8, 0, 0, 0]
+    let odd = ico_dib(1, 1, 32, b"", xor3, and3)
+    odd[8] = 3
+    let odd_entries = Vec.new<IcoTestEntry>()
+    odd_entries.push(IcoTestEntry { w: 1, h: 1, bpp: 32, payload: odd })
+    assert decode_kind(ico_build(odd_entries)) == "malformed: ico dib height"
+    let png_bomb = build_png(50000, 50000, 8, 6, 0, b"", b"", b"")
+    let bomb_entries = Vec.new<IcoTestEntry>()
+    bomb_entries.push(IcoTestEntry { w: 0, h: 0, bpp: 32, payload: png_bomb })
+    assert decode_kind(ico_build(bomb_entries)) == "toolarge"
+}
+
+// ---------------------------------------------------------------------------
+// WebP
+// ---------------------------------------------------------------------------
+
+test "webp lossless decodes exact rgba" {
+    let webp = b64("UklGRlgAAABXRUJQVlA4TEsAAAAvA8AAEH9AkG1TiOMM/5Bm2rbxPUwBNoAFRpBtc5KCHX8kBJI2Nt/fPHZbFOKSuIjLdStLkLfpDwQBEHGeXBhQYcGKBy8R/Y+4GnEA")
+    assert sniff(webp) == Format.Webp
+    let dims = dimensions(webp) ?? core.Size { width: 0, height: 0 }
+    assert dims.width == 4 && dims.height == 4
+    let img = decode_webp(webp)?
+    assert img.width == 4 && img.height == 4 && img.rgba.len() == 64
+    let y: u64 = 0
+    while y < 4 {
+        let x: u64 = 0
+        while x < 4 {
+            let a: u8 = if (x + y) % 3 == 0 { 128 } else { 255 }
+            assert px_is(img, x, y, (x * 60 + 10).to_u8(), (y * 60 + 20).to_u8(), ((x + y) * 30).to_u8(), a)
+            x += 1
+        }
+        y += 1
+    }
+    assert decode(webp)? == img
+}
+
+test "webp lossy decodes quadrants" {
+    let webp = b64("UklGRkIAAABXRUJQVlA4IDYAAADwAQCdASoQABAAAQAcJaACdLoB9AAE6AAA/bP/++U//tO///mJG/+mkb2J5fCf/ugTwfnSwAA=")
+    let dims = dimensions(webp) ?? core.Size { width: 0, height: 0 }
+    assert dims.width == 16 && dims.height == 16
+    let img = decode_webp(webp)?
+    assert img.width == 16 && img.height == 16
+    let (r0, g0, b0, a0) = rgba_at(img, 4, 4)
+    assert r0 >= 230 && g0 <= 25 && b0 <= 25 && a0 == 255
+    let (r1, g1, b1, a1) = rgba_at(img, 12, 4)
+    assert g1 >= 230 && r1 <= 25 && b1 <= 25 && a1 == 255
+    let (r2, g2, b2, a2) = rgba_at(img, 4, 12)
+    assert b2 >= 230 && r2 <= 25 && g2 <= 25 && a2 == 255
+    let (r3, g3, b3, a3) = rgba_at(img, 12, 12)
+    assert r3 >= 230 && g3 >= 230 && b3 >= 230 && a3 == 255
+}
+
+test "webp rejects corrupt and oversized inputs" {
+    let webp = b64("UklGRlgAAABXRUJQVlA4TEsAAAAvA8AAEH9AkG1TiOMM/5Bm2rbxPUwBNoAFRpBtc5KCHX8kBJI2Nt/fPHZbFOKSuIjLdStLkLfpDwQBEHGeXBhQYcGKBy8R/Y+4GnEA")
+    let cut = webp[0..20]
+    assert decode_kind(cut) == "malformed: webp"
+    let bomb = Vec.new<u8>()
+    bomb.push_bytes(b"RIFF")
+    push_u32_le(mut bomb, 22)
+    bomb.push_bytes(b"WEBPVP8X")
+    push_u32_le(mut bomb, 10)
+    bomb.push(0)
+    bomb.push(0)
+    bomb.push(0)
+    bomb.push(0)
+    bomb.push(0x4F)
+    bomb.push(0xC3)
+    bomb.push(0x00)
+    bomb.push(0x4F)
+    bomb.push(0xC3)
+    bomb.push(0x00)
+    assert dimensions(bomb) == .None
+    assert decode_kind(bomb) == "toolarge"
+    let junk: Vec<u8> = [1u8, 2, 3]
+    assert decode_kind(junk) == "unsupported: unknown"
+}
+
+test "dimensions reports headers for every supported format" {
+    let rows: Vec<u8> = [0u8, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 255, 128, 255, 255, 255, 0]
+    let png = build_png(2, 2, 8, 6, 0, rows, b"", b"")
+    let d1 = dimensions(png) ?? core.Size { width: 0, height: 0 }
+    assert d1.width == 2 && d1.height == 2
+    let jpg = b64("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAQABADAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD50r8MP9Uz7Gr8SP8AmPPy8r/ozP7lP6W6/wArD7g//9k=")
+    let d2 = dimensions(jpg) ?? core.Size { width: 0, height: 0 }
+    assert d2.width == 16 && d2.height == 16
+    let webp = b64("UklGRlgAAABXRUJQVlA4TEsAAAAvA8AAEH9AkG1TiOMM/5Bm2rbxPUwBNoAFRpBtc5KCHX8kBJI2Nt/fPHZbFOKSuIjLdStLkLfpDwQBEHGeXBhQYcGKBy8R/Y+4GnEA")
+    let d3 = dimensions(webp) ?? core.Size { width: 0, height: 0 }
+    assert d3.width == 4 && d3.height == 4
+    let d4 = dimensions(b64("AAABAAEAEBAAAAAAIABmAAAAFgAAAIlQTkcNChoKAAAADUlIRFIAAAAQAAAAEAgGAAAAH/P/YQAAAC1JREFUeJxj/M/A8J8BD2DEL83AxEAhYBo1gGHgw4CFCDWNNHUB06gBDAMfBgA9rgOhKHjQxAAAAABJRU5ErkJggg==")) ?? core.Size { width: 0, height: 0 }
+    assert d4.width == 16 && d4.height == 16
+    assert dimensions(b"hello") == .None
+    assert dimensions(b"") == .None
+}

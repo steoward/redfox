@@ -1,0 +1,18 @@
+namespace blood_image
+
+/// Small helpers needed by the vendored decoder subset (from official resample/flatten).
+priv fn word4(v: u32) -> simd<u32, 4> {
+    std.simd.u32x4.splat(v)
+}
+
+/// True iff every fourth byte (alpha) in the 4-byte pixels of `pixels` equals `255`.
+pub fn opaque_fast(pixels: [u8]) -> bool {
+    let n = pixels.len()
+    if n % 4 != 0 { return false }
+    let i: u64 = 3
+    while i < n {
+        if pixels[i] != 255 { return false }
+        i += 4
+    }
+    true
+}

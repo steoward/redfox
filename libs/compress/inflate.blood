@@ -1,0 +1,585 @@
+namespace compress
+
+/// Maximum backward distance of RFC 1951 (the LZ77 window).
+pub const WINDOW: u64 = 32_768
+const WINDOW_MASK: u64 = 32_767
+
+/// Length base values for literal/length codes 257..285 (RFC 1951 §3.2.5).
+pub const LENGTH_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+pub const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+/// Distance base values for distance codes 0..29.
+pub const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+pub const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+/// Order in which code-length-code lengths are stored in a dynamic block header.
+pub const CL_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+@derive(Copy, Eq, Show)
+priv enum TableKind {
+    CodeLengths,
+    Literals,
+    Distances,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Step {
+    NeedInput,
+    StreamDone,
+}
+
+@derive(Copy, Eq, Show)
+priv enum InflateState {
+    BlockHeader,
+    StoredHeader,
+    StoredCopy,
+    DynamicHeader,
+    DynamicCounts,
+    DynamicLengths,
+    HuffLit,
+    HuffDist,
+    Done,
+}
+
+/// LSB-first bit reader over a growable byte buffer. `pos` is the byte holding the next
+/// unconsumed bit and `bit` (0..7) the bit offset inside that byte. Bytes past `pos` are
+/// never prefetched, so wrapper code can peek/parse headers directly from `input[pos..]`.
+priv struct BitReader {
+    input: Vec<u8>,
+    pos: u64,
+    bit: u32,
+}
+
+priv fn BitReader.new() -> BitReader {
+    BitReader { input: Vec.new<u8>(), pos: 0, bit: 0 }
+}
+
+/// Number of unread bits (0 when at the end of input).
+priv fn BitReader.available(br: BitReader) -> u64 {
+    if br.pos >= br.input.len() { return 0 }
+    (br.input.len() - br.pos) * 8 - br.bit.to_u64()
+}
+
+/// Peeks `n` bits (n <= 16) without consuming; bits past the end of input read as zero.
+priv fn BitReader.peek_bits(br: BitReader, n: u32) -> u32 {
+    let len = br.input.len()
+    let b0: u32 = if br.pos < len { br.input[br.pos].to_u32() } else { 0 }
+    let b1: u32 = if br.pos + 1 < len { br.input[br.pos + 1].to_u32() } else { 0 }
+    let b2: u32 = if br.pos + 2 < len { br.input[br.pos + 2].to_u32() } else { 0 }
+    let w: u32 = b0 | (b1 << 8) | (b2 << 16)
+    (w >> br.bit) & ((1u32 << n) - 1)
+}
+
+priv fn BitReader.consume(mut br: BitReader, n: u32) {
+    let t: u32 = br.bit + n
+    br.pos += (t >> 3).to_u64()
+    br.bit = t & 7
+}
+
+priv fn BitReader.read_bits(mut br: BitReader, n: u32) -> u32 {
+    let v = br.peek_bits(n)
+    br.consume(n)
+    v
+}
+
+/// Discards bits up to the next byte boundary.
+priv fn BitReader.align(mut br: BitReader) {
+    if br.bit != 0 {
+        br.pos += 1
+        br.bit = 0
+    }
+}
+
+/// Reads one whole byte (caller must be byte-aligned). `.None` means more input is needed;
+/// at `eof` a missing byte is `Truncated`.
+priv fn bit_read_byte(mut br: BitReader, eof: bool) -> Option<u8> fails { Error } {
+    if br.bit != 0 { fail .Malformed { what: "unaligned byte read" } }
+    if br.pos < br.input.len() {
+        let b = br.input[br.pos]
+        br.pos += 1
+        return .Some(b)
+    }
+    if eof { fail .Truncated { what: "compressed stream" } }
+    .None
+}
+
+priv fn reverse15(x: u32) -> u32 {
+    let v = x & 0x7FFF
+    let r: u32 = 0
+    let i: u32 = 0
+    while i < 15 {
+        r = (r << 1) | (v & 1)
+        v = v >> 1
+        i += 1
+    }
+    r
+}
+
+/// Canonical Huffman decode table (RFC 1951 §3.2.2). Codes are stored MSB-first; `decode`
+/// peeks 15 stream bits and bit-reverses them to match canonical code values.
+priv struct HuffTable {
+    counts: [u16; 16],
+    first_code: [u32; 16],
+    first_index: [u16; 16],
+    symbols: Vec<u16>,
+    max_bits: u32,
+    empty: bool,
+}
+
+priv fn huff_empty() -> HuffTable {
+    HuffTable {
+        counts: [0; 16],
+        first_code: [0; 16],
+        first_index: [0; 16],
+        symbols: Vec.new<u16>(),
+        max_bits: 0,
+        empty: true,
+    }
+}
+
+/// Builds a canonical decode table from per-symbol code lengths. Over-subscribed tables are
+/// always rejected; incomplete tables are rejected except for literal/distance alphabets
+/// with exactly one code of length 1 (the zlib rule); an all-zero distance table is allowed
+/// (a block with no matches).
+priv fn build_table(lengths: [u8], kind: TableKind) -> HuffTable fails { Error } {
+    let n = lengths.len()
+    let counts: [u16; 16] = [0; 16]
+    let total_syms: u64 = 0
+    let max_len: u32 = 0
+    let i: u64 = 0
+    while i < n {
+        let l = lengths[i].to_u32()
+        if l > 15 { fail .Malformed { what: "huffman code length" } }
+        if l > 0 {
+            counts[l.to_u64()] += 1
+            total_syms += 1
+            if l > max_len { max_len = l }
+        }
+        i += 1
+    }
+    let left: i64 = 1
+    let len: u32 = 1
+    while len <= 15 {
+        left = left * 2 - counts[len.to_u64()].to_i64()
+        if left < 0 { fail .Malformed { what: "oversubscribed huffman table" } }
+        len += 1
+    }
+    if total_syms == 0 {
+        if kind != .Distances { fail .Malformed { what: "empty huffman table" } }
+        return huff_empty()
+    }
+    if left > 0 {
+        if kind == .CodeLengths || max_len != 1 || counts[1] != 1 {
+            fail .Malformed { what: "incomplete huffman table" }
+        }
+    }
+    let first_code: [u32; 16] = [0; 16]
+    let first_index: [u16; 16] = [0; 16]
+    let code: u32 = 0
+    let idx: u32 = 0
+    let l2: u32 = 1
+    while l2 <= 15 {
+        first_code[l2.to_u64()] = code
+        first_index[l2.to_u64()] = idx.to_u16()
+        code = (code + counts[l2.to_u64()].to_u32()) << 1
+        idx += counts[l2.to_u64()].to_u32()
+        l2 += 1
+    }
+    let symbols: Vec<u16> = Vec.with_capacity<u16>(total_syms)
+    let l3: u32 = 1
+    while l3 <= 15 {
+        if counts[l3.to_u64()] != 0 {
+            let s: u64 = 0
+            while s < n {
+                if lengths[s].to_u32() == l3 { symbols.push(s.to_u16()) }
+                s += 1
+            }
+        }
+        l3 += 1
+    }
+    HuffTable { counts, first_code, first_index, symbols, max_bits: max_len, empty: false }
+}
+
+/// Decodes one symbol, consuming its bits. Returns `.None` when more input is needed and the
+/// stream has not ended; at `eof` an incomplete or invalid code fails.
+priv fn BitReader.decode(mut br: BitReader, t: HuffTable, eof: bool) -> Option<u16> fails { Error } {
+    if t.empty { fail .Malformed { what: "empty huffman table" } }
+    let av64 = br.available()
+    let avail: u32 = if av64 > 15 { 15 } else { av64.to_u32() }
+    let rev = reverse15(br.peek_bits(15))
+    let limit: u32 = if avail < t.max_bits { avail } else { t.max_bits }
+    let len: u32 = 1
+    while len <= limit {
+        let cnt = t.counts[len.to_u64()].to_u32()
+        if cnt != 0 {
+            let c = rev >> (15 - len)
+            let fc = t.first_code[len.to_u64()]
+            if c >= fc && c < fc + cnt {
+                let idx = t.first_index[len.to_u64()].to_u64() + (c - fc).to_u64()
+                let sym = t.symbols[idx]
+                br.consume(len)
+                return .Some(sym)
+            }
+        }
+        len += 1
+    }
+    if avail >= t.max_bits { fail .Malformed { what: "invalid huffman code" } }
+    if eof {
+        if avail == 0 { fail .Truncated { what: "huffman code" } }
+        let prefix = rev >> (15 - avail)
+        let l: u32 = avail + 1
+        while l <= t.max_bits {
+            let cnt = t.counts[l.to_u64()].to_u32()
+            if cnt != 0 {
+                let fc = t.first_code[l.to_u64()]
+                let lo = fc >> (l - avail)
+                let hi = (fc + cnt - 1) >> (l - avail)
+                if prefix >= lo && prefix <= hi { fail .Truncated { what: "huffman code" } }
+            }
+            l += 1
+        }
+        fail .Malformed { what: "invalid huffman code" }
+    }
+    .None
+}
+
+priv fn fixed_lit_table() -> HuffTable fails { Error } {
+    let lens: [u8; 288] = [0; 288]
+    let i: u64 = 0
+    while i < 288 {
+        if i < 144 {
+            lens[i] = 8
+        } else if i < 256 {
+            lens[i] = 9
+        } else if i < 280 {
+            lens[i] = 7
+        } else {
+            lens[i] = 8
+        }
+        i += 1
+    }
+    build_table(lens, .Literals)?
+}
+
+priv fn fixed_dist_table() -> HuffTable fails { Error } {
+    let lens: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        lens[i] = 5
+        i += 1
+    }
+    build_table(lens, .Distances)?
+}
+
+/// Streaming raw-DEFLATE decoder state machine (RFC 1951). It owns its compressed input
+/// buffer, pending output and a 32 KiB sliding history ring so callers can drain output
+/// between `run` calls; `run` returns `NeedInput` when suspended and `StreamDone` after the
+/// final block has been decoded and byte-aligned.
+priv struct Inflater {
+    br: BitReader,
+    eof: bool,
+    state: InflateState,
+    bfinal: bool,
+    stored_remaining: u64,
+    lit: HuffTable,
+    dist: HuffTable,
+    cl: HuffTable,
+    hlit: u32,
+    hdist: u32,
+    hclen: u32,
+    cl_index: u32,
+    cl_lengths: [u8; 19],
+    lengths: Vec<u8>,
+    lengths_pos: u64,
+    pending_len: u64,
+    out: Vec<u8>,
+    hist: Vec<u8>,
+    total_out: u64,
+    max_out: u64,
+}
+
+priv fn inflater_new(max_out: u64) -> Inflater {
+    Inflater {
+        br: BitReader.new(),
+        eof: false,
+        state: .BlockHeader,
+        bfinal: false,
+        stored_remaining: 0,
+        lit: huff_empty(),
+        dist: huff_empty(),
+        cl: huff_empty(),
+        hlit: 0,
+        hdist: 0,
+        hclen: 0,
+        cl_index: 0,
+        cl_lengths: [0; 19],
+        lengths: Vec.new<u8>(),
+        lengths_pos: 0,
+        pending_len: 0,
+        out: Vec.new<u8>(),
+        hist: Vec.with_capacity<u8>(WINDOW),
+        total_out: 0,
+        max_out,
+    }
+}
+
+/// Resets block-level state for a new DEFLATE stream while keeping buffered input, history
+/// and total output (used between gzip members).
+priv fn inflater_reset(mut inf: Inflater) {
+    inf.state = .BlockHeader
+    inf.bfinal = false
+    inf.stored_remaining = 0
+    inf.lengths.clear()
+    inf.lengths_pos = 0
+    inf.pending_len = 0
+}
+
+priv fn Inflater.emit_byte(mut inf: Inflater, b: u8) fails { Error } {
+    if inf.total_out >= inf.max_out { fail .OutputTooLarge { limit: inf.max_out } }
+    inf.out.push(b)
+    if inf.hist.len() < WINDOW {
+        inf.hist.push(b)
+    } else {
+        inf.hist[inf.total_out & WINDOW_MASK] = b
+    }
+    inf.total_out += 1
+}
+
+/// Copies a back-reference of `len` bytes from `dist` bytes back; overlapping copies (dist <
+/// len, e.g. RLE runs) are byte-by-byte so newly written bytes feed the copy.
+priv fn Inflater.copy_match(mut inf: Inflater, dist: u64, len: u64) fails { Error } {
+    if dist == 0 || dist > WINDOW || dist > inf.total_out {
+        fail .Malformed { what: "distance too far back" }
+    }
+    if inf.total_out + len > inf.max_out { fail .OutputTooLarge { limit: inf.max_out } }
+    let i: u64 = 0
+    while i < len {
+        let back = inf.total_out - dist
+        let idx = if inf.hist.len() < WINDOW { back } else { back & WINDOW_MASK }
+        let b = inf.hist[idx]
+        inf.out.push(b)
+        if inf.hist.len() < WINDOW {
+            inf.hist.push(b)
+        } else {
+            inf.hist[inf.total_out & WINDOW_MASK] = b
+        }
+        inf.total_out += 1
+        i += 1
+    }
+}
+
+/// Returns `.Some(Step.NeedInput)` when `n` bits are not yet available and more input may
+/// arrive; fails `Truncated` when the stream ended without them.
+priv fn Inflater.require_bits(mut inf: Inflater, n: u32) -> Option<Step> fails { Error } {
+    if inf.br.available() >= n.to_u64() { return .None }
+    if inf.eof { fail .Truncated { what: "deflate stream" } }
+    .Some(Step.NeedInput)
+}
+
+priv fn Inflater.finish_block(mut inf: Inflater) {
+    if inf.bfinal {
+        inf.br.align()
+        inf.state = .Done
+    } else {
+        inf.state = .BlockHeader
+    }
+}
+
+/// Runs the state machine until it needs more input or the final block is complete.
+priv fn inflater_run(mut inf: Inflater) -> Step fails { Error } {
+    while true {
+        let st = inf.state
+        match st {
+            .BlockHeader => {
+                let need = inf.require_bits(3)?
+                if need is .Some(step) { return step }
+                let bfinal = inf.br.read_bits(1) == 1
+                let btype = inf.br.read_bits(2)
+                inf.bfinal = bfinal
+                if btype == 0 {
+                    inf.state = .StoredHeader
+                } else if btype == 1 {
+                    inf.lit = fixed_lit_table()?
+                    inf.dist = fixed_dist_table()?
+                    inf.state = .HuffLit
+                } else if btype == 2 {
+                    inf.state = .DynamicHeader
+                } else {
+                    fail .Malformed { what: "invalid deflate block type" }
+                }
+            },
+            .StoredHeader => {
+                inf.br.align()
+                let need = inf.require_bits(32)?
+                if need is .Some(step) { return step }
+                let len = inf.br.read_bits(16)
+                let nlen = inf.br.read_bits(16)
+                if (len ^ 0xFFFF) != nlen { fail .Malformed { what: "stored block length check" } }
+                inf.stored_remaining = len.to_u64()
+                if inf.stored_remaining == 0 {
+                    inf.finish_block()
+                } else {
+                    inf.state = .StoredCopy
+                }
+            },
+            .StoredCopy => {
+                while inf.stored_remaining > 0 {
+                    if inf.br.available() < 8 {
+                        if inf.eof { fail .Truncated { what: "stored block" } }
+                        return .NeedInput
+                    }
+                    let b = inf.br.read_bits(8).to_u8()
+                    inf.emit_byte(b)?
+                    inf.stored_remaining -= 1
+                }
+                inf.finish_block()
+            },
+            .DynamicHeader => {
+                let need = inf.require_bits(14)?
+                if need is .Some(step) { return step }
+                let hlit = inf.br.read_bits(5) + 257
+                let hdist = inf.br.read_bits(5) + 1
+                let hclen = inf.br.read_bits(4) + 4
+                if hlit > 286 || hdist > 30 { fail .Malformed { what: "dynamic huffman counts" } }
+                inf.hlit = hlit
+                inf.hdist = hdist
+                inf.hclen = hclen
+                inf.cl_index = 0
+                inf.cl_lengths = [0; 19]
+                inf.state = .DynamicCounts
+            },
+            .DynamicCounts => {
+                while inf.cl_index < inf.hclen {
+                    let need = inf.require_bits(3)?
+                    if need is .Some(step) { return step }
+                    let idx = CL_ORDER[inf.cl_index.to_u64()].to_u64()
+                    inf.cl_lengths[idx] = inf.br.read_bits(3).to_u8()
+                    inf.cl_index += 1
+                }
+                let cll = inf.cl_lengths
+                inf.cl = build_table(cll, .CodeLengths)?
+                inf.lengths.clear()
+                inf.lengths_pos = 0
+                inf.state = .DynamicLengths
+            },
+            .DynamicLengths => {
+                let total = (inf.hlit + inf.hdist).to_u64()
+                while inf.lengths_pos < total {
+                    if !inf.eof {
+                        let need = inf.require_bits(14)?
+                        if need is .Some(step) { return step }
+                    }
+                    let decoded = inf.br.decode(inf.cl, inf.eof)?
+                    let sym = match decoded {
+                        .Some(s) => s,
+                        .None => {
+                            if inf.eof { fail .Truncated { what: "code lengths" } }
+                            return .NeedInput
+                        },
+                    }
+                    let s = sym.to_u32()
+                    if s <= 15 {
+                        inf.lengths.push(s.to_u8())
+                        inf.lengths_pos += 1
+                    } else {
+                        if s > 18 { fail .Malformed { what: "code length symbol" } }
+                        let extra_bits: u32 = if s == 16 { 2 } else if s == 17 { 3 } else { 7 }
+                        let base: u64 = if s == 16 { 3 } else if s == 17 { 3 } else { 11 }
+                        if inf.br.available() < extra_bits.to_u64() {
+                            if inf.eof { fail .Truncated { what: "code length extra bits" } }
+                            return .NeedInput
+                        }
+                        let extra = inf.br.read_bits(extra_bits).to_u64()
+                        let repeat = base + extra
+                        if inf.lengths_pos + repeat > total { fail .Malformed { what: "code length repeat overflow" } }
+                        if s == 16 {
+                            if inf.lengths_pos == 0 { fail .Malformed { what: "repeat without previous length" } }
+                            let prev = inf.lengths[inf.lengths_pos - 1]
+                            let k: u64 = 0
+                            while k < repeat {
+                                inf.lengths.push(prev)
+                                k += 1
+                            }
+                        } else {
+                            let k: u64 = 0
+                            while k < repeat {
+                                inf.lengths.push(0)
+                                k += 1
+                            }
+                        }
+                        inf.lengths_pos += repeat
+                    }
+                }
+                let total_lit = inf.hlit.to_u64()
+                let all = inf.lengths.clone()
+                let lit_lens = all[0..total_lit]
+                let dist_lens = all[total_lit..all.len()]
+                if lit_lens[256] == 0 { fail .Malformed { what: "missing end-of-block code" } }
+                inf.lit = build_table(lit_lens, .Literals)?
+                inf.dist = build_table(dist_lens, .Distances)?
+                inf.state = .HuffLit
+            },
+            .HuffLit => {
+                if !inf.eof {
+                    let need = inf.require_bits(20)?
+                    if need is .Some(step) { return step }
+                }
+                let decoded = inf.br.decode(inf.lit, inf.eof)?
+                let sym = match decoded {
+                    .Some(s) => s,
+                    .None => {
+                        if inf.eof { fail .Truncated { what: "literal/length code" } }
+                        return .NeedInput
+                    },
+                }
+                let s = sym.to_u32()
+                if s < 256 {
+                    inf.emit_byte(s.to_u8())?
+                } else if s == 256 {
+                    inf.finish_block()
+                } else if s <= 285 {
+                    let li = (s - 257).to_u64()
+                    let extra_bits = LENGTH_EXTRA[li].to_u32()
+                    if inf.br.available() < extra_bits.to_u64() {
+                        if inf.eof { fail .Truncated { what: "length extra bits" } }
+                        return .NeedInput
+                    }
+                    let extra = inf.br.read_bits(extra_bits).to_u64()
+                    inf.pending_len = LENGTH_BASE[li].to_u64() + extra
+                    inf.state = .HuffDist
+                } else {
+                    fail .Malformed { what: "invalid literal/length symbol" }
+                }
+            },
+            .HuffDist => {
+                if !inf.eof {
+                    let need = inf.require_bits(28)?
+                    if need is .Some(step) { return step }
+                }
+                let decoded = inf.br.decode(inf.dist, inf.eof)?
+                let dsym = match decoded {
+                    .Some(s) => s,
+                    .None => {
+                        if inf.eof { fail .Truncated { what: "distance code" } }
+                        return .NeedInput
+                    },
+                }
+                let d = dsym.to_u32()
+                if d >= 30 { fail .Malformed { what: "invalid distance symbol" } }
+                let di = d.to_u64()
+                let extra_bits = DIST_EXTRA[di].to_u32()
+                if inf.br.available() < extra_bits.to_u64() {
+                    if inf.eof { fail .Truncated { what: "distance extra bits" } }
+                    return .NeedInput
+                }
+                let extra = inf.br.read_bits(extra_bits).to_u64()
+                let dist = DIST_BASE[di].to_u64() + extra
+                let len = inf.pending_len
+                inf.copy_match(dist, len)?
+                inf.state = .HuffLit
+            },
+            .Done => {
+                return .StreamDone
+            },
+        }
+    }
+    Step.NeedInput
+}

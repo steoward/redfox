@@ -1,32 +1,66 @@
 namespace compress
 
+/// Errors returned by every codec in this package.
+///
+/// `Malformed` covers corrupt headers, invalid Huffman tables/codes and bad distances;
+/// `Truncated` means the input ended before the stream did; `ChecksumMismatch` means an
+/// Adler-32/CRC-32/ISIZE/header-CRC trailer did not match; `OutputTooLarge` is the
+/// decompression-bomb guard; `Unsupported` marks formats/features not implemented here.
 @derive(Eq, Show)
 pub enum Error {
     Malformed { what: str },
     Unsupported { what: str },
+    Truncated { what: str },
+    ChecksumMismatch { what: str },
+    OutputTooLarge { limit: u64 },
 }
 
+/// Compression format. `Auto` selects the decoder from the stream magic/header.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Auto,
+    Raw,
+    Zlib,
+    Gzip,
+    Zstd,
+    Brotli,
+}
+
+/// Default hard cap on decompressed output (64 MiB) used by the one-shot helpers and
+/// `Decompressor.new()`; it bounds memory against decompression bombs.
+pub const DEFAULT_MAX_OUTPUT: u64 = 67_108_864
+
 /// CRC-32 (IEEE 802.3), used by PNG chunks and gzip trailers.
-@overflow(wrap)
 pub fn crc32(data: [u8]) -> u32 {
-    let crc: u32 = 0xFFFFFFFF
+    crc32_update(0, data)
+}
+
+/// Incremental CRC-32: pass the previous result to continue over more bytes.
+@overflow(wrap)
+pub fn crc32_update(crc: u32, data: [u8]) -> u32 {
+    let c: u32 = crc ^ 0xFFFFFFFF
     for b in data {
-        crc = crc ^ b.to_u32()
+        c = c ^ b.to_u32()
         for _bit in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB88320
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xEDB88320
             } else {
-                crc = crc >> 1
+                c = c >> 1
             }
         }
     }
-    crc ^ 0xFFFFFFFF
+    c ^ 0xFFFFFFFF
 }
 
 /// Adler-32, used by zlib streams.
 pub fn adler32(data: [u8]) -> u32 {
-    let a: u64 = 1
-    let b: u64 = 0
+    adler32_update(1, data)
+}
+
+/// Incremental Adler-32: pass the previous result (1 for a fresh stream).
+pub fn adler32_update(adler: u32, data: [u8]) -> u32 {
+    let a: u64 = (adler & 0xFFFF).to_u64()
+    let b: u64 = (adler >> 16).to_u64()
     for byte in data {
         a = (a + byte.to_u64()) % 65521
         b = (b + a) % 65521
@@ -34,9 +68,107 @@ pub fn adler32(data: [u8]) -> u32 {
     ((b << 16) | a).to_u32()
 }
 
-/// DEFLATE decompression (RFC 1951). Skeleton contract; the inflater lands with the
-/// compress seam worker.
+priv fn run_oneshot(format: Format, data: [u8], max_output: u64) -> Vec<u8> fails { Error } {
+    let d = Decompressor.with_limit(format, max_output)
+    let out = d.push(data)?
+    let tail = d.finish()?
+    out.push_bytes(tail)
+    out
+}
+
+/// Raw DEFLATE decompression (RFC 1951) with a 64 MiB output cap; trailing bytes ignored.
 pub fn inflate(data: [u8]) -> Vec<u8> fails { Error } {
-    let _ = data.len()
-    fail .Unsupported { what: "deflate" }
+    inflate_with_limit(data, DEFAULT_MAX_OUTPUT)?
+}
+
+/// Raw DEFLATE decompression (RFC 1951); output beyond `max_output` bytes fails with
+/// `OutputTooLarge`. Bytes after the final block are ignored.
+pub fn inflate_with_limit(data: [u8], max_output: u64) -> Vec<u8> fails { Error } {
+    run_oneshot(Format.Raw, data, max_output)?
+}
+
+/// zlib-wrapped DEFLATE decompression (RFC 1950) with Adler-32 verification.
+pub fn zlib_decompress(data: [u8]) -> Vec<u8> fails { Error } {
+    zlib_decompress_with_limit(data, DEFAULT_MAX_OUTPUT)?
+}
+
+/// zlib decompression with an explicit output cap.
+pub fn zlib_decompress_with_limit(data: [u8], max_output: u64) -> Vec<u8> fails { Error } {
+    run_oneshot(Format.Zlib, data, max_output)?
+}
+
+/// gzip decompression (RFC 1952) with CRC-32/ISIZE verification; concatenated members are
+/// decoded and trailing non-gzip bytes are rejected.
+pub fn gunzip(data: [u8]) -> Vec<u8> fails { Error } {
+    gunzip_with_limit(data, DEFAULT_MAX_OUTPUT)?
+}
+
+/// gzip decompression with an explicit output cap.
+pub fn gunzip_with_limit(data: [u8], max_output: u64) -> Vec<u8> fails { Error } {
+    run_oneshot(Format.Gzip, data, max_output)?
+}
+
+/// Zstandard decompression (RFC 8878) via `std.compress.zstd`, 64 MiB output cap.
+pub fn zstd_decompress(data: [u8]) -> Vec<u8> fails { Error } {
+    zstd_decompress_with_limit(data, DEFAULT_MAX_OUTPUT)?
+}
+
+/// Zstandard decompression with an explicit output cap.
+pub fn zstd_decompress_with_limit(data: [u8], max_output: u64) -> Vec<u8> fails { Error } {
+    let res = try { std.compress.zstd.decompress(data, max_output)? }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => match e {
+            .Truncated => fail .Truncated { what: "zstd stream" },
+            .OutputTooLarge => fail .OutputTooLarge { limit: max_output },
+            .ChecksumMismatch => fail .ChecksumMismatch { what: "zstd checksum" },
+            .UnsupportedDict => fail .Unsupported { what: "zstd dictionary" },
+            .DictMismatch => fail .Malformed { what: "zstd dictionary mismatch" },
+            .WindowTooLarge => fail .Malformed { what: "zstd window too large" },
+            .BadMagic => fail .Malformed { what: "zstd magic" },
+            .Corrupt => fail .Malformed { what: "zstd stream" },
+        },
+    }
+}
+
+/// Zstandard compression via `std.compress.zstd`.
+pub fn zstd_compress(data: [u8]) -> Vec<u8> {
+    std.compress.zstd.compress(data)
+}
+
+/// Brotli decompression (RFC 7932) via the official `brotli` package, 64 MiB cap.
+pub fn brotli_decompress(data: [u8]) -> Vec<u8> fails { Error } {
+    brotli_decompress_with_limit(data, DEFAULT_MAX_OUTPUT)?
+}
+
+/// Brotli decompression with an explicit output cap.
+pub fn brotli_decompress_with_limit(data: [u8], max_output: u64) -> Vec<u8> fails { Error } {
+    let res = try { brotli.decompress(data, max_output)? }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => match e {
+            .Truncated => fail .Truncated { what: "brotli stream" },
+            .OutputTooLarge => fail .OutputTooLarge { limit: max_output },
+            .InvalidStream => fail .Malformed { what: "brotli stream" },
+            .TrailingGarbage => fail .Malformed { what: "brotli trailing garbage" },
+        },
+    }
+}
+
+/// Compresses `data` into `format` (for request bodies). `Auto` means gzip.
+pub fn encode(format: Format, data: [u8]) -> Vec<u8> fails { Error } {
+    match format {
+        .Raw => deflate(data),
+        .Zlib => zlib_compress(data),
+        .Gzip => gzip_compress(data),
+        .Auto => gzip_compress(data),
+        .Zstd => zstd_compress(data),
+        .Brotli => fail .Unsupported { what: "brotli" },
+    }
+}
+
+/// Decompresses `data` from `format` (one-shot, 64 MiB output cap). `Auto` sniffs
+/// gzip/zstd from the magic, then the zlib header, and otherwise assumes raw DEFLATE.
+pub fn decode(format: Format, data: [u8]) -> Vec<u8> fails { Error } {
+    run_oneshot(format, data, DEFAULT_MAX_OUTPUT)?
 }

@@ -1,9 +1,239 @@
 namespace compress
 
+fn hexval(c: u8) -> u8 {
+    if c >= 0x30u8 && c <= 0x39u8 { return c - 0x30u8 }
+    if c >= 0x61u8 && c <= 0x66u8 { return c - 0x61u8 + 10u8 }
+    if c >= 0x41u8 && c <= 0x46u8 { return c - 0x41u8 + 10u8 }
+    0u8
+}
+
+fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() / 2)
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        let hi = hexval(s.byte(i))
+        let lo = hexval(s.byte(i + 1))
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn repeat_bytes(pattern: [u8], times: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(pattern.len() * times)
+    let k: u64 = 0
+    while k < times {
+        out.push_bytes(pattern)
+        k += 1
+    }
+    out
+}
+
+fn text_bytes() -> Vec<u8> {
+    std.bytes.of_str("Redfox is Ladybird rewritten from scratch in the Blood language. ")
+}
+
+fn err_kind(e: Error) -> str {
+    match e {
+        .Malformed { .. } => "malformed",
+        .Unsupported { .. } => "unsupported",
+        .Truncated { .. } => "truncated",
+        .ChecksumMismatch { .. } => "checksum",
+        .OutputTooLarge { .. } => "too_large",
+    }
+}
+
+fn inflate_kind(data: [u8]) -> str {
+    let res = try { inflate(data)? }
+    match res {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+fn zlib_kind(data: [u8]) -> str {
+    let res = try { zlib_decompress(data)? }
+    match res {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+fn gunzip_kind(data: [u8]) -> str {
+    let res = try { gunzip(data)? }
+    match res {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+fn decode_kind(format: Format, data: [u8]) -> str {
+    let res = try { decode(format, data)? }
+    match res {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+fn inflate_limit_kind(data: [u8], limit: u64) -> str {
+    let res = try { inflate_with_limit(data, limit)? }
+    match res {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+fn gunzip_limit_kind(data: [u8], limit: u64) -> str {
+    let res = try { gunzip_with_limit(data, limit)? }
+    match res {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+fn zlib_limit_kind(data: [u8], limit: u64) -> str {
+    let res = try { zlib_decompress_with_limit(data, limit)? }
+    match res {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+fn zstd_limit_kind(data: [u8], limit: u64) -> str {
+    let res = try { zstd_decompress_with_limit(data, limit)? }
+    match res {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+fn stream_chunks(format: Format, data: [u8], step: u64) -> Vec<u8> fails { Error } {
+    let d = Decompressor.with_format(format)
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0
+    while i < data.len() {
+        let end = if i + step > data.len() { data.len() } else { i + step }
+        let chunk: [u8] = data[i..end]
+        let piece = d.push(chunk)?
+        out.push_bytes(piece)
+        i = end
+    }
+    let tail = d.finish()?
+    out.push_bytes(tail)
+    out
+}
+
+fn stream_kind(format: Format, limit: u64, data: [u8]) -> str {
+    let d = Decompressor.with_limit(format, limit)
+    let res = try {
+        let a = d.push(data)?
+        let b = d.finish()?
+        a.len() + b.len()
+    }
+    match res {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+fn stream_chunked_kind(format: Format, limit: u64, data: [u8], step: u64) -> str {
+    let d = Decompressor.with_limit(format, limit)
+    let res = try {
+        let total: u64 = 0
+        let i: u64 = 0
+        while i < data.len() {
+            let end = if i + step > data.len() { data.len() } else { i + step }
+            let chunk: [u8] = data[i..end]
+            let piece = d.push(chunk)?
+            total += piece.len()
+            i = end
+        }
+        let tail = d.finish()?
+        total + tail.len()
+    }
+    match res {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+fn brotli_kind(data: [u8]) -> str {
+    let res = try { brotli_decompress(data)? }
+    match res {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+fn stream_all_kind(format: Format, data: [u8]) -> str {
+    let d = Decompressor.with_format(format)
+    let res = try {
+        let a = d.push(data)?
+        let b = d.finish()?
+        a.len() + b.len()
+    }
+    match res {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+fn oracle_inflate(data: [u8]) -> Vec<u8> fails { Error } {
+    let res = try { std.compress.deflate.inflate(data, std.compress.deflate.Options.default())? }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => fail .Malformed { what: "std.compress oracle rejected raw deflate" },
+    }
+}
+
+fn oracle_inflate_zlib(data: [u8]) -> Vec<u8> fails { Error } {
+    let res = try { std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options.default())? }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => fail .Malformed { what: "std.compress oracle rejected zlib" },
+    }
+}
+
+fn oracle_gunzip(data: [u8]) -> Vec<u8> fails { Error } {
+    let res = try { std.compress.gzip.decompress(data, 67_108_864u64)? }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => fail .Malformed { what: "std.compress oracle rejected gzip" },
+    }
+}
+
+fn gzip_flags_vec() -> Vec<u8> {
+    unhex("1f8b081e0000000000030400455854526e616d652e747874006120636f6d6d656e7400e9e54bcb494c4f4f4d5148afca2c50c84dcd4d4a2d522848acccc94f4c01006d261f3e1b000000")
+}
+
+fn gzip_html_vec() -> Vec<u8> {
+    unhex("1f8b08000000000002ff2d8e310ac3300c45afa2eea526ed568ca1cdd2a1536ee0447222702c6344d3e4f4354917f1c5fb1f9e3da10cba668249e7e8ecff924767953592eb08837cad393e6b0ed60baeb5d7b817c528108acc306e9c2b6f9ccdeeed71edb920145a0aab52024ef08c2278af2944af74862d720f3ee13e05a44190d3080beb046dd7deae3b7c60a452f3870a071ebcb2a48b35b9ca1c1a66b7fe0119fc6bdfcb000000")
+}
+
+// ---------------------------------------------------------------- checksums
+
 test "crc32 check value" {
     assert crc32(b"123456789") == 0xCBF43926
     let empty: [u8; 0] = b""
     assert crc32(empty) == 0
+}
+
+test "crc32 incremental matches one-shot" {
+    let a = b"Redfox is Ladybird in Blood."
+    let whole = crc32(a)
+    let part = crc32_update(0, a[0..10])
+    let split = crc32_update(part, a[10..a.len()])
+    assert whole == split
 }
 
 test "adler32 check value" {
@@ -12,7 +242,641 @@ test "adler32 check value" {
     assert adler32(empty) == 1
 }
 
-test "inflate reports unsupported for now" {
-    let unsupported = try { let _ = inflate(b"x")?; false } catch { Error.Unsupported { .. } => true, Error.Malformed { .. } => false }
-    assert unsupported
+test "adler32 incremental matches one-shot" {
+    let a = b"Redfox is Ladybird in Blood."
+    let whole = adler32(a)
+    let part = adler32_update(1, a[0..7])
+    let split = adler32_update(part, a[7..a.len()])
+    assert whole == split
+}
+
+// ---------------------------------------------------------------- RFC 1951 inflate
+
+test "inflate stored block (RFC 1951 BTYPE=00)" {
+    let out = inflate(unhex("010500faff68656c6c6f"))?
+    assert same(out, std.bytes.of_str("hello"))
+}
+
+test "inflate stored empty block" {
+    let out = inflate(unhex("010000ffff"))?
+    assert out.len() == 0
+}
+
+test "inflate fixed Huffman block" {
+    let out = inflate(unhex("cb48cdc9c95728cf2fca490100"))?
+    assert same(out, std.bytes.of_str("hello world"))
+}
+
+test "inflate fixed Huffman overlapping run (distance 1)" {
+    let out = inflate(unhex("4b4c1c05a360140c770000"))?
+    assert out.len() == 1000
+    let i: u64 = 0
+    while i < out.len() {
+        assert out[i] == 0x61u8
+        i += 1
+    }
+}
+
+test "inflate empty fixed block" {
+    let out = inflate(unhex("0300"))?
+    assert out.len() == 0
+    assert inflate_kind(unhex("0300")) == "ok"
+}
+
+test "inflate dynamic Huffman block" {
+    let raw = unhex("edccd10d80200c05c055de040ee1b75f6c506981264a9352a36eef1e861be09270b1073ab011bfbb3ac3e5768d908ee2766264a7c80dda114db01e668c837abda8ca82348319fc23f800")
+    let out = inflate(raw)?
+    assert same(out, repeat_bytes(text_bytes(), 12))
+}
+
+test "inflate multiple blocks with stored flush marker" {
+    let raw = unhex("4acb2c2a2e5148cac94fce56c84f532849ad285100000000ffff2b4e4dcecf4b5148cac94fce56c84f532849ad280100")
+    let out = inflate(raw)?
+    assert same(out, std.bytes.of_str("first block of text second block of text"))
+}
+
+test "inflate long-distance back-reference at 32K window limit" {
+    let raw = unhex("edcbb18a01000000d04119d40dcaa00c570665500665500665500665500665500665500675c395411994411994411994411994c166b3d96c369bcdc677a8f7f6170885a3bf8954265728556a8d56a737f81f4d668bd56677389d2fd7dbfdf17cbd833f91583c99cee68be56abdd9eef6ff86e3e97cb9deee8f01dff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddff77ddfff82ff01")
+    let out = inflate(raw)?
+    let pat: Vec<u8> = Vec.with_capacity<u8>(64)
+    let i: u64 = 0
+    while i < 64 {
+        pat.push(((i * 7 + 3) & 0xFF).to_u8())
+        i += 1
+    }
+    let expected: Vec<u8> = Vec.with_capacity<u8>(33768)
+    let k: u64 = 0
+    while k < 512 {
+        expected.push_bytes(pat)
+        k += 1
+    }
+    let m: u64 = 0
+    while m < 15 {
+        expected.push_bytes(pat)
+        m += 1
+    }
+    expected.push_bytes(pat[0..40])
+    assert out.len() == 33768
+    assert same(out, expected)
+}
+
+test "inflate ignores trailing bytes after final block" {
+    let mut_raw = unhex("cb48cdc9c95728cf2fca490100")
+    mut_raw.push(0xDE)
+    mut_raw.push(0xAD)
+    let out = inflate(mut_raw)?
+    assert same(out, std.bytes.of_str("hello world"))
+}
+
+// ---------------------------------------------------------------- malformed / truncated DEFLATE
+
+test "inflate rejects invalid block type" {
+    assert inflate_kind(unhex("07")) == "malformed"
+}
+
+test "inflate rejects stored length mismatch" {
+    assert inflate_kind(unhex("010500000068656c6c6f")) == "malformed"
+}
+
+test "inflate rejects distance too far back" {
+    assert inflate_kind(unhex("030200")) == "malformed"
+}
+
+test "inflate rejects reserved length symbol 286" {
+    assert inflate_kind(unhex("1b0300")) == "malformed"
+}
+
+test "inflate rejects reserved distance symbol 30" {
+    assert inflate_kind(unhex("73043e00")) == "malformed"
+}
+
+test "inflate rejects dynamic block with empty code-length table" {
+    assert inflate_kind(unhex("05000000")) == "malformed"
+}
+
+test "inflate rejects incomplete code-length table" {
+    assert inflate_kind(unhex("05000004")) == "malformed"
+}
+
+test "inflate rejects repeat code-length with no previous length" {
+    assert inflate_kind(unhex("05000224")) == "malformed"
+}
+
+test "inflate rejects truncated streams" {
+    let empty: [u8; 0] = b""
+    assert inflate_kind(empty) == "truncated"
+    assert inflate_kind(unhex("01")) == "truncated"
+    assert inflate_kind(unhex("cb48cdc9c95728cf")) == "truncated"
+    assert inflate_kind(unhex("010500faff68656c6c")) == "truncated"
+    assert inflate_kind(unhex("edccd10d80200c05c055de040ee1b75f6c506981264a9352a36eef1e861be09270b1073ab011bfbb3ac3e5768d908ee2766264a7c80dda114db01e668c837abda8ca82348319fc23f8")) == "truncated"
+}
+
+// ---------------------------------------------------------------- RFC 1950 zlib wrapper
+
+test "zlib_decompress RFC 1950 hello" {
+    let out = zlib_decompress(unhex("789ccb48cdc9c90700062c0215"))?
+    assert same(out, std.bytes.of_str("hello"))
+}
+
+test "zlib_decompress dynamic text" {
+    let raw = unhex("78dae5ccd10d80200c05c055de040ee1b75f6c50698126409352a36eef20de0097848b3dd08583f83dd5192eb76b844c14b781959d2237e84434c1decd189d66bda8ca86f49fe00378356dcc")
+    let out = zlib_decompress(raw)?
+    let expected = repeat_bytes(text_bytes(), 12)
+    assert same(out, expected[0..300])
+}
+
+test "zlib rejects malformed header" {
+    assert zlib_kind(unhex("7800")) == "malformed"
+    assert zlib_kind(unhex("8800")) == "malformed"
+    assert zlib_kind(unhex("78")) == "truncated"
+}
+
+test "zlib rejects unsupported method and preset dictionary" {
+    assert zlib_kind(unhex("7900")) == "unsupported"
+    assert zlib_kind(unhex("783f00000000")) == "unsupported"
+}
+
+test "zlib rejects bad adler32" {
+    assert zlib_kind(unhex("789ccb48cdc9c90700062c0214")) == "checksum"
+}
+
+test "zlib rejects truncated trailer" {
+    assert zlib_kind(unhex("789ccb48cdc9c9070006")) == "truncated"
+    assert zlib_kind(unhex("789ccb48cdc9c90700")) == "truncated"
+}
+
+test "zlib ignores trailing bytes" {
+    let raw = unhex("789ccb48cdc9c90700062c0215")
+    raw.push(0x67)
+    raw.push(0x61)
+    let out = zlib_decompress(raw)?
+    assert same(out, std.bytes.of_str("hello"))
+}
+
+// ---------------------------------------------------------------- RFC 1952 gzip wrapper
+
+test "gunzip RFC 1952 hello" {
+    let out = gunzip(unhex("1f8b08000000000002ffcb48cdc9c9070086a6103605000000"))?
+    assert same(out, std.bytes.of_str("hello"))
+}
+
+test "gunzip real gzip HTML fixture" {
+    let out = gunzip(gzip_html_vec())?
+    let expected = std.bytes.of_str("<!doctype html><html><head><title>Redfox</title></head><body><h1>Hello from gzip</h1><p>Ladybird rewritten in Blood: inflate, zlib and gzip decoding with CRC32 and Adler32 verification.</p></body></html>")
+    assert same(out, expected)
+}
+
+test "gunzip decodes header flags FEXTRA/FNAME/FCOMMENT/FHCRC" {
+    let out = gunzip(gzip_flags_vec())?
+    assert same(out, std.bytes.of_str("flagged gzip member payload"))
+}
+
+test "gunzip decodes concatenated members" {
+    let raw = unhex("1f8b08000000000002ff4bcb2c2a2e510000fc7af11c060000001f8b08000000000002ff2b4e4dcecf4b010069111fb606000000")
+    let out = gunzip(raw)?
+    assert same(out, std.bytes.of_str("first second"))
+}
+
+test "gunzip rejects malformed header" {
+    assert gunzip_kind(unhex("1f8c0800000000000000")) == "malformed"
+    assert gunzip_kind(unhex("1f8b08e0000000000003")) == "malformed"
+    assert gunzip_kind(unhex("1f8b0900000000000003")) == "unsupported"
+}
+
+test "gunzip rejects bad header crc16" {
+    let bad = unhex("1f8b081e0000000000030400455854526e616d652e747874006120636f6d6d656e7400e8e54bcb494c4f4f4d5148afca2c50c84dcd4d4a2d522848acccc94f4c01006d261f3e1b000000")
+    assert gunzip_kind(bad) == "checksum"
+}
+
+test "gunzip rejects bad crc32 and isize" {
+    let bad_crc = unhex("1f8b081e0000000000030400455854526e616d652e747874006120636f6d6d656e7400e9e54bcb494c4f4f4d5148afca2c50c84dcd4d4a2d522848acccc94f4c01006c261f3e1b000000")
+    assert gunzip_kind(bad_crc) == "checksum"
+    let bad_isize = unhex("1f8b081e0000000000030400455854526e616d652e747874006120636f6d6d656e7400e9e54bcb494c4f4f4d5148afca2c50c84dcd4d4a2d522848acccc94f4c01006d261f3e1b000001")
+    assert gunzip_kind(bad_isize) == "checksum"
+}
+
+test "gunzip rejects truncated header, body and trailer" {
+    let gz = unhex("1f8b08000000000002ffcb48cdc9c9070086a6103605000000")
+    assert gunzip_kind(gz.slice(0, 5)) == "truncated"
+    assert gunzip_kind(gz.slice(0, 16)) == "truncated"
+    assert gunzip_kind(gz.slice(0, 22)) == "truncated"
+    let empty: [u8; 0] = b""
+    assert gunzip_kind(empty) == "truncated"
+}
+
+test "gunzip rejects trailing garbage" {
+    let gz = unhex("1f8b08000000000002ffcb48cdc9c9070086a6103605000000")
+    gz.push(0x6A)
+    gz.push(0x75)
+    assert gunzip_kind(gz) == "malformed"
+}
+
+// ---------------------------------------------------------------- DEFLATE compressor
+
+test "deflate empty input across levels" {
+    let empty: [u8; 0] = b""
+    assert same(deflate_level(empty, 0), unhex("010000ffff"))
+    assert same(deflate_level(empty, 6), unhex("0300"))
+    let lvl: u64 = 0
+    while lvl <= 9 {
+        let comp = deflate_level(empty, lvl.to_u8())
+        let back = inflate(comp)?
+        assert back.len() == 0
+        let oracle = oracle_inflate(comp)?
+        assert oracle.len() == 0
+        lvl += 1
+    }
+}
+
+test "deflate fixed Huffman matches reference bytes for hello world" {
+    let comp = deflate_level(b"hello world", 6)
+    assert same(comp, unhex("cb48cdc9c95728cf2fca490100"))
+    let back = inflate(comp)?
+    assert same(back, std.bytes.of_str("hello world"))
+}
+
+test "deflate/inflate roundtrip across levels and inputs" {
+    let samples: Vec<Vec<u8>> = []
+    samples.push(std.bytes.of_str("hello"))
+    samples.push(std.bytes.of_str("Redfox"))
+    samples.push(repeat_bytes(b"a", 1000))
+    samples.push(repeat_bytes(b"abcabcabc", 500))
+    samples.push(repeat_bytes(text_bytes(), 12))
+    let all: Vec<u8> = Vec.with_capacity<u8>(1024)
+    let b: u64 = 0
+    while b < 4 {
+        let v: u64 = 0
+        while v < 256 {
+            all.push(v.to_u8())
+            v += 1
+        }
+        b += 1
+    }
+    samples.push(all)
+    assert samples.len() == 6
+    let s: u64 = 0
+    while s < samples.len() {
+        let src = samples[s]
+        let lvl: u64 = 0
+        while lvl <= 9 {
+            let comp = deflate_level(src, lvl.to_u8())
+            let back = inflate(comp)?
+            assert same(back, src)
+            let oracle = oracle_inflate(comp)?
+            assert same(oracle, src)
+            lvl += 1
+        }
+        s += 1
+    }
+}
+
+test "deflate compresses repetitive data with LZ77 matches" {
+    let src = repeat_bytes(b"a", 1000)
+    let comp = deflate_level(src, 6)
+    assert comp.len() < 32
+    assert same(inflate(comp)?, src)
+    let text = repeat_bytes(text_bytes(), 12)
+    let comp2 = deflate_level(text, 6)
+    assert comp2.len() < text.len() / 2
+    assert same(inflate(comp2)?, text)
+    let oracle = oracle_inflate(comp2)?
+    assert same(oracle, text)
+}
+
+test "deflate stored level handles large input in multiple blocks" {
+    let src: Vec<u8> = Vec.with_capacity<u8>(100_000)
+    let i: u64 = 0
+    while i < 100_000 {
+        src.push(((i * 31 + i / 7) & 0xFF).to_u8())
+        i += 1
+    }
+    let comp = deflate_level(src, 0)
+    assert comp.len() == 100_000 + 10
+    let back = inflate(comp)?
+    assert same(back, src)
+    let oracle = oracle_inflate(comp)?
+    assert same(oracle, src)
+}
+
+test "deflate handles large input with window-spanning matches" {
+    let src: Vec<u8> = Vec.with_capacity<u8>(80_000)
+    let pat: Vec<u8> = Vec.with_capacity<u8>(256)
+    let i: u64 = 0
+    while i < 256 {
+        pat.push(((i * 13 + 7) & 0xFF).to_u8())
+        i += 1
+    }
+    let k: u64 = 0
+    while k < 312 {
+        src.push_bytes(pat)
+        k += 1
+    }
+    src.push_bytes(pat)
+    let comp1 = deflate_level(src, 1)
+    assert same(inflate(comp1)?, src)
+    let comp6 = deflate_level(src, 6)
+    assert same(inflate(comp6)?, src)
+    assert same(oracle_inflate(comp6)?, src)
+    assert comp6.len() < 2000
+    let comp9 = deflate_level(src, 9)
+    assert same(inflate(comp9)?, src)
+}
+
+// ---------------------------------------------------------------- zlib / gzip compressors
+
+test "zlib_compress roundtrip and header" {
+    let src = repeat_bytes(text_bytes(), 6)
+    let comp = zlib_compress(src)
+    assert comp.len() >= 6
+    assert comp[0] == 0x78u8
+    assert comp[1] == 0x9Cu8
+    let out = zlib_decompress(comp)?
+    assert same(out, src)
+    let oracle = oracle_inflate_zlib(comp)?
+    assert same(oracle, src)
+    let ad = adler32(src)
+    let trailer = (comp[comp.len() - 4].to_u32() << 24) | (comp[comp.len() - 3].to_u32() << 16) | (comp[comp.len() - 2].to_u32() << 8) | comp[comp.len() - 1].to_u32()
+    assert trailer == ad
+}
+
+test "zlib_compress levels all roundtrip" {
+    let src = repeat_bytes(text_bytes(), 4)
+    let lvl: u64 = 0
+    while lvl <= 9 {
+        let comp = zlib_compress_level(src, lvl.to_u8())
+        assert ((comp[0].to_u32() * 256 + comp[1].to_u32()) % 31) == 0
+        assert same(zlib_decompress(comp)?, src)
+        assert same(oracle_inflate_zlib(comp)?, src)
+        lvl += 1
+    }
+}
+
+test "gzip_compress roundtrip, header and trailer" {
+    let src = repeat_bytes(text_bytes(), 6)
+    let comp = gzip_compress(src)
+    assert comp[0] == 0x1Fu8 && comp[1] == 0x8Bu8 && comp[2] == 8u8 && comp[3] == 0u8
+    assert comp[8] == 0u8 && comp[9] == 3u8
+    let out = gunzip(comp)?
+    assert same(out, src)
+    let oracle = oracle_gunzip(comp)?
+    assert same(oracle, src)
+    let n = comp.len()
+    let crc = comp[n - 8].to_u32() | (comp[n - 7].to_u32() << 8) | (comp[n - 6].to_u32() << 16) | (comp[n - 5].to_u32() << 24)
+    assert crc == crc32(src)
+    let isize = comp[n - 4].to_u32() | (comp[n - 3].to_u32() << 8) | (comp[n - 2].to_u32() << 16) | (comp[n - 1].to_u32() << 24)
+    assert isize == (src.len() & 0xFFFFFFFF).to_u32()
+}
+
+test "gzip_compress levels all roundtrip" {
+    let src = repeat_bytes(text_bytes(), 4)
+    let lvl: u64 = 0
+    while lvl <= 9 {
+        let comp = gzip_compress_level(src, lvl.to_u8())
+        assert same(gunzip(comp)?, src)
+        assert same(oracle_gunzip(comp)?, src)
+        lvl += 1
+    }
+    let fastest = gzip_compress_level(src, 1)
+    assert fastest[8] == 4u8
+    let best = gzip_compress_level(src, 9)
+    assert best[8] == 2u8
+}
+
+test "encode and decode across formats" {
+    let src = std.bytes.of_str("auto detect payload: Redfox compress seam.")
+    let raw = encode(Format.Raw, src)?
+    let zl = encode(Format.Zlib, src)?
+    let gz = encode(Format.Gzip, src)?
+    let zs = encode(Format.Zstd, src)?
+    assert same(decode(Format.Raw, raw)?, src)
+    assert same(decode(Format.Zlib, zl)?, src)
+    assert same(decode(Format.Gzip, gz)?, src)
+    assert same(decode(Format.Zstd, zs)?, src)
+    assert same(decode(Format.Auto, raw)?, src)
+    assert same(decode(Format.Auto, zl)?, src)
+    assert same(decode(Format.Auto, gz)?, src)
+    assert same(decode(Format.Auto, zs)?, src)
+    let enc_brotli = try { encode(Format.Brotli, src)? }
+    match enc_brotli {
+        .Ok(_) => assert false,
+        .Err(e) => assert err_kind(e) == "unsupported",
+    }
+}
+
+// ---------------------------------------------------------------- brotli
+
+test "brotli_decompress vectors and cap" {
+    let hello = unhex("1f280000c46d6c5df7553a816044a71a64a9aa3ca72bb4393786efb000")
+    let out = brotli_decompress(hello)?
+    assert same(out, std.bytes.of_str("hello brotli payload hello brotli payload"))
+    let html = unhex("1fb00000c4a073a407f4a151a3a48145a4cd2e70886a89b492b0b8edf774802ff86e63337e20186437bd35a62aebbc32d04f5657cdfad985a12220efb809af5dc03a511ceb35f5aaec6a33695efd3a7b70d4f66fbb5f104ceb5a0978a1aacb75ff80a4a3c78ffed8c6968280e42a6542a5f301")
+    let html_out = brotli_decompress(html)?
+    assert same(html_out, std.bytes.of_str("<!doctype html><html><head><title>Redfox</title></head><body><h1>Hello from brotli</h1><p>Ladybird rewritten in Blood: brotli decoding wrapped from pkg/brotli.</p></body></html>"))
+    let zeros = unhex("1fffff002400e2b14072ef0100")
+    let zout = brotli_decompress(zeros)?
+    assert zout.len() == 65_536
+    assert zout[0] == 0u8 && zout[65_535] == 0u8
+    assert brotli_kind(zeros) == "ok"
+    assert same(decode(Format.Brotli, hello)?, std.bytes.of_str("hello brotli payload hello brotli payload"))
+    assert same(stream_chunks(Format.Brotli, hello, 3)?, std.bytes.of_str("hello brotli payload hello brotli payload"))
+    assert stream_kind(Format.Brotli, 65_536, zeros) == "ok"
+    assert stream_kind(Format.Brotli, 65_535, zeros) == "too_large"
+    assert stream_chunked_kind(Format.Brotli, 100, zeros, 5) == "too_large"
+    let res = try { brotli_decompress_with_limit(zeros, 100)? }
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert err_kind(e) == "too_large",
+    }
+    let trunc = hello.slice(0, hello.len() - 4)
+    assert brotli_kind(trunc) != "ok"
+    let mut_bad = hello.slice(0, hello.len())
+    mut_bad[2] = 0xFF
+    assert brotli_kind(mut_bad) != "ok"
+}
+
+// ---------------------------------------------------------------- zstd
+
+test "zstd_decompress vectors and cap" {
+    let hello = unhex("28b52ffd2037cd0000987a737464207061796c6f61643a2068656c6c6f0100872c61")
+    let out = zstd_decompress(hello)?
+    assert same(out, std.bytes.of_str("zstd payload: hello hello hello hello hello hello hello"))
+    let a5000 = unhex("28b52ffd6088124d0000104141010083d3032c")
+    let out2 = zstd_decompress(a5000)?
+    assert out2.len() == 5000
+    assert out2[0] == 0x41u8 && out2[4999] == 0x41u8
+    assert zstd_limit_kind(a5000, 5000) == "ok"
+    assert zstd_limit_kind(a5000, 4999) == "too_large"
+    assert zstd_limit_kind(unhex("00010203"), 100) == "malformed"
+    assert zstd_limit_kind(unhex("28b52ffd20"), 100) == "truncated"
+    let src = std.bytes.of_str("zstd roundtrip payload payload payload")
+    let comp = zstd_compress(src)
+    assert same(zstd_decompress(comp)?, src)
+    assert same(decode(Format.Auto, comp)?, src)
+}
+
+// ---------------------------------------------------------------- cross-check with std.compress
+
+test "our inflate decodes std.compress deflate, zlib and gzip output" {
+    let src = repeat_bytes(text_bytes(), 10)
+    let raw = std.compress.deflate.deflate(src)
+    assert same(inflate(raw)?, src)
+    let zl = std.compress.deflate.deflate_zlib(src)
+    assert same(zlib_decompress(zl)?, src)
+    let gz = std.compress.gzip.compress(src)
+    assert same(gunzip(gz)?, src)
+    let zs = std.compress.zstd.compress(src)
+    assert same(zstd_decompress(zs)?, src)
+}
+
+test "std.compress oracle decodes our output" {
+    let src = repeat_bytes(text_bytes(), 10)
+    assert same(oracle_inflate(deflate(src))?, src)
+    assert same(oracle_inflate_zlib(zlib_compress(src))?, src)
+    assert same(oracle_gunzip(gzip_compress(src))?, src)
+}
+
+// ---------------------------------------------------------------- streaming Decompressor
+
+test "streaming push byte-by-byte matches one-shot" {
+    let src = repeat_bytes(text_bytes(), 8)
+    let raw = deflate(src)
+    let zl = zlib_compress(src)
+    let gz = gzip_compress(src)
+    assert same(stream_chunks(Format.Raw, raw, 1)?, src)
+    assert same(stream_chunks(Format.Zlib, zl, 1)?, src)
+    assert same(stream_chunks(Format.Gzip, gz, 1)?, src)
+    assert same(stream_chunks(Format.Raw, raw, 7)?, src)
+    assert same(stream_chunks(Format.Zlib, zl, 5)?, src)
+    assert same(stream_chunks(Format.Gzip, gz, 3)?, src)
+}
+
+test "streaming auto-detect with fragmented input" {
+    let src = repeat_bytes(text_bytes(), 5)
+    let raw = deflate(src)
+    let zl = zlib_compress(src)
+    let gz = gzip_compress(src)
+    let zs = zstd_compress(src)
+    assert same(stream_chunks(Format.Auto, raw, 1)?, src)
+    assert same(stream_chunks(Format.Auto, zl, 1)?, src)
+    assert same(stream_chunks(Format.Auto, gz, 1)?, src)
+    assert same(stream_chunks(Format.Auto, zs, 3)?, src)
+    assert same(stream_chunks(Format.Auto, gz, 2)?, src)
+}
+
+test "streaming gzip flags and concatenated members in chunks" {
+    assert same(stream_chunks(Format.Gzip, gzip_flags_vec(), 3)?, std.bytes.of_str("flagged gzip member payload"))
+    let concat = unhex("1f8b08000000000002ff4bcb2c2a2e510000fc7af11c060000001f8b08000000000002ff2b4e4dcecf4b010069111fb606000000")
+    assert same(stream_chunks(Format.Gzip, concat, 7)?, std.bytes.of_str("first second"))
+    assert same(stream_chunks(Format.Auto, concat, 1)?, std.bytes.of_str("first second"))
+}
+
+test "streaming emits output before finish" {
+    let src = repeat_bytes(std.bytes.of_str("Redfox streaming output. "), 800)
+    let gz = gzip_compress(src)
+    let d = Decompressor.with_format(Format.Gzip)
+    let half = gz.len() / 2
+    let first = d.push(gz.slice(0, half))?
+    assert first.len() > 0
+    let rest = gz.slice(half, gz.len())
+    let second = d.push(rest)?
+    let tail = d.finish()?
+    assert Decompressor.is_finished(d)
+    let total = first.len() + second.len() + tail.len()
+    assert total == src.len()
+    assert Decompressor.total_out(d) == src.len()
+    assert first.len() + second.len() > src.len() / 2
+    assert Decompressor.format(d) == Format.Gzip
+}
+
+test "streaming output cap stops decompression bombs" {
+    let zeros: Vec<u8> = Vec.filled<u8>(65_536, 0u8)
+    let raw = deflate(zeros)
+    let zl = zlib_compress(zeros)
+    let gz = gzip_compress(zeros)
+    assert gz.len() < 4096
+    assert stream_kind(Format.Raw, 4096, raw) == "too_large"
+    assert stream_kind(Format.Zlib, 4096, zl) == "too_large"
+    assert stream_kind(Format.Gzip, 4096, gz) == "too_large"
+    assert stream_kind(Format.Auto, 4096, gz) == "too_large"
+    assert stream_chunked_kind(Format.Gzip, 4096, gz, 64) == "too_large"
+    assert stream_chunked_kind(Format.Auto, 4096, gz, 17) == "too_large"
+    assert stream_kind(Format.Gzip, 65_536, gz) == "ok"
+    assert stream_kind(Format.Gzip, 65_535, gz) == "too_large"
+}
+
+test "one-shot helpers enforce output caps" {
+    let src: Vec<u8> = Vec.filled<u8>(5000, 0x42u8)
+    let raw = deflate(src)
+    let zl = zlib_compress(src)
+    let gz = gzip_compress(src)
+    assert inflate_limit_kind(raw, 5000) == "ok"
+    assert inflate_limit_kind(raw, 4999) == "too_large"
+    assert zlib_limit_kind(zl, 5000) == "ok"
+    assert zlib_limit_kind(zl, 4999) == "too_large"
+    assert gunzip_limit_kind(gz, 5000) == "ok"
+    assert gunzip_limit_kind(gz, 4999) == "too_large"
+}
+
+test "streaming truncated stream fails at finish" {
+    let gz = gzip_compress(repeat_bytes(std.bytes.of_str("truncated stream payload "), 20))
+    let d = Decompressor.with_format(Format.Gzip)
+    let _partial = d.push(gz.slice(0, gz.len() - 4))?
+    let res = try { d.finish()? }
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert err_kind(e) == "truncated",
+    }
+    let zl = zlib_compress(repeat_bytes(std.bytes.of_str("truncated stream payload "), 20))
+    let d2 = Decompressor.with_format(Format.Zlib)
+    let partial2 = d2.push(zl.slice(0, zl.len() - 2))?
+    assert partial2.len() > 0
+    let res2 = try { d2.finish()? }
+    match res2 {
+        .Ok(_) => assert false,
+        .Err(e) => assert err_kind(e) == "truncated",
+    }
+}
+
+test "streaming corrupt trailer fails at finish" {
+    let gz = gzip_compress(repeat_bytes(std.bytes.of_str("corrupt trailer payload "), 10))
+    gz[gz.len() - 1] = gz[gz.len() - 1] ^ 0x01
+    assert stream_all_kind(Format.Gzip, gz) == "checksum"
+    let zl = zlib_compress(repeat_bytes(std.bytes.of_str("corrupt trailer payload "), 10))
+    zl[zl.len() - 1] = zl[zl.len() - 1] ^ 0x01
+    assert stream_all_kind(Format.Zlib, zl) == "checksum"
+    let gz2 = gzip_compress(repeat_bytes(std.bytes.of_str("corrupt body payload "), 10))
+    gz2[10] = 0x07
+    assert stream_all_kind(Format.Gzip, gz2) == "malformed"
+}
+
+test "decompressor limit zero and accessors" {
+    let d = Decompressor.with_limit(Format.Gzip, 0)
+    assert Decompressor.max_output(d) == 0
+    assert Decompressor.format(d) == Format.Gzip
+    assert Decompressor.total_out(d) == 0
+    assert !Decompressor.is_finished(d)
+    let gz_empty = gzip_compress(b"")
+    let out = d.push(gz_empty)?
+    let tail = d.finish()?
+    assert out.len() == 0 && tail.len() == 0
+    assert Decompressor.is_finished(d)
+    let gz = gzip_compress(b"x")
+    assert stream_kind(Format.Gzip, 0, gz) == "too_large"
+    let auto = Decompressor.new()
+    assert Decompressor.format(auto) == Format.Auto
+    assert Decompressor.max_output(auto) == DEFAULT_MAX_OUTPUT
+    assert Decompressor.with_format(Format.Raw).max_output() == DEFAULT_MAX_OUTPUT
+}
+
+test "streaming push after finish returns nothing" {
+    let d = Decompressor.with_format(Format.Gzip)
+    let out = d.push(gzip_compress(b"done"))?
+    assert same(out, std.bytes.of_str("done"))
+    let tail = d.finish()?
+    assert tail.len() == 0
+    assert Decompressor.is_finished(d)
+    let extra = d.push(b"more bytes")?
+    assert extra.len() == 0
+    let extra2 = d.finish()?
+    assert extra2.len() == 0
 }

@@ -247,3 +247,60 @@ pub fn draw_text(mut b: Bitmap, x: i64, y: i64, text: str, color: core.Color, fo
         pen += 6 * scale
     }
 }
+
+/// Errors reported by gfx codecs and font loading.
+@derive(Eq, Show)
+pub enum Error {
+    Malformed { what: str },
+    Unsupported { what: str },
+    TooLarge,
+}
+
+fn bmp_u16_le(bytes: [u8], at: u64) -> u16 {
+    if at + 1 >= bytes.len() { return 0 }
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+fn bmp_u32_le(bytes: [u8], at: u64) -> u32 {
+    if at + 3 >= bytes.len() { return 0 }
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+/// Decodes an uncompressed 24- or 32-bit BMP into an RGBA8 bitmap. Inverse of `encode_bmp`.
+pub fn decode_bmp(bytes: [u8]) -> Bitmap fails { Error } {
+    if bytes.len() < 54 || bytes[0] != 'B' || bytes[1] != 'M' { fail .Malformed { what: "bmp header" } }
+    let offset = bmp_u32_le(bytes, 10).to_u64()
+    let w = bmp_u32_le(bytes, 18).to_i32().to_i64()
+    let raw_h = bmp_u32_le(bytes, 22).to_i32().to_i64()
+    let top_down = raw_h < 0
+    let h = if top_down { -raw_h } else { raw_h }
+    if w <= 0 || h <= 0 { fail .Malformed { what: "bmp dimensions" } }
+    let bpp = bmp_u16_le(bytes, 28).to_u64()
+    let compression = bmp_u32_le(bytes, 30)
+    if compression != 0 { fail .Unsupported { what: "compressed bmp" } }
+    if bpp != 24 && bpp != 32 { fail .Unsupported { what: "bmp bit depth" } }
+    let width = w.to_u64()
+    let height = h.to_u64()
+    if width > 16384 || height > 16384 { fail .TooLarge }
+    let stride = ((width * bpp + 31) / 32) * 4
+    if offset > bytes.len() { fail .Malformed { what: "bmp pixel data" } }
+    if stride * height > bytes.len() - offset { fail .Malformed { what: "bmp pixel data" } }
+    let bmp = Bitmap.new(width, height, core.Color.transparent())
+    let y: u64 = 0
+    while y < height {
+        let src_row = if top_down { y } else { height - 1 - y }
+        let row_start = offset + src_row * stride
+        let x: u64 = 0
+        while x < width {
+            let p = row_start + x * (bpp / 8)
+            let idx = (y * width + x) * 4
+            bmp.pixels[idx] = bytes[p + 2]
+            bmp.pixels[idx + 1] = bytes[p + 1]
+            bmp.pixels[idx + 2] = bytes[p]
+            if bpp == 32 { bmp.pixels[idx + 3] = bytes[p + 3] } else { bmp.pixels[idx + 3] = 255 }
+            x += 1
+        }
+        y += 1
+    }
+    bmp
+}

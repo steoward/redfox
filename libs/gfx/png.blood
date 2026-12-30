@@ -1,0 +1,77 @@
+namespace gfx
+
+@overflow(wrap)
+fn png_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFF
+    for b in data {
+        crc = crc ^ b.to_u32()
+        let bit: u64 = 0
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+            bit += 1
+        }
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+fn png_write_chunk(mut out: std.bytes.Bytes, t0: u8, t1: u8, t2: u8, t3: u8, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let buf = std.bytes.Bytes.with_capacity(4 + data.len())
+    buf.push_byte(t0)
+    buf.push_byte(t1)
+    buf.push_byte(t2)
+    buf.push_byte(t3)
+    buf.push_bytes(data)
+    let crc = png_crc32(buf.view_of())
+    out.push_byte(t0)
+    out.push_byte(t1)
+    out.push_byte(t2)
+    out.push_byte(t3)
+    out.push_bytes(data)
+    out.push_u32_be(crc)
+}
+
+/// Encodes a bitmap as an 8-bit RGBA PNG (color type 6, filter 0, no interlacing).
+/// The IDAT payload is a zlib stream produced by `std.compress.deflate.deflate_zlib`.
+pub fn encode_png(b: Bitmap) -> Vec<u8> {
+    let stride = b.width * 4
+    let raw = Vec.with_capacity<u8>(b.height * (1 + stride))
+    let y: u64 = 0
+    while y < b.height {
+        raw.push(0)
+        let row_start = y * stride
+        let x: u64 = 0
+        while x < stride {
+            raw.push(b.pixels[row_start + x])
+            x += 1
+        }
+        y += 1
+    }
+    let z = std.compress.deflate.deflate_zlib(std.Vec.view_of(raw))
+    let out = std.bytes.Bytes.with_capacity(z.len() + 128)
+    out.push_byte(0x89)
+    out.push_byte(0x50)
+    out.push_byte(0x4E)
+    out.push_byte(0x47)
+    out.push_byte(0x0D)
+    out.push_byte(0x0A)
+    out.push_byte(0x1A)
+    out.push_byte(0x0A)
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(b.width.to_u32())
+    ihdr.push_u32_be(b.height.to_u32())
+    ihdr.push_byte(8)
+    ihdr.push_byte(6)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    png_write_chunk(mut out, 73, 72, 68, 82, ihdr.view_of())
+    png_write_chunk(mut out, 73, 68, 65, 84, std.Vec.view_of(z))
+    let empty = Vec.new<u8>()
+    png_write_chunk(mut out, 73, 69, 78, 68, std.Vec.view_of(empty))
+    out.into_vec()
+}

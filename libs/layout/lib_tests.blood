@@ -83,3 +83,777 @@ test "hit testing finds deepest box" {
     assert d.text_content(hit) == "Hello world"
     assert hit_test(root, 299, 199) is .Some(_)
 }
+
+// ---------------------------------------------------------------------------
+// Wave-2 layout tests
+// ---------------------------------------------------------------------------
+
+fn make_page() -> (dom.Document, u64) {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append_child(0, html)
+    let body = d.create_element("body")
+    d.append_child(html, body)
+    (d, body)
+}
+
+fn add_el(mut d: dom.Document, parent: u64, tag: str, id: str) -> u64 {
+    let n = d.create_element(tag)
+    if id.len() > 0 { d.set_attribute(n, "id", id) }
+    d.append_child(parent, n)
+    n
+}
+
+fn add_txt(mut d: dom.Document, parent: u64, text: str) -> u64 {
+    let t = d.create_text(text)
+    d.append_child(parent, t)
+    t
+}
+
+test "block percentages auto margins and min max sizes" {
+    let (d, body) = make_page()
+    let outer = add_el(mut d, body, "div", "outer")
+    let inner = add_el(mut d, outer, "div", "inner")
+    let minb = add_el(mut d, body, "div", "minb")
+    let maxb = add_el(mut d, body, "div", "maxb")
+    let sheet = css.parse("body { margin: 0; } #outer { width: 50%; margin: 0 auto; padding: 5px; } #inner { height: 20px; } #minb { min-width: 150px; width: 50px; height: 10px; } #maxb { max-width: 100px; height: 10px; }")
+    let root = build(d, sheet, 400, 300)
+    let ob = layout_box_for_node(root, outer) ?? root
+    assert ob.rect.x == 100
+    assert ob.rect.width == 200
+    assert ob.rect.height == 30
+    let ib = layout_box_for_node(root, inner) ?? root
+    assert ib.rect.x == 105
+    assert ib.rect.y == 5
+    assert ib.rect.width == 190
+    assert ib.rect.height == 20
+    let mb = layout_box_for_node(root, minb) ?? root
+    assert mb.rect.x == 0
+    assert mb.rect.width == 150
+    assert mb.rect.y == 30
+    let xb = layout_box_for_node(root, maxb) ?? root
+    assert xb.rect.width == 100
+    assert xb.rect.y == 40
+    // percentage height resolves against a definite parent height
+    let (d2, body2) = make_page()
+    let par = add_el(mut d2, body2, "div", "par")
+    let kid = add_el(mut d2, par, "div", "kid")
+    let sheet2 = css.parse("body { margin: 0; } #par { height: 100px; } #kid { height: 50%; width: 25%; }")
+    let root2 = build(d2, sheet2, 400, 300)
+    let kb = layout_box_for_node(root2, kid) ?? root2
+    assert kb.rect.height == 50
+    assert kb.rect.width == 100
+    // max-width with auto margins centers the constrained box
+    let (d3, body3) = make_page()
+    let cen = add_el(mut d3, body3, "div", "cen")
+    let sheet3 = css.parse("body { margin: 0; } #cen { max-width: 100px; margin: 0 auto; height: 10px; }")
+    let root3 = build(d3, sheet3, 300, 100)
+    let cb = layout_box_for_node(root3, cen) ?? root3
+    assert cb.rect.width == 100
+    assert cb.rect.x == 100
+    // min-height and max-height clamp auto and specified heights
+    let (d4, body4) = make_page()
+    let mh = add_el(mut d4, body4, "div", "mh")
+    let nh = add_el(mut d4, body4, "div", "nh")
+    let sheet4 = css.parse("body { margin: 0; } #mh { height: 50px; max-height: 20px; } #nh { min-height: 40px; }")
+    let root4 = build(d4, sheet4, 300, 200)
+    let mhb = layout_box_for_node(root4, mh) ?? root4
+    let nhb = layout_box_for_node(root4, nh) ?? root4
+    assert mhb.rect.height == 20
+    assert nhb.rect.height == 40
+    assert nhb.rect.y == 20
+}
+
+test "margin collapsing siblings parent and negative margins" {
+    let (d, body) = make_page()
+    let a = add_el(mut d, body, "p", "a")
+    let b = add_el(mut d, body, "p", "b")
+    let sheet = css.parse("body { margin: 0; } p { margin: 0; height: 10px; } #a { margin-bottom: 20px; } #b { margin-top: 30px; }")
+    let root = build(d, sheet, 300, 200)
+    let ab = layout_box_for_node(root, a) ?? root
+    let bb = layout_box_for_node(root, b) ?? root
+    assert ab.rect.y == 0
+    assert bb.rect.y == 40
+    let sheet2 = css.parse("body { margin: 0; } p { margin: 0; height: 10px; } #a { margin-bottom: 10px; } #b { margin-top: -4px; }")
+    let root2 = build(d, sheet2, 300, 200)
+    let bb2 = layout_box_for_node(root2, b) ?? root2
+    assert bb2.rect.y == 16
+    // parent and first child top margins collapse
+    let (d3, body3) = make_page()
+    let wrap = add_el(mut d3, body3, "div", "wrap")
+    let child = add_el(mut d3, wrap, "p", "child")
+    let sheet3 = css.parse("body { margin: 0; } #wrap { margin-top: 20px; } #child { margin-top: 10px; height: 15px; }")
+    let root3 = build(d3, sheet3, 300, 200)
+    let wb = layout_box_for_node(root3, wrap) ?? root3
+    let cb = layout_box_for_node(root3, child) ?? root3
+    assert wb.rect.y == 20
+    assert cb.rect.y == 20
+    assert wb.rect.height == 15
+    // border prevents parent-child collapsing
+    let sheet4 = css.parse("body { margin: 0; } #wrap { margin-top: 20px; border: 1px solid black; } #child { margin-top: 10px; height: 15px; }")
+    let root4 = build(d3, sheet4, 300, 200)
+    let wb4 = layout_box_for_node(root4, wrap) ?? root4
+    let cb4 = layout_box_for_node(root4, child) ?? root4
+    assert wb4.rect.y == 20
+    assert cb4.rect.y == 31
+    assert wb4.rect.height == 27
+    // last child's bottom margin collapses out of the auto-height parent
+    let (d5, body5) = make_page()
+    let wrap5 = add_el(mut d5, body5, "div", "wrap")
+    let c5 = add_el(mut d5, wrap5, "p", "c")
+    let after = add_el(mut d5, body5, "p", "after")
+    let sheet5 = css.parse("body { margin: 0; } p { margin: 0; height: 10px; } #c { margin-bottom: 25px; } #after { margin-top: 5px; }")
+    let root5 = build(d5, sheet5, 300, 200)
+    let w5 = layout_box_for_node(root5, wrap5) ?? root5
+    let a5 = layout_box_for_node(root5, after) ?? root5
+    let c5b = layout_box_for_node(root5, c5) ?? root5
+    assert c5b.rect.height == 10
+    assert w5.rect.height == 10
+    assert a5.rect.y == 35
+}
+
+test "inline wrapping text align line height and white space" {
+    let (d, body) = make_page()
+    let p = add_el(mut d, body, "p", "p")
+    add_txt(mut d, p, "aaa bbb ccc")
+    let w = gfx.text_width("aaa", 16)
+    let sp = gfx.text_width(" ", 16)
+    let width = w * 2 + sp
+    let sheet = css.parse("body { margin: 0; } #p { font-size: 16px; width: ${width}px; margin: 0; }")
+    let root = build(d, sheet, 400, 300)
+    let pb = layout_box_for_node(root, p) ?? root
+    assert pb.children.len() == 3
+    assert pb.children[0].text == "aaa"
+    assert pb.children[1].text == "bbb"
+    assert pb.children[2].text == "ccc"
+    assert pb.children[0].rect.x == 0
+    assert pb.children[1].rect.x == w + sp
+    assert pb.children[0].rect.y == 0
+    assert pb.children[1].rect.y == 0
+    assert pb.children[2].rect.x == 0
+    assert pb.children[2].rect.y == 20
+    assert pb.rect.height == 40
+    // text-align center and right
+    let (d2, body2) = make_page()
+    let pc = add_el(mut d2, body2, "p", "pc")
+    add_txt(mut d2, pc, "hi")
+    let pr = add_el(mut d2, body2, "p", "pr")
+    add_txt(mut d2, pr, "hi")
+    let sheet2 = css.parse("body { margin: 0; } p { margin: 0; font-size: 16px; width: 300px; } #pc { text-align: center; } #pr { text-align: right; }")
+    let root2 = build(d2, sheet2, 400, 300)
+    let hw = gfx.text_width("hi", 16)
+    let pcb = layout_box_for_node(root2, pc) ?? root2
+    let prb = layout_box_for_node(root2, pr) ?? root2
+    assert pcb.children[0].rect.x == (300 - hw) / 2
+    assert prb.children[0].rect.x == 300 - hw
+    // line-height changes the line advance but not the text box height
+    let sheet3 = css.parse("body { margin: 0; } #p { font-size: 16px; width: ${width}px; margin: 0; line-height: 30px; }")
+    let root3 = build(d, sheet3, 400, 300)
+    let pb3 = layout_box_for_node(root3, p) ?? root3
+    assert pb3.children[2].rect.y == 30
+    assert pb3.children[0].rect.height == 16
+    assert pb3.rect.height == 60
+    // white-space nowrap suppresses wrapping
+    let (d4, body4) = make_page()
+    let pn = add_el(mut d4, body4, "p", "pn")
+    add_txt(mut d4, pn, "aa bb cc")
+    let w2 = gfx.text_width("aa", 16)
+    let sheet4 = css.parse("body { margin: 0; } #pn { font-size: 16px; width: ${w2 + 1}px; white-space: nowrap; margin: 0; }")
+    let root4 = build(d4, sheet4, 400, 300)
+    let pnb = layout_box_for_node(root4, pn) ?? root4
+    assert pnb.children.len() == 3
+    assert pnb.children[0].rect.y == 0
+    assert pnb.children[1].rect.y == 0
+    assert pnb.children[2].rect.y == 0
+    assert pnb.children[2].rect.x == w2 + sp + w2 + sp
+    // white-space pre preserves newlines
+    let (d5, body5) = make_page()
+    let pp = add_el(mut d5, body5, "p", "pp")
+    add_txt(mut d5, pp, "a\nb")
+    let sheet5 = css.parse("body { margin: 0; } #pp { font-size: 16px; white-space: pre; margin: 0; }")
+    let root5 = build(d5, sheet5, 400, 300)
+    let ppb = layout_box_for_node(root5, pp) ?? root5
+    assert ppb.children.len() == 2
+    assert ppb.children[0].rect.y == 0
+    assert ppb.children[1].rect.y == 20
+    // normal white-space collapses runs of spaces and newlines
+    let (d6, body6) = make_page()
+    let pcol = add_el(mut d6, body6, "p", "pcol")
+    add_txt(mut d6, pcol, "  aa \n  bb   cc ")
+    let root6 = build(d6, css.parse("body { margin: 0; } #pcol { font-size: 16px; margin: 0; }"), 400, 300)
+    let pcolb = layout_box_for_node(root6, pcol) ?? root6
+    assert pcolb.children.len() == 3
+    assert pcolb.children[0].text == "aa"
+    assert pcolb.children[1].text == "bb"
+    assert pcolb.children[1].rect.x == gfx.text_width("aa", 16) + sp
+    // inline element produces an Inline box wrapping its text fragments
+    let (d7, body7) = make_page()
+    let pe = add_el(mut d7, body7, "p", "pe")
+    add_txt(mut d7, pe, "Hello ")
+    let bold = add_el(mut d7, pe, "b", "")
+    add_txt(mut d7, bold, "bold")
+    add_txt(mut d7, pe, " world")
+    let sheet7 = css.parse("body { margin: 0; } #pe { font-size: 16px; margin: 0; } b { color: #ff0000; }")
+    let root7 = build(d7, sheet7, 400, 300)
+    let peb = layout_box_for_node(root7, pe) ?? root7
+    assert peb.children.len() == 3
+    assert peb.children[0].kind == BoxKind.Text
+    assert peb.children[1].kind == BoxKind.Inline
+    assert peb.children[1].node == bold
+    assert peb.children[1].children.len() == 1
+    let hello_w = gfx.text_width("Hello", 16)
+    assert peb.children[0].rect.x == 0
+    assert peb.children[1].rect.x == hello_w + sp
+    assert peb.children[1].children[0].text == "bold"
+    assert peb.children[1].children[0].style.color == core.Color.rgb(255, 0, 0)
+    assert peb.children[2].kind == BoxKind.Text
+    assert peb.children[2].text == "world"
+    assert peb.children[2].rect.x == hello_w + sp + gfx.text_width("bold", 16) + sp
+    // white-space pre-wrap preserves runs of spaces
+    let (d8, body8) = make_page()
+    let pw = add_el(mut d8, body8, "p", "pw")
+    add_txt(mut d8, pw, "a  b")
+    let root8 = build(d8, css.parse("body { margin: 0; } #pw { font-size: 16px; white-space: pre-wrap; margin: 0; }"), 400, 300)
+    let pwb = layout_box_for_node(root8, pw) ?? root8
+    assert pwb.children.len() == 2
+    assert pwb.children[1].rect.x == gfx.text_width("a", 16) + sp * 2
+}
+
+test "inline-block shrink to fit and replaced elements" {
+    let (d, body) = make_page()
+    let wrap = add_el(mut d, body, "div", "wrap")
+    let ib = add_el(mut d, wrap, "span", "ib")
+    add_txt(mut d, ib, "hello world")
+    let sheet = css.parse("body { margin: 0; } #wrap { width: 400px; } #ib { display: inline-block; font-size: 16px; }")
+    let root = build(d, sheet, 500, 300)
+    let ibb = layout_box_for_node(root, ib) ?? root
+    let hello_w = gfx.text_width("hello", 16)
+    let world_w = gfx.text_width("world", 16)
+    let sp = gfx.text_width(" ", 16)
+    assert ibb.kind == BoxKind.InlineBlock
+    assert ibb.rect.width == hello_w + sp + world_w
+    assert ibb.rect.height == 20
+    assert ibb.rect.x == 0
+    assert ibb.rect.y == 0
+    assert ibb.children.len() == 2
+    // shrink-to-fit clamps to available width, then wraps inside
+    let sheet2 = css.parse("body { margin: 0; } #wrap { width: ${hello_w + sp + 1}px; } #ib { display: inline-block; font-size: 16px; }")
+    let root2 = build(d, sheet2, 500, 300)
+    let ibb2 = layout_box_for_node(root2, ib) ?? root2
+    assert ibb2.rect.width == hello_w + sp + 1
+    assert ibb2.rect.height == 40
+    // two inline-blocks wrap when they do not fit on one line
+    let (d3, body3) = make_page()
+    let row = add_el(mut d3, body3, "div", "row")
+    let b1 = add_el(mut d3, row, "span", "b1")
+    let b2 = add_el(mut d3, row, "span", "b2")
+    add_txt(mut d3, b1, "a")
+    add_txt(mut d3, b2, "b")
+    let sheet3 = css.parse("body { margin: 0; } #row { width: 100px; } span { display: inline-block; width: 60px; height: 10px; }")
+    let root3 = build(d3, sheet3, 300, 300)
+    let b1b = layout_box_for_node(root3, b1) ?? root3
+    let b2b = layout_box_for_node(root3, b2) ?? root3
+    assert b1b.kind == BoxKind.InlineBlock
+    assert b1b.rect.x == 0
+    assert b1b.rect.y == 0
+    assert b1b.rect.width == 60
+    assert b1b.rect.height == 10
+    assert b2b.rect.x == 0
+    assert b2b.rect.y == 20
+    // replaced img: attributes, inline advance, css override, default sizes
+    let (d4, body4) = make_page()
+    let line = add_el(mut d4, body4, "p", "line")
+    add_txt(mut d4, line, "ab ")
+    let img = add_el(mut d4, line, "img", "img")
+    d4.set_attribute(img, "src", "x.png")
+    d4.set_attribute(img, "width", "40")
+    d4.set_attribute(img, "height", "30")
+    add_txt(mut d4, line, " cd")
+    let sheet4 = css.parse("body { margin: 0; } #line { font-size: 16px; margin: 0; }")
+    let root4 = build(d4, sheet4, 500, 300)
+    let ibox = layout_box_for_node(root4, img) ?? root4
+    assert ibox.kind == BoxKind.Replaced
+    assert ibox.rect.width == 40
+    assert ibox.rect.height == 30
+    let ab_w = gfx.text_width("ab", 16)
+    assert ibox.rect.x == ab_w + sp
+    let lineb = layout_box_for_node(root4, line) ?? root4
+    assert lineb.children.len() == 3
+    assert lineb.children[2].text == "cd"
+    assert lineb.children[2].rect.x == ab_w + sp + 40 + sp
+    assert lineb.rect.height == 30
+    let sheet5 = css.parse("body { margin: 0; } #line { font-size: 16px; margin: 0; } #img { display: block; width: 100px; height: 50px; margin: 0 auto; }")
+    let root5 = build(d4, sheet5, 500, 300)
+    let ibox5 = layout_box_for_node(root5, img) ?? root5
+    assert ibox5.rect.width == 100
+    assert ibox5.rect.height == 50
+    assert ibox5.rect.x == 200
+    let (d6, body6) = make_page()
+    let i1 = add_el(mut d6, body6, "img", "i1")
+    d6.set_attribute(i1, "src", "y.png")
+    let i2 = add_el(mut d6, body6, "img", "i2")
+    let root6 = build(d6, css.parse("body { margin: 0; }"), 500, 300)
+    let i1b = layout_box_for_node(root6, i1) ?? root6
+    let i2b = layout_box_for_node(root6, i2) ?? root6
+    assert i1b.rect.width == 300
+    assert i1b.rect.height == 150
+    assert i2b.rect.width == 0
+    assert i2b.rect.height == 0
+    // inline-block intrinsic width includes its padding and border
+    let (d7, body7) = make_page()
+    let ibp = add_el(mut d7, body7, "span", "ibp")
+    add_txt(mut d7, ibp, "hi")
+    let root7 = build(d7, css.parse("body { margin: 0; } #ibp { display: inline-block; font-size: 16px; padding: 5px; border: 1px solid black; }"), 300, 100)
+    let ibpb = layout_box_for_node(root7, ibp) ?? root7
+    assert ibpb.rect.width == gfx.text_width("hi", 16) + 12
+    assert ibpb.rect.height == 32
+    let ibcr = content_rect(ibpb)
+    assert ibcr.x == 6
+    assert ibcr.width == gfx.text_width("hi", 16)
+}
+
+test "flex row grow shrink justify align gap" {
+    let (d, body) = make_page()
+    let row = add_el(mut d, body, "div", "row")
+    let a = add_el(mut d, row, "div", "a")
+    let b = add_el(mut d, row, "div", "b")
+    let sheet = css.parse("body { margin: 0; } #row { display: flex; width: 300px; height: 100px; } #a { flex: 1; height: 20px; } #b { flex: 2; height: 40px; }")
+    let root = build(d, sheet, 400, 300)
+    let ab = layout_box_for_node(root, a) ?? root
+    let bb = layout_box_for_node(root, b) ?? root
+    assert ab.rect.x == 0
+    assert ab.rect.width == 100
+    assert bb.rect.x == 100
+    assert bb.rect.width == 200
+    // default align-items stretch grows auto-height items to the container height
+    let sheet2 = css.parse("body { margin: 0; } #row { display: flex; width: 300px; height: 100px; } #a { flex: 1; } #b { flex: 2; height: 40px; }")
+    let root2 = build(d, sheet2, 400, 300)
+    let ab2 = layout_box_for_node(root2, a) ?? root2
+    let bb2 = layout_box_for_node(root2, b) ?? root2
+    assert ab2.rect.height == 100
+    assert bb2.rect.height == 40
+    // align-items center / flex-end and justify-content center
+    let sheet3 = css.parse("body { margin: 0; } #row { display: flex; width: 300px; height: 100px; align-items: center; } #a { width: 50px; height: 20px; } #b { width: 50px; height: 40px; }")
+    let root3 = build(d, sheet3, 400, 300)
+    let ab3 = layout_box_for_node(root3, a) ?? root3
+    let bb3 = layout_box_for_node(root3, b) ?? root3
+    assert ab3.rect.y == 40
+    assert bb3.rect.y == 30
+    let sheet4 = css.parse("body { margin: 0; } #row { display: flex; width: 300px; height: 100px; align-items: flex-end; justify-content: center; } #a { width: 50px; height: 20px; } #b { width: 50px; height: 40px; }")
+    let root4 = build(d, sheet4, 400, 300)
+    let ab4 = layout_box_for_node(root4, a) ?? root4
+    let bb4 = layout_box_for_node(root4, b) ?? root4
+    assert ab4.rect.x == 100
+    assert bb4.rect.x == 150
+    assert ab4.rect.y == 80
+    assert bb4.rect.y == 60
+    // space-between with gap
+    let sheet5 = css.parse("body { margin: 0; } #row { display: flex; width: 300px; justify-content: space-between; gap: 10px; align-items: flex-start; } #a { width: 50px; height: 20px; } #b { width: 50px; height: 20px; }")
+    let root5 = build(d, sheet5, 400, 300)
+    let ab5 = layout_box_for_node(root5, a) ?? root5
+    let bb5 = layout_box_for_node(root5, b) ?? root5
+    assert ab5.rect.x == 0
+    assert bb5.rect.x == 250
+    // flex-shrink shares the overflow by scaled shrink factor
+    let sheet6 = css.parse("body { margin: 0; } #row { display: flex; width: 100px; align-items: flex-start; } #a { width: 80px; height: 10px; flex-shrink: 1; } #b { width: 80px; height: 10px; flex-shrink: 1; }")
+    let root6 = build(d, sheet6, 400, 300)
+    let ab6 = layout_box_for_node(root6, a) ?? root6
+    let bb6 = layout_box_for_node(root6, b) ?? root6
+    assert ab6.rect.width == 50
+    assert bb6.rect.width == 50
+    assert bb6.rect.x == 50
+    // flex-basis percentages, gap, and auto row height = tallest item
+    let sheet7 = css.parse("body { margin: 0; } #row { display: flex; width: 300px; gap: 20px; align-items: flex-start; } #a { flex: 0 0 100px; height: 10px; } #b { flex-basis: 50%; height: 30px; }")
+    let root7 = build(d, sheet7, 400, 300)
+    let ab7 = layout_box_for_node(root7, a) ?? root7
+    let bb7 = layout_box_for_node(root7, b) ?? root7
+    let row7 = layout_box_for_node(root7, row) ?? root7
+    assert ab7.rect.width == 100
+    assert bb7.rect.width == 150
+    assert bb7.rect.x == 120
+    assert row7.rect.height == 30
+    // space-around and space-evenly
+    let sheet8 = css.parse("body { margin: 0; } #row { display: flex; width: 300px; justify-content: space-around; align-items: flex-start; } #a, #b { width: 50px; height: 10px; }")
+    let root8 = build(d, sheet8, 400, 300)
+    let ab8 = layout_box_for_node(root8, a) ?? root8
+    let bb8 = layout_box_for_node(root8, b) ?? root8
+    assert ab8.rect.x == 50
+    assert bb8.rect.x == 200
+    // auto-height row with align-items center centers items on the tallest one
+    let sheet9 = css.parse("body { margin: 0; } #row { display: flex; width: 300px; align-items: center; } #a { width: 50px; height: 20px; } #b { width: 50px; height: 40px; }")
+    let root9 = build(d, sheet9, 400, 300)
+    let ab9 = layout_box_for_node(root9, a) ?? root9
+    let bb9 = layout_box_for_node(root9, b) ?? root9
+    assert ab9.rect.y == 10
+    assert bb9.rect.y == 0
+}
+
+test "flex column justify grow and stretch" {
+    let (d, body) = make_page()
+    let col = add_el(mut d, body, "div", "col")
+    let a = add_el(mut d, col, "div", "a")
+    let b = add_el(mut d, col, "div", "b")
+    let c = add_el(mut d, col, "div", "c")
+    let sheet = css.parse("body { margin: 0; } #col { display: flex; flex-direction: column; width: 200px; height: 200px; gap: 10px; } #a, #b, #c { height: 30px; }")
+    let root = build(d, sheet, 400, 300)
+    let ab = layout_box_for_node(root, a) ?? root
+    let bb = layout_box_for_node(root, b) ?? root
+    let cb = layout_box_for_node(root, c) ?? root
+    assert ab.rect.x == 0
+    assert ab.rect.width == 200
+    assert ab.rect.y == 0
+    assert bb.rect.y == 40
+    assert cb.rect.y == 80
+    let sheet2 = css.parse("body { margin: 0; } #col { display: flex; flex-direction: column; width: 200px; height: 200px; gap: 10px; justify-content: flex-end; } #a, #b, #c { height: 30px; }")
+    let root2 = build(d, sheet2, 400, 300)
+    let ab2 = layout_box_for_node(root2, a) ?? root2
+    let cb2 = layout_box_for_node(root2, c) ?? root2
+    assert ab2.rect.y == 90
+    assert cb2.rect.y == 170
+    let sheet3 = css.parse("body { margin: 0; } #col { display: flex; flex-direction: column; width: 200px; height: 200px; } #a { flex: 1; } #b { flex: 1; } #c { display: none; }")
+    let root3 = build(d, sheet3, 400, 300)
+    let ab3 = layout_box_for_node(root3, a) ?? root3
+    let bb3 = layout_box_for_node(root3, b) ?? root3
+    assert ab3.rect.height == 100
+    assert ab3.rect.y == 0
+    assert bb3.rect.height == 100
+    assert bb3.rect.y == 100
+    let sheet4 = css.parse("body { margin: 0; } #col { display: flex; flex-direction: column; width: 200px; align-items: center; } #a { height: 10px; } #b, #c { display: none; }")
+    let root4 = build(d, sheet4, 400, 300)
+    let ab4 = layout_box_for_node(root4, a) ?? root4
+    assert ab4.rect.x == 100
+    assert ab4.rect.width == 0
+    // row-reverse places items from the right edge
+    let (d5, body5) = make_page()
+    let row = add_el(mut d5, body5, "div", "row")
+    let x1 = add_el(mut d5, row, "div", "x1")
+    let x2 = add_el(mut d5, row, "div", "x2")
+    let sheet5 = css.parse("body { margin: 0; } #row { display: flex; flex-direction: row-reverse; width: 300px; } #x1 { width: 50px; height: 10px; } #x2 { width: 60px; height: 10px; }")
+    let root5 = build(d5, sheet5, 400, 300)
+    let x1b = layout_box_for_node(root5, x1) ?? root5
+    let x2b = layout_box_for_node(root5, x2) ?? root5
+    assert x1b.rect.x == 190
+    assert x2b.rect.x == 240
+}
+
+test "table auto layout rows cells borders and groups" {
+    let (d, body) = make_page()
+    let table = add_el(mut d, body, "table", "t")
+    let thead = add_el(mut d, table, "thead", "")
+    let r1 = add_el(mut d, thead, "tr", "")
+    let c1 = add_el(mut d, r1, "td", "c1")
+    add_txt(mut d, c1, "ab")
+    let c2 = add_el(mut d, r1, "td", "c2")
+    add_txt(mut d, c2, "abcd")
+    let tbody = add_el(mut d, table, "tbody", "")
+    let r2 = add_el(mut d, tbody, "tr", "")
+    let c3 = add_el(mut d, r2, "td", "c3")
+    add_txt(mut d, c3, "xy")
+    let c4 = add_el(mut d, r2, "td", "c4")
+    add_txt(mut d, c4, "z")
+    let sheet = css.parse("body { margin: 0; } #t { width: 300px; } td { font-size: 16px; }")
+    let root = build(d, sheet, 400, 300)
+    let tb = layout_box_for_node(root, table) ?? root
+    assert tb.kind == BoxKind.Table
+    assert tb.rect.width == 300
+    assert tb.children.len() == 2
+    assert tb.children[0].kind == BoxKind.TableRowGroup
+    assert tb.children[0].node == thead
+    assert tb.children[0].children.len() == 1
+    let row1 = tb.children[0].children[0]
+    assert row1.kind == BoxKind.TableRow
+    assert row1.children.len() == 2
+    let ab_w = gfx.text_width("ab", 16)
+    let abcd_w = gfx.text_width("abcd", 16)
+    let extra = 300 - ab_w - abcd_w
+    let each = extra / 2
+    let rem = extra - each * 2
+    assert row1.children[0].rect.x == 0
+    assert row1.children[0].rect.width == ab_w + each
+    assert row1.children[1].rect.x == ab_w + each
+    assert row1.children[1].rect.width == abcd_w + each + rem
+    assert row1.rect.height == 20
+    assert row1.children[0].rect.height == 20
+    assert row1.children[0].children[0].text == "ab"
+    let row2 = tb.children[1].children[0]
+    assert row2.rect.y == 20
+    assert row2.children[0].rect.x == 0
+    // auto-width table shrink-to-fits to max-content
+    let sheet2 = css.parse("body { margin: 0; } td { font-size: 16px; }")
+    let root2 = build(d, sheet2, 400, 300)
+    let tb2 = layout_box_for_node(root2, table) ?? root2
+    assert tb2.rect.width == ab_w + abcd_w
+    assert tb2.children[0].children[0].children[0].rect.width == ab_w
+    assert tb2.children[0].children[0].children[1].rect.width == abcd_w
+    // cell borders and table padding are included in geometry
+    let sheet3 = css.parse("body { margin: 0; } #t { width: 200px; border: 2px solid black; padding: 4px; } td { font-size: 16px; border: 1px solid black; }")
+    let root3 = build(d, sheet3, 400, 300)
+    let tb3 = layout_box_for_node(root3, table) ?? root3
+    assert tb3.rect.width == 200
+    assert tb3.rect.height == 56
+    let cell0 = tb3.children[0].children[0].children[0]
+    assert cell0.rect.x == 6
+    assert cell0.rect.y == 6
+    assert cell0.rect.height == 22
+    let crect = content_rect(cell0)
+    assert crect.x == cell0.rect.x + 1
+    assert crect.width == cell0.rect.width - 2
+    // explicit cell width drives the column
+    let (d4, body4) = make_page()
+    let t4 = add_el(mut d4, body4, "table", "t4")
+    let r4 = add_el(mut d4, t4, "tr", "")
+    let a4 = add_el(mut d4, r4, "td", "a4")
+    add_txt(mut d4, a4, "a")
+    let b4 = add_el(mut d4, r4, "td", "b4")
+    add_txt(mut d4, b4, "b")
+    let sheet4 = css.parse("body { margin: 0; } #a4 { width: 100px; } td { font-size: 16px; }")
+    let root4 = build(d4, sheet4, 400, 300)
+    let tb4 = layout_box_for_node(root4, t4) ?? root4
+    let cell_a = tb4.children[0].children[0]
+    assert cell_a.rect.width == 100
+    assert tb4.children[0].children[1].rect.x == 100
+}
+
+test "positioned relative absolute fixed" {
+    let (d, body) = make_page()
+    let rel = add_el(mut d, body, "div", "rel")
+    let after = add_el(mut d, body, "div", "after")
+    let sheet = css.parse("body { margin: 0; } #rel { position: relative; left: 10px; top: 5px; height: 20px; } #after { height: 10px; }")
+    let root = build(d, sheet, 400, 300)
+    let rb = layout_box_for_node(root, rel) ?? root
+    let af = layout_box_for_node(root, after) ?? root
+    assert rb.rect.x == 10
+    assert rb.rect.y == 5
+    assert rb.position == Position.Relative
+    assert af.rect.x == 0
+    assert af.rect.y == 20
+    // absolute boxes use the positioned ancestor's padding box and leave flow
+    let (d2, body2) = make_page()
+    let cb = add_el(mut d2, body2, "div", "cb")
+    let ab = add_el(mut d2, cb, "div", "ab")
+    let ab2 = add_el(mut d2, cb, "div", "ab2")
+    let sib = add_el(mut d2, body2, "div", "sib")
+    let sheet2 = css.parse("body { margin: 0; } #cb { position: relative; width: 200px; height: 100px; } #ab { position: absolute; left: 10px; top: 20px; width: 30px; height: 40px; } #ab2 { position: absolute; right: 10px; bottom: 5px; width: 30px; height: 40px; } #sib { height: 10px; }")
+    let root2 = build(d2, sheet2, 400, 300)
+    let abb = layout_box_for_node(root2, ab) ?? root2
+    let ab2b = layout_box_for_node(root2, ab2) ?? root2
+    let cbb = layout_box_for_node(root2, cb) ?? root2
+    let sibb = layout_box_for_node(root2, sib) ?? root2
+    assert abb.rect == core.Rect.new(10, 20, 30, 40)
+    assert abb.position == Position.Absolute
+    assert ab2b.rect == core.Rect.new(160, 55, 30, 40)
+    assert cbb.rect == core.Rect.new(0, 0, 200, 100)
+    assert sibb.rect.y == 100
+    // left + right with auto width stretches; nested static parents still resolve to the positioned ancestor
+    let (d3, body3) = make_page()
+    let cb3 = add_el(mut d3, body3, "div", "cb")
+    let mid = add_el(mut d3, cb3, "div", "mid")
+    let abs3 = add_el(mut d3, mid, "div", "abs")
+    let sheet3 = css.parse("body { margin: 0; } #cb { position: relative; width: 200px; height: 100px; } #abs { position: absolute; left: 10px; right: 20px; top: 0; height: 10px; }")
+    let root3 = build(d3, sheet3, 400, 300)
+    let abs3b = layout_box_for_node(root3, abs3) ?? root3
+    assert abs3b.rect == core.Rect.new(10, 0, 170, 10)
+    // fixed boxes are relative to the viewport, not the positioned ancestor
+    let (d4, body4) = make_page()
+    let cb4 = add_el(mut d4, body4, "div", "cb")
+    let fx = add_el(mut d4, cb4, "div", "fx")
+    let sheet4 = css.parse("body { margin: 0; } #cb { position: relative; left: 50px; top: 40px; width: 200px; height: 100px; } #fx { position: fixed; left: 0; top: 0; width: 50px; height: 50px; }")
+    let root4 = build(d4, sheet4, 400, 300)
+    let fxb = layout_box_for_node(root4, fx) ?? root4
+    assert fxb.rect == core.Rect.new(0, 0, 50, 50)
+    assert fxb.position == Position.Fixed
+    // hit_test finds an absolutely positioned box outside its static parent's rect
+    let (d5, body5) = make_page()
+    let small = add_el(mut d5, body5, "div", "small")
+    let far = add_el(mut d5, small, "div", "far")
+    let sheet5 = css.parse("body { margin: 0; } #small { position: relative; width: 20px; height: 20px; } #far { position: absolute; left: 200px; top: 100px; width: 40px; height: 40px; }")
+    let root5 = build(d5, sheet5, 400, 300)
+    let farb = layout_box_for_node(root5, far) ?? root5
+    assert farb.rect == core.Rect.new(200, 100, 40, 40)
+    assert (hit_test(root5, 210, 110) ?? 0) == far
+    assert (hit_test(root5, 5, 5) ?? 0) == small
+    // absolute with auto insets stays at its static position
+    let (d6, body6) = make_page()
+    let sp6 = add_el(mut d6, body6, "div", "sp6")
+    let sa = add_el(mut d6, sp6, "div", "sa")
+    let sheet6 = css.parse("body { margin: 0; } #sp6 { padding: 7px; } #sa { position: absolute; width: 20px; height: 10px; }")
+    let root6 = build(d6, sheet6, 300, 100)
+    let sab = layout_box_for_node(root6, sa) ?? root6
+    assert sab.rect == core.Rect.new(7, 7, 20, 10)
+}
+
+test "floats and clear" {
+    let (d, body) = make_page()
+    let f = add_el(mut d, body, "div", "f")
+    let txt = add_el(mut d, body, "p", "txt")
+    add_txt(mut d, txt, "aa bb cc dd ee")
+    let sheet = css.parse("body { margin: 0; } #f { float: left; width: 100px; height: 50px; } #txt { margin: 0; font-size: 16px; }")
+    let root = build(d, sheet, 300, 200)
+    let fb = layout_box_for_node(root, f) ?? root
+    assert fb.rect == core.Rect.new(0, 0, 100, 50)
+    let tb = layout_box_for_node(root, txt) ?? root
+    assert tb.children[0].rect.x == 100
+    assert tb.children[0].rect.y == 0
+    // right float shortens the line's right edge and wraps words that no longer fit
+    let (d2, body2) = make_page()
+    let fr = add_el(mut d2, body2, "div", "fr")
+    let p2 = add_el(mut d2, body2, "p", "p2")
+    add_txt(mut d2, p2, "aa bb cc dd")
+    let sheet2 = css.parse("body { margin: 0; } #fr { float: right; width: 100px; height: 50px; } #p2 { margin: 0; font-size: 16px; }")
+    let root2 = build(d2, sheet2, 200, 200)
+    let frb = layout_box_for_node(root2, fr) ?? root2
+    assert frb.rect == core.Rect.new(100, 0, 100, 50)
+    let p2b = layout_box_for_node(root2, p2) ?? root2
+    let w = gfx.text_width("aa", 16)
+    let sp = gfx.text_width(" ", 16)
+    let per_line = (100 + sp) / (w + sp)
+    assert per_line >= 1
+    assert per_line < 4
+    assert p2b.children[0].rect.x == 0
+    assert p2b.children[0].rect.y == 0
+    assert p2b.children[per_line.to_u64()].rect.y == 20
+    // two left floats sit side by side; a third that does not fit drops below
+    let (d3, body3) = make_page()
+    let f1 = add_el(mut d3, body3, "div", "f1")
+    let f2 = add_el(mut d3, body3, "div", "f2")
+    let f3 = add_el(mut d3, body3, "div", "f3")
+    let sheet3 = css.parse("body { margin: 0; } div { float: left; width: 120px; height: 40px; }")
+    let root3 = build(d3, sheet3, 300, 200)
+    let f1b = layout_box_for_node(root3, f1) ?? root3
+    let f2b = layout_box_for_node(root3, f2) ?? root3
+    let f3b = layout_box_for_node(root3, f3) ?? root3
+    assert f1b.rect == core.Rect.new(0, 0, 120, 40)
+    assert f2b.rect == core.Rect.new(120, 0, 120, 40)
+    assert f3b.rect == core.Rect.new(0, 40, 120, 40)
+    // clear: left pushes the next block below the float
+    let (d4, body4) = make_page()
+    let cf = add_el(mut d4, body4, "div", "cf")
+    let cl = add_el(mut d4, body4, "div", "cl")
+    let sheet4 = css.parse("body { margin: 0; } #cf { float: left; width: 50px; height: 30px; } #cl { clear: left; height: 10px; }")
+    let root4 = build(d4, sheet4, 300, 200)
+    let cfb = layout_box_for_node(root4, cf) ?? root4
+    let clb = layout_box_for_node(root4, cl) ?? root4
+    assert cfb.rect == core.Rect.new(0, 0, 50, 30)
+    assert clb.rect.y == 30
+    // a BFC (overflow: hidden) contains its floats in auto height
+    let (d5, body5) = make_page()
+    let bfc = add_el(mut d5, body5, "div", "bfc")
+    let fl = add_el(mut d5, bfc, "div", "fl")
+    let sheet5 = css.parse("body { margin: 0; } #bfc { overflow: hidden; } #fl { float: left; width: 40px; height: 25px; }")
+    let root5 = build(d5, sheet5, 300, 200)
+    let bfcb = layout_box_for_node(root5, bfc) ?? root5
+    let flb = layout_box_for_node(root5, fl) ?? root5
+    assert flb.rect == core.Rect.new(0, 0, 40, 25)
+    assert bfcb.rect.height == 25
+    assert bfcb.clips
+    // a float with auto width shrinks to fit its text
+    let (d6, body6) = make_page()
+    let fs = add_el(mut d6, body6, "div", "fs")
+    add_txt(mut d6, fs, "hello")
+    let sheet6 = css.parse("body { margin: 0; } #fs { float: left; font-size: 16px; }")
+    let root6 = build(d6, sheet6, 300, 200)
+    let fsb = layout_box_for_node(root6, fs) ?? root6
+    assert fsb.rect.width == gfx.text_width("hello", 16)
+    assert fsb.rect.height == 20
+    // clear: right clears a right float; overflow: auto also establishes a BFC
+    let (d7, body7) = make_page()
+    let rf = add_el(mut d7, body7, "div", "rf")
+    let cr = add_el(mut d7, body7, "div", "cr")
+    let sheet7 = css.parse("body { margin: 0; } #rf { float: right; width: 50px; height: 35px; } #cr { clear: right; height: 10px; }")
+    let root7 = build(d7, sheet7, 300, 200)
+    let rfb = layout_box_for_node(root7, rf) ?? root7
+    let crb = layout_box_for_node(root7, cr) ?? root7
+    assert rfb.rect == core.Rect.new(250, 0, 50, 35)
+    assert crb.rect.y == 35
+    let (d8, body8) = make_page()
+    let bfc8 = add_el(mut d8, body8, "div", "bfc8")
+    let fl8 = add_el(mut d8, bfc8, "div", "fl8")
+    let sheet8 = css.parse("body { margin: 0; } #bfc8 { overflow: auto; } #fl8 { float: left; width: 30px; height: 18px; }")
+    let root8 = build(d8, sheet8, 300, 200)
+    let bfc8b = layout_box_for_node(root8, bfc8) ?? root8
+    let fl8b = layout_box_for_node(root8, fl8) ?? root8
+    assert fl8b.rect == core.Rect.new(0, 0, 30, 18)
+    assert bfc8b.rect.height == 18
+    assert bfc8b.clips
+}
+
+test "overflow scrollable overflow document height and clipping" {
+    let (d, body) = make_page()
+    let clip = add_el(mut d, body, "div", "clip")
+    let big = add_el(mut d, clip, "div", "big")
+    let sheet = css.parse("body { margin: 0; } #clip { width: 100px; height: 50px; overflow: hidden; } #big { width: 200px; height: 100px; }")
+    let root = build(d, sheet, 400, 80)
+    let cb = layout_box_for_node(root, clip) ?? root
+    let bb = layout_box_for_node(root, big) ?? root
+    assert cb.rect == core.Rect.new(0, 0, 100, 50)
+    assert cb.clips
+    assert bb.rect == core.Rect.new(0, 0, 200, 100)
+    let ov = scrollable_overflow(root)
+    assert ov == core.Rect.new(0, 0, 400, 100)
+    assert document_height(root) == 100
+    assert root.rect.height == 80
+    assert (hit_test(cb, 50, 25) ?? 0) == big
+    assert hit_test(cb, 150, 75) is .None
+    assert (hit_test(root, 150, 75) ?? 0) != big
+    // tall content drives document height; abspos overflow extends scrollable overflow
+    let (d2, body2) = make_page()
+    let tall = add_el(mut d2, body2, "div", "tall")
+    let abs2 = add_el(mut d2, body2, "div", "abs2")
+    let sheet2 = css.parse("body { margin: 0; } #tall { height: 500px; } #abs2 { position: absolute; top: 600px; left: 0; width: 50px; height: 50px; }")
+    let root2 = build(d2, sheet2, 300, 200)
+    let tallb = layout_box_for_node(root2, tall) ?? root2
+    let abs2b = layout_box_for_node(root2, abs2) ?? root2
+    assert tallb.rect.height == 500
+    assert abs2b.rect == core.Rect.new(0, 600, 50, 50)
+    assert root2.rect.height == 500
+    assert document_height(root2) == 650
+    // viewport resize changes percentage width and wrapping height
+    let (d3, body3) = make_page()
+    let p = add_el(mut d3, body3, "p", "p")
+    add_txt(mut d3, p, "one two three four five six seven eight nine ten")
+    let sheet3 = css.parse("body { margin: 0; } #p { width: 50%; font-size: 16px; margin: 0; }")
+    let narrow = build(d3, sheet3, 200, 100)
+    let wide = build(d3, sheet3, 800, 100)
+    let pn = layout_box_for_node(narrow, p) ?? narrow
+    let pw = layout_box_for_node(wide, p) ?? wide
+    assert pn.rect.width == 100
+    assert pw.rect.width == 400
+    assert pw.rect.height < pn.rect.height
+    assert pn.children.len() == 10
+    assert count_text_boxes(narrow) == count_text_boxes(wide)
+}
+
+test "hit testing padding text and outside" {
+    let (d, body) = make_page()
+    let card = add_el(mut d, body, "div", "card")
+    let inner = add_el(mut d, card, "div", "inner")
+    let txt = add_txt(mut d, inner, "hello")
+    let sheet = css.parse("body { margin: 0; } #card { padding: 10px; } #inner { font-size: 16px; }")
+    let root = build(d, sheet, 300, 200)
+    assert (hit_test(root, 12, 12) ?? 0) == txt
+    assert (hit_test(root, 5, 5) ?? 0) == card
+    assert hit_test(root, -1, 0) is .None
+    assert hit_test(root, 400, 10) is .None
+    let cb = layout_box_for_node(root, card) ?? root
+    assert cb.rect == core.Rect.new(0, 0, 300, 40)
+    let cr = content_rect(cb)
+    assert cr == core.Rect.new(10, 10, 280, 20)
+    assert layout_box_for_node(root, 999999) is .None
+    let dump = describe(root)
+    assert dump.contains("Block node=${card}")
+    assert dump.contains("text=\"hello\"")
+    assert dump.contains("Text node=${txt}")
+    // inline element boxes wrap text fragments and are hit through the text node
+    let (d2, body2) = make_page()
+    let p = add_el(mut d2, body2, "p", "p")
+    let b = add_el(mut d2, p, "b", "")
+    let btxt = add_txt(mut d2, b, "bold")
+    let root2 = build(d2, css.parse("body { margin: 0; } #p { margin: 0; font-size: 16px; }"), 300, 100)
+    assert (hit_test(root2, 2, 2) ?? 0) == btxt
+    let bbox = layout_box_for_node(root2, b) ?? root2
+    assert bbox.kind == BoxKind.Inline
+    assert bbox.rect.x == 0
+    assert bbox.rect.y == 0
+    assert bbox.rect.width == gfx.text_width("bold", 16)
+    assert bbox.rect.height == 16
+}

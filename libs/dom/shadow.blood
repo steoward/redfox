@@ -1,0 +1,49 @@
+namespace dom
+
+/// Attaches a shadow root to an element and returns the shadow root node id.
+/// Returns 0 for non-elements; returns the existing root when a host already has one.
+pub fn Document.attach_shadow(mut d: Document, host: u64, mode: ShadowMode) -> u64 {
+    if !node_ok(d, host) || !d.is_element(host) { return 0 }
+    for i in 0..d.shadows.len() {
+        if d.shadows[i].host == host { return d.shadows[i].root }
+    }
+    let root = d.nodes.len()
+    let n = make_node(NodeKind.Document)
+    n.fragment = true
+    n.shadow_host = .Some(host)
+    d.nodes.push(move n)
+    d.shadows.push(ShadowRootData { host, root, mode })
+    root
+}
+
+/// `element.shadowRoot`: returns the shadow root only when it is open.
+pub fn Document.shadow_root(d: Document, host: u64) -> Option<u64> {
+    for i in 0..d.shadows.len() {
+        if d.shadows[i].host == host && d.shadows[i].mode == ShadowMode.Open {
+            return .Some(d.shadows[i].root)
+        }
+    }
+    .None
+}
+
+/// Internal shadow root lookup (works for both open and closed modes).
+pub fn Document.shadow_root_internal(d: Document, host: u64) -> Option<u64> {
+    for i in 0..d.shadows.len() {
+        if d.shadows[i].host == host {
+            return .Some(d.shadows[i].root)
+        }
+    }
+    .None
+}
+
+/// The host element of a shadow root node.
+pub fn Document.shadow_host(d: Document, shadow_root: u64) -> Option<u64> {
+    if !node_ok(d, shadow_root) { return .None }
+    d.nodes[shadow_root].shadow_host
+}
+
+/// True when the node's root is the Document (not a detached tree or shadow root).
+pub fn Document.is_connected(d: Document, node: u64) -> bool {
+    if !node_ok(d, node) { return false }
+    d.root_node(node) == d.root
+}

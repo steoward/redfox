@@ -1,0 +1,267 @@
+namespace dom
+
+/// Default fragment parser hook (rejects every parse). `html`/`web` replace it through
+/// `Document.set_fragment_parser` at startup so `innerHTML`/`outerHTML` can parse fragments
+/// without a dom -> html package dependency.
+pub fn default_fragment_parser(mut d: Document, dest: u64, context: u64, markup: str) -> bool {
+    let _ = d
+    let _ = dest
+    let _ = context
+    let _ = markup
+    false
+}
+
+/// Registers the HTML fragment parser callback on this document.
+/// Contract: `parser(doc, dest_fragment, context_node, markup)` appends the parsed child
+/// nodes to `dest_fragment` and returns true; dom then replaces the target's children with
+/// the fragment's children. `context_node` is the element whose children are being set (or
+/// the parent element for `outerHTML`; a `<template>` element's content fragment is filled).
+pub fn Document.set_fragment_parser(mut d: Document, parser: fn(mut Document, u64, u64, str) -> bool) {
+    d.fragment_parser = parser
+    d.fragment_parser_set = true
+}
+
+pub fn Document.has_fragment_parser(d: Document) -> bool {
+    d.fragment_parser_set
+}
+
+/// Parses `markup` as a fragment in `context` through the registered hook, returning a new
+/// DocumentFragment node id (or None when no hook is registered / parsing failed).
+pub fn Document.parse_fragment(mut d: Document, context: u64, markup: str) -> Option<u64> {
+    if !d.fragment_parser_set { return .None }
+    let dest = d.create_document_fragment()
+    let p = d.fragment_parser
+    let ok = p(mut d, dest, context, markup)
+    if ok { .Some(dest) } else { .None }
+}
+
+priv fn push_escaped_text(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+            i += 1
+        } else if b == '<' {
+            out.push_str("&lt;")
+            i += 1
+        } else if b == '>' {
+            out.push_str("&gt;")
+            i += 1
+        } else if b == 0xC2 && i + 1 < n && s.byte(i + 1) == 0xA0 {
+            out.push_str("&nbsp;")
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+}
+
+priv fn push_escaped_attr(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+            i += 1
+        } else if b == '"' {
+            out.push_str("&quot;")
+            i += 1
+        } else if b == 0xC2 && i + 1 < n && s.byte(i + 1) == 0xA0 {
+            out.push_str("&nbsp;")
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+}
+
+priv fn is_void_tag(tag: str) -> bool {
+    let lower = ascii_lower(tag)
+    match lower {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+priv fn is_raw_text_tag(tag: str) -> bool {
+    let lower = ascii_lower(tag)
+    match lower {
+        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" => true,
+        _ => false,
+    }
+}
+
+priv fn serialize_children(d: Document, node: u64, mut out: std.bytes.Bytes) {
+    let kids = d.children_of(node)
+    for i in 0..kids.len() {
+        serialize_node(d, kids[i], mut out)
+    }
+}
+
+priv fn serialize_node(d: Document, node: u64, mut out: std.bytes.Bytes) {
+    if !node_ok(d, node) { return }
+    match d.nodes[node].kind {
+        NodeKind.Text { data } => push_escaped_text(mut out, data),
+        NodeKind.Comment { data } => {
+            out.push_str("<!--")
+            out.push_str(data)
+            out.push_str("-->")
+        },
+        NodeKind.Document => serialize_children(d, node, mut out),
+        NodeKind.Element { tag } => {
+            out.push_str("<")
+            out.push_str(tag)
+            for i in 0..d.nodes[node].attrs.len() {
+                let aname = d.nodes[node].attrs[i].name.clone()
+                let aval = d.nodes[node].attrs[i].value.clone()
+                out.push_str(" ")
+                out.push_str(aname)
+                out.push_str("=\"")
+                push_escaped_attr(mut out, aval)
+                out.push_str("\"")
+            }
+            out.push_str(">")
+            if !is_void_tag(tag) {
+                if is_template_tag(tag) {
+                    let tc = d.nodes[node].template_content
+                    if tc is .Some(frag) { serialize_children(d, frag, mut out) }
+                } else {
+                    let raw = is_raw_text_tag(tag)
+                    let kids = d.children_of(node)
+                    for i in 0..kids.len() {
+                        let c = kids[i]
+                        if raw && d.is_text(c) {
+                            let data = match d.nodes[c].kind {
+                                NodeKind.Text { data } => data.clone(),
+                                _ => "",
+                            }
+                            out.push_str(data)
+                        } else {
+                            serialize_node(d, c, mut out)
+                        }
+                    }
+                }
+                out.push_str("</")
+                out.push_str(tag)
+                out.push_str(">")
+            }
+        },
+    }
+}
+
+/// DOM Parsing & Serialization innerHTML getter. Serializes children of an element (or a
+/// template's content fragment); void elements have no children; script/style text is raw.
+pub fn Document.inner_html(d: Document, node: u64) -> str {
+    if !node_ok(d, node) { return "" }
+    let out = std.bytes.Bytes.new()
+    if d.nodes[node].fragment {
+        serialize_children(d, node, mut out)
+        return out.to_str() ?? ""
+    }
+    if d.is_element(node) {
+        let tag = d.tag_name(node)
+        if is_template_tag(tag) {
+            let tc = d.nodes[node].template_content
+            if tc is .Some(frag) { serialize_children(d, frag, mut out) }
+        } else if !is_void_tag(tag) {
+            if is_raw_text_tag(tag) {
+                let kids = d.children_of(node)
+                for i in 0..kids.len() {
+                    let c = kids[i]
+                    if d.is_text(c) {
+                        let data = match d.nodes[c].kind {
+                            NodeKind.Text { data } => data.clone(),
+                            _ => "",
+                        }
+                        out.push_str(data)
+                    } else {
+                        serialize_node(d, c, mut out)
+                    }
+                }
+            } else {
+                serialize_children(d, node, mut out)
+            }
+        }
+        return out.to_str() ?? ""
+    }
+    if node == d.root {
+        serialize_children(d, node, mut out)
+        return out.to_str() ?? ""
+    }
+    ""
+}
+
+/// DOM Parsing & Serialization outerHTML getter. Fragments/documents serialize their children.
+pub fn Document.outer_html(d: Document, node: u64) -> str {
+    if !node_ok(d, node) { return "" }
+    let out = std.bytes.Bytes.new()
+    serialize_node(d, node, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn replace_children_with(mut d: Document, target: u64, new_kids: Vec<u64>) {
+    let old_kids = d.children_of(target)
+    if old_kids.is_empty() && new_kids.is_empty() { return }
+    d.nodes[target].children.clear()
+    for i in 0..old_kids.len() {
+        d.nodes[old_kids[i]].parent = .None
+    }
+    for i in 0..new_kids.len() {
+        let kid = new_kids[i]
+        d.nodes[kid].parent = .Some(target)
+        d.nodes[target].children.push(kid)
+    }
+    let added = Vec.new<u64>()
+    for i in 0..new_kids.len() { added.push(new_kids[i]) }
+    let removed = Vec.new<u64>()
+    for i in 0..old_kids.len() { removed.push(old_kids[i]) }
+    queue_child_list_mutation(mut d, target, added, removed, .None, .None)
+}
+
+/// DOM Parsing & Serialization innerHTML setter. Parses `markup` through the registered
+/// fragment parser hook and replaces the target's children (template -> content fragment).
+/// Setting empty markup clears children without needing a parser. Returns false when no hook
+/// is registered or the hook rejects the markup.
+pub fn Document.set_inner_html(mut d: Document, node: u64, markup: str) -> bool {
+    if !node_ok(d, node) { return false }
+    if node == d.root { return false }
+    if !(d.nodes[node].fragment || d.is_element(node)) { return false }
+    let target = content_target(d, node)
+    if markup.is_empty() {
+        replace_children_with(mut d, target, Vec.new<u64>())
+        return true
+    }
+    if !d.fragment_parser_set { return false }
+    let dest = d.create_document_fragment()
+    let p = d.fragment_parser
+    let ok = p(mut d, dest, node, markup)
+    if !ok { return false }
+    let new_kids = d.children_of(dest)
+    d.nodes[dest].children.clear()
+    replace_children_with(mut d, target, new_kids)
+    true
+}
+
+/// DOM Parsing & Serialization outerHTML setter. Replaces `node` with the parsed fragment
+/// (empty markup removes the node). Returns false when `node` has no parent or no hook is set.
+pub fn Document.set_outer_html(mut d: Document, node: u64, markup: str) -> bool {
+    if !node_ok(d, node) || node == d.root { return false }
+    let parent_opt = d.nodes[node].parent
+    let .Some(parent) = parent_opt else { return false }
+    if markup.is_empty() {
+        return d.remove_child(parent, node)
+    }
+    if !d.fragment_parser_set { return false }
+    let dest = d.create_document_fragment()
+    let p = d.fragment_parser
+    let ok = p(mut d, dest, parent, markup)
+    if !ok { return false }
+    let ins = d.insert_before(parent, dest, .Some(node))
+    if !ins { return false }
+    d.remove_child(parent, node)
+}

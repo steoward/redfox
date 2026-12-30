@@ -1,0 +1,288 @@
+namespace dom
+
+/// Does-nothing event handler (useful when only listener ordering is observed).
+pub fn noop_event_handler(mut e: Event) {
+    let _ = e
+}
+
+/// Does-nothing data-carrying event handler.
+pub fn noop_data_event_handler(data: u64, mut e: Event) {
+    let _ = data
+    let _ = e
+}
+
+/// Creates a Custom event whose type name is `event_type`.
+pub fn Event.custom(event_type: str, target: u64, detail: str) -> Event {
+    Event { kind: EventKind.Custom, target, detail: detail.clone(), event_type: event_type.clone() }
+}
+
+/// Cancels the event's default action when the event is cancelable.
+pub fn Event.prevent_default(mut e: Event) {
+    if e.cancelable { e.default_prevented = true }
+}
+
+/// Stops propagation to nodes after the current one (same-node listeners still run).
+pub fn Event.stop_propagation(mut e: Event) {
+    e.propagation_stopped = true
+}
+
+/// Stops propagation and skips the remaining listeners on the current node.
+pub fn Event.stop_immediate_propagation(mut e: Event) {
+    e.propagation_stopped = true
+    e.immediate_stopped = true
+}
+
+priv fn event_type_name(ev: Event) -> str {
+    if ev.kind == EventKind.Custom && !ev.event_type.is_empty() {
+        ev.event_type.clone()
+    } else {
+        ev.kind.name()
+    }
+}
+
+/// Registers an event listener for `kind` on `target`; returns the listener id.
+pub fn Document.add_event_listener(mut d: Document, target: u64, kind: EventKind, capture: bool, handler: fn(mut Event) -> ()) -> u64 {
+    d.add_event_listener_named(target, kind.name(), capture, handler)
+}
+
+/// Registers an event listener by event type name ("click", "DOMContentLoaded", custom...).
+pub fn Document.add_event_listener_named(mut d: Document, target: u64, event_type: str, capture: bool, handler: fn(mut Event) -> ()) -> u64 {
+    if !node_ok(d, target) { return 0 }
+    let id = d.next_listener_id
+    d.next_listener_id += 1
+    d.listeners.push(EventListener { id, target, event_type: event_type.clone(), capture, handler, data_handler: noop_data_event_handler, data: 0, has_data: false })
+    id
+}
+
+/// Registers a listener whose handler receives an opaque `data` value (host-object bindings).
+pub fn Document.add_event_listener_data(mut d: Document, target: u64, kind: EventKind, capture: bool, handler: fn(u64, mut Event) -> (), data: u64) -> u64 {
+    if !node_ok(d, target) { return 0 }
+    let id = d.next_listener_id
+    d.next_listener_id += 1
+    d.listeners.push(EventListener { id, target, event_type: kind.name(), capture, handler: noop_event_handler, data_handler: handler, data, has_data: true })
+    id
+}
+
+/// Removes one listener by id.
+pub fn Document.remove_event_listener(mut d: Document, listener_id: u64) -> bool {
+    for i in 0..d.listeners.len() {
+        if d.listeners[i].id == listener_id {
+            let gone = d.listeners.try_remove(i)
+            let _ = gone
+            return true
+        }
+    }
+    false
+}
+
+/// Removes every listener registered on `target`; returns the count removed.
+pub fn Document.remove_listeners_for(mut d: Document, target: u64) -> u64 {
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < d.listeners.len() {
+        if d.listeners[i].target == target {
+            let gone = d.listeners.try_remove(i)
+            if gone.is_some() { removed += 1 }
+        } else {
+            i += 1
+        }
+    }
+    removed
+}
+
+/// Sets the `onclick` handler property for a node (replaces any existing one).
+pub fn Document.set_onclick(mut d: Document, node: u64, handler: fn(mut Event) -> ()) {
+    if !node_ok(d, node) { return }
+    for i in 0..d.onclick.len() {
+        if d.onclick[i].node == node {
+            d.onclick[i].handler = handler
+            d.onclick[i].data_handler = noop_data_event_handler
+            d.onclick[i].data = 0
+            d.onclick[i].has_data = false
+            return
+        }
+    }
+    d.onclick.push(OnClickHandler { node, handler, data_handler: noop_data_event_handler, data: 0, has_data: false })
+}
+
+/// Sets the `onclick` handler property with an opaque `data` value (host-object bindings).
+pub fn Document.set_onclick_data(mut d: Document, node: u64, handler: fn(u64, mut Event) -> (), data: u64) {
+    if !node_ok(d, node) { return }
+    for i in 0..d.onclick.len() {
+        if d.onclick[i].node == node {
+            d.onclick[i].handler = noop_event_handler
+            d.onclick[i].data_handler = handler
+            d.onclick[i].data = data
+            d.onclick[i].has_data = true
+            return
+        }
+    }
+    d.onclick.push(OnClickHandler { node, handler: noop_event_handler, data_handler: handler, data, has_data: true })
+}
+
+/// Clears the `onclick` handler property; returns true when one was present.
+pub fn Document.clear_onclick(mut d: Document, node: u64) -> bool {
+    for i in 0..d.onclick.len() {
+        if d.onclick[i].node == node {
+            let gone = d.onclick.try_remove(i)
+            let _ = gone
+            return true
+        }
+    }
+    false
+}
+
+pub fn Document.has_onclick(d: Document, node: u64) -> bool {
+    for i in 0..d.onclick.len() {
+        if d.onclick[i].node == node { return true }
+    }
+    false
+}
+
+priv fn find_listener_index(d: Document, listener_id: u64) -> Option<u64> {
+    for i in 0..d.listeners.len() {
+        if d.listeners[i].id == listener_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Retargets `target` against `current` across shadow boundaries (WHATWG DOM retargeting).
+priv fn retarget(d: Document, target: u64, current: u64) -> u64 {
+    let t = target
+    let guard: u64 = 0
+    while guard < 64 {
+        guard += 1
+        let root = d.root_node(t)
+        if !is_shadow_root_node(d, root) { break }
+        let inside = current == root || d.contains(root, current)
+        if inside { break }
+        let host_opt = d.nodes[root].shadow_host
+        let .Some(host) = host_opt else { break }
+        if host == t { break }
+        t = host
+    }
+    t
+}
+
+priv fn invoke_listeners(mut d: Document, node: u64, type_name: str, capture: bool, phase: EventPhase, original_target: u64, listener_ids: Vec<u64>, mut event: Event) {
+    for i in 0..listener_ids.len() {
+        if event.immediate_stopped { break }
+        let lid = listener_ids[i]
+        let idx_opt = find_listener_index(d, lid)
+        let .Some(idx) = idx_opt else { continue }
+        let l_target = d.listeners[idx].target
+        let l_type = d.listeners[idx].event_type.clone()
+        let l_capture = d.listeners[idx].capture
+        if l_target != node || l_capture != capture || l_type != type_name { continue }
+        let handler = d.listeners[idx].handler
+        let data_handler = d.listeners[idx].data_handler
+        let data = d.listeners[idx].data
+        let has_data = d.listeners[idx].has_data
+        event.current_target = node
+        event.event_phase = phase
+        event.target = retarget(d, original_target, node)
+        event.trace.push(EventStep { listener: lid, current_target: node, target: event.target, phase })
+        if has_data {
+            data_handler(data, mut event)
+        } else {
+            handler(mut event)
+        }
+    }
+}
+
+priv fn invoke_onclick(mut d: Document, node: u64, original_target: u64, phase: EventPhase, mut event: Event) {
+    for i in 0..d.onclick.len() {
+        if d.onclick[i].node == node {
+            let handler = d.onclick[i].handler
+            let data_handler = d.onclick[i].data_handler
+            let data = d.onclick[i].data
+            let has_data = d.onclick[i].has_data
+            event.current_target = node
+            event.event_phase = phase
+            event.target = retarget(d, original_target, node)
+            event.trace.push(EventStep { listener: 0, current_target: node, target: event.target, phase })
+            if has_data {
+                data_handler(data, mut event)
+            } else {
+                handler(mut event)
+            }
+            return
+        }
+    }
+}
+
+/// Dispatches `event` at `event.target`: capture phase (outermost ancestor to parent), target
+/// phase (capture listeners, non-capture listeners, onclick), then bubble phase when
+/// `event.bubbles` is true. Mutates `event` in place; `event.trace` records every invocation.
+pub fn Document.dispatch_event(mut d: Document, mut event: Event) {
+    let target = event.target
+    if !node_ok(d, target) { return }
+    let type_name = event_type_name(event)
+    let original_target = target
+    let listener_ids = Vec.with_capacity<u64>(d.listeners.len())
+    for i in 0..d.listeners.len() {
+        listener_ids.push(d.listeners[i].id)
+    }
+    let path = Vec.new<u64>()
+    let cur = target
+    let guard: u64 = 0
+    while guard < 4096 {
+        guard += 1
+        path.push(cur)
+        if cur == d.root { break }
+        let parent_opt = d.nodes[cur].parent
+        if parent_opt is .Some(p) {
+            cur = p
+        } else if event.composed && is_shadow_root_node(d, cur) {
+            let host_opt = d.nodes[cur].shadow_host
+            if host_opt is .Some(h) {
+                cur = h
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    // Capture phase: ancestors from outermost to parent of target.
+    let i = path.len()
+    while i > 1 {
+        i -= 1
+        if event.propagation_stopped || event.immediate_stopped { break }
+        let node = path[i]
+        invoke_listeners(mut d, node, type_name, true, EventPhase.Capturing, original_target, listener_ids, mut event)
+    }
+    // Target phase.
+    if !event.propagation_stopped && !event.immediate_stopped {
+        invoke_listeners(mut d, target, type_name, true, EventPhase.AtTarget, original_target, listener_ids, mut event)
+        if !event.immediate_stopped {
+            invoke_listeners(mut d, target, type_name, false, EventPhase.AtTarget, original_target, listener_ids, mut event)
+        }
+        if !event.immediate_stopped && type_name == "click" {
+            invoke_onclick(mut d, target, original_target, EventPhase.AtTarget, mut event)
+        }
+    }
+    // Bubble phase.
+    if event.bubbles && !event.propagation_stopped && !event.immediate_stopped {
+        let j: u64 = 1
+        while j < path.len() {
+            if event.propagation_stopped || event.immediate_stopped { break }
+            let node = path[j]
+            invoke_listeners(mut d, node, type_name, false, EventPhase.Bubbling, original_target, listener_ids, mut event)
+            if !event.immediate_stopped && type_name == "click" {
+                invoke_onclick(mut d, node, original_target, EventPhase.Bubbling, mut event)
+            }
+            j += 1
+        }
+    }
+    event.target = original_target
+    event.current_target = 0
+    event.event_phase = EventPhase.None
+}
+
+/// Convenience: creates an event for `target` with `kind`, dispatches it, and returns it.
+pub fn Document.fire_event(mut d: Document, target: u64, kind: EventKind, detail: str) -> Event {
+    let ev = Event { kind, target, detail: detail.clone() }
+    d.dispatch_event(mut ev)
+    ev
+}

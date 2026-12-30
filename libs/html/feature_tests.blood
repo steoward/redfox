@@ -1,0 +1,234 @@
+namespace html
+
+test "quirks mode detection from doctypes" {
+    let opts = ParseOptions.new()
+    let standards = parse_document("<!DOCTYPE html><p>x", opts)
+    assert standards.quirks_mode is .NoQuirks
+    assert standards.doctype is .Some(_)
+    let dt_name = match standards.doctype {
+        .Some(d) => match d.name {
+            .Some(n) => n.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+    assert dt_name == "html"
+
+    let missing = parse_document("<p>x", opts)
+    assert missing.quirks_mode is .Quirks
+
+    let quirks_pub = parse_document("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\"><p>x", opts)
+    assert quirks_pub.quirks_mode is .Quirks
+
+    let limited = parse_document("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\"><p>x", opts)
+    assert limited.quirks_mode is .LimitedQuirks
+
+    let xhtml_lim = parse_document("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\"><p>x", opts)
+    assert xhtml_lim.quirks_mode is .LimitedQuirks
+
+    let weird = parse_document("<!DOCTYPE foo><p>x", opts)
+    assert weird.quirks_mode is .Quirks
+}
+
+test "quirks mode keeps table inside paragraph and closes p by insertion" {
+    let doc = parse("<p><table></p>")
+    let body = doc.find_by_tag("body")[0]
+    let kids = doc.nodes[body].children
+    assert kids.len() == 1
+    assert doc.tag_name(kids[0]) == "p"
+    let outer_p = kids[0]
+    let pk = doc.nodes[outer_p].children
+    assert pk.len() == 2
+    assert doc.tag_name(pk[0]) == "p"
+    assert doc.tag_name(pk[1]) == "table"
+
+    let standards = parse("<!doctype html><p><table></table>")
+    let sb = standards.find_by_tag("body")[0]
+    let sk = standards.nodes[sb].children
+    assert sk.len() == 2
+    assert standards.tag_name(sk[0]) == "p"
+    assert standards.tag_name(sk[1]) == "table"
+}
+
+test "fragment parsing and fragment namespaces" {
+    let doc = parse_fragment("div", "<p>a<b>b</b></p><span>c</span>")
+    let root_kids = doc.nodes[0].children
+    assert root_kids.len() == 2
+    assert doc.tag_name(root_kids[0]) == "p"
+    assert doc.tag_name(root_kids[1]) == "span"
+    assert doc.text_content(root_kids[0]) == "ab"
+
+    let table_doc = parse_fragment("table", "<tr><td>x")
+    let tk = table_doc.nodes[0].children
+    assert tk.len() == 1
+    assert table_doc.tag_name(tk[0]) == "tbody"
+    assert table_doc.tag_name(table_doc.nodes[tk[0]].children[0]) == "tr"
+    assert table_doc.tag_name(table_doc.nodes[table_doc.nodes[tk[0]].children[0]].children[0]) == "td"
+
+    let svg_res = parse_fragment_result("svg svg", "<circle/>", ParseOptions.new())
+    let sroot = svg_res.document.nodes[0].children[0]
+    let sk = svg_res.document.nodes[sroot].children
+    assert sk.len() == 1
+    assert svg_res.document.tag_name(sk[0]) == "circle"
+    assert svg_res.namespaces[sk[0]] == NS_SVG
+
+    let tmpl_res = parse_fragment_result("template", "<form><form><input>", ParseOptions.new())
+    let forms = tmpl_res.document.find_by_tag("form")
+    assert forms.len() == 2
+}
+
+test "parse_fragment_into appends into an existing document" {
+    let doc = dom.Document.new()
+    let parent = doc.create_element("div")
+    doc.append_child(0, parent)
+    let ids = parse_fragment_into(mut doc, parent, "div", "<p>one</p><!--c--><p>two</p>")
+    assert ids.len() == 3
+    assert doc.nodes[parent].children.len() == 3
+    assert doc.tag_name(ids[0]) == "p"
+    assert doc.text_content(ids[0]) == "one"
+    assert doc.text_content(ids[2]) == "two"
+}
+
+test "incremental parser pauses at scripts and resumes" {
+    let opts = ParseOptions.new()
+    opts.scripting = true
+    let p = Parser.new(opts)
+    Parser.feed(mut p, "<html><body><p>a<script>var x = 1</script><p>b")
+    assert Parser.is_paused(p)
+    let pending = Parser.pending_script(p)
+    assert pending is .Some(_)
+    let taken = Parser.take_pending_script(mut p)
+    assert taken is .Some(_)
+    assert Parser.pending_script(p) is .None
+    Parser.resume(mut p)
+    assert !Parser.is_paused(p)
+    Parser.feed(mut p, "<p>c")
+    let res = Parser.finish(mut p)
+    assert res.scripts.len() == 1
+    let ps = res.document.find_by_tag("p")
+    assert ps.len() == 3
+    assert res.document.text_content(ps[2]) == "c"
+    let script = res.document.find_by_tag("script")
+    assert script.len() == 1
+    assert res.document.text_content(script[0]) == "var x = 1"
+}
+
+test "incremental parser manual pause_for_script" {
+    let p = Parser.new(ParseOptions.new())
+    Parser.feed(mut p, "<p>one")
+    Parser.pause_for_script(mut p)
+    assert Parser.is_paused(p)
+    Parser.feed(mut p, "<p>two")
+    let before = Parser.document(p)
+    assert before.find_by_tag("p").len() == 1
+    Parser.resume(mut p)
+    Parser.feed(mut p, "<p>three")
+    let res = Parser.finish(mut p)
+    assert res.document.find_by_tag("p").len() == 3
+}
+
+test "incremental parser complete parse matches document parse" {
+    let input = "<!doctype html><title>T</title><p>a<b>b</b>"
+    let res = Parser.parse_all(input)
+    let doc = parse(input)
+    assert res.document.find_by_tag("p").len() == 1
+    assert res.document.text_content(res.document.find_by_tag("p")[0]) == "ab"
+    assert doc.text_content(doc.find_by_tag("p")[0]) == "ab"
+    assert document_title(res.document) == "T"
+}
+
+test "prescan_encoding finds meta charset and respects comments and pragma" {
+    assert prescan_encoding(b"<meta charset='windows-1252'>") == "windows-1252"
+    assert prescan_encoding(b"<meta charset=utf-8>") == "utf-8"
+    assert prescan_encoding(b"<meta http-equiv='Content-Type' content='text/html; charset=iso-8859-1'>") == "windows-1252"
+    assert prescan_encoding(b"<meta content='text/html; charset=utf-8'>") == ""
+    assert prescan_encoding(b"<!-- <meta charset='windows-1252'> --><meta charset='utf-8'>") == "utf-8"
+    assert prescan_encoding(b"<p>no meta here</p>") == ""
+}
+
+test "noscript follows scripting flag" {
+    let off = parse("<body><noscript><p>x</p></noscript>")
+    let ns_off = off.find_by_tag("noscript")
+    assert ns_off.len() == 1
+    assert off.find_by_tag("p").len() == 1
+
+    let opts = ParseOptions.new()
+    opts.scripting = true
+    let on = parse_with_options("<body><noscript><p>x</p></noscript>", opts)
+    let ns_on = on.find_by_tag("noscript")
+    assert ns_on.len() == 1
+    assert on.find_by_tag("p").len() == 0
+    assert on.text_content(ns_on[0]) == "<p>x</p>"
+}
+
+test "template contents are kept in the template element" {
+    let doc = parse("<template><p>x</p><template><b>y</b></template></template>")
+    let tmpls = doc.find_by_tag("template")
+    assert tmpls.len() == 2
+    assert doc.find_by_tag("p").len() == 1
+    assert doc.find_by_tag("b").len() == 1
+    let body = doc.find_by_tag("body")[0]
+    assert doc.nodes[body].children.len() == 0
+}
+
+test "foster parenting moves table text before the table" {
+    let doc = parse("<table>foo<tr><td>bar</td></tr></table>")
+    let body = doc.find_by_tag("body")[0]
+    let kids = doc.nodes[body].children
+    assert kids.len() == 2
+    assert doc.nodes[kids[0]].kind is .Text
+    assert doc.tag_name(kids[1]) == "table"
+    assert doc.text_content(kids[0]) == "foo"
+    assert doc.find_by_tag("td").len() == 1
+}
+
+test "adoption agency restructures misnested formatting" {
+    let doc = parse("<b><i>x</b>y</i>")
+    let body = doc.find_by_tag("body")[0]
+    let kids = doc.nodes[body].children
+    assert kids.len() == 2
+    assert doc.tag_name(kids[0]) == "b"
+    assert doc.tag_name(kids[1]) == "i"
+    assert doc.text_content(kids[0]) == "x"
+    assert doc.text_content(kids[1]) == "y"
+    let b_kids = doc.nodes[kids[0]].children
+    assert b_kids.len() == 1
+    assert doc.tag_name(b_kids[0]) == "i"
+}
+
+test "document_title and is_void helpers" {
+    assert is_void("br")
+    assert is_void("img")
+    assert is_void("meta")
+    assert !is_void("div")
+    assert !is_void("p")
+    let doc = parse("<title>  </title><title> Redfox &amp; Co </title>")
+    assert document_title(doc) == "Redfox & Co"
+    let xml_like = parse_xml_as_html("<p>x</p>")
+    assert xml_like.find_by_tag("p").len() == 1
+}
+
+test "malformed input does not panic" {
+    let inputs = Vec.new<str>()
+    inputs.push("<<<>>><![CDATA[<!--</script>")
+    inputs.push("<svg><foreignObject><table><tr><td>")
+    inputs.push("<p><b><i><u></b></i></u>")
+    inputs.push("<table><form><tr><td></table>")
+    inputs.push("<!DOCTYPE><??><%@ page %>")
+    inputs.push("<select><button><selectedcontent></button><option>X")
+    for s in inputs {
+        let doc = parse(s)
+        assert doc.find_by_tag("html").len() == 1
+    }
+}
+
+test "selectedcontent mirrors first or selected option" {
+    let doc = parse("<select><button><selectedcontent></button><option>X<option selected>Y")
+    let sc = doc.find_by_tag("selectedcontent")
+    assert sc.len() == 1
+    assert doc.text_content(sc[0]) == "Y"
+    let doc2 = parse("<select><button><selectedcontent></button><option>X<option>Y")
+    let sc2 = doc2.find_by_tag("selectedcontent")
+    assert sc2.len() == 1
+    assert doc2.text_content(sc2[0]) == "X"
+}

@@ -1,0 +1,310 @@
+namespace html
+
+fn b_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn b_ws(b: u8) -> bool {
+    b == 0x09 || b == 0x0A || b == 0x0C || b == 0x0D || b == 0x20
+}
+
+fn b_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn bytes_match_ci(bytes: [u8], pos: u64, needle: str) -> bool {
+    if pos + needle.len() > bytes.len() { return false }
+    for i in 0..needle.len() {
+        if b_lower(bytes[pos + i]) != b_lower(needle.byte(i)) { return false }
+    }
+    true
+}
+
+fn bytes_match_exact(bytes: [u8], pos: u64, needle: str) -> bool {
+    if pos + needle.len() > bytes.len() { return false }
+    for i in 0..needle.len() {
+        if bytes[pos + i] != needle.byte(i) { return false }
+    }
+    true
+}
+
+fn ascii_lower_u8(b: u8) -> u8 {
+    b_lower(b)
+}
+
+fn push_byte_safe(mut out: str, b: u8) {
+    if b < 128 {
+        out.push_byte(b)
+    } else {
+        let _n = out.push_scalar(0xFFFD)
+    }
+}
+
+fn push_lower_byte_safe(mut out: str, b: u8) {
+    if b >= 65 && b <= 90 {
+        out.push_byte(b + 32)
+    } else if b < 128 {
+        out.push_byte(b)
+    } else {
+        let _n = out.push_scalar(0xFFFD)
+    }
+}
+
+fn get_encoding_label(raw: str) -> str {
+    let s = raw.trim()
+    let lower = unicode.to_lower_ascii(s)
+    let out = ""
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if b_ws(b) || b == 59 || b == 34 || b == 39 { break }
+        push_lower_byte_safe(mut out, b)
+    }
+    if out.is_empty() { return "" }
+    match out {
+        "utf-8" | "utf8" | "unicode-1-1-utf-8" => "utf-8",
+        "utf-16" | "utf-16le" | "utf-16be" | "ucs-2" | "unicode" => "utf-8",
+        "iso-8859-1" | "iso8859-1" | "iso_8859-1" | "latin1" | "latin-1" | "l1" | "ascii" | "us-ascii" | "ansi_x3.4-1968" | "cp1252" | "x-cp1252" | "windows-1252" => "windows-1252",
+        "x-user-defined" => "windows-1252",
+        "shift_jis" | "shift-jis" | "sjis" | "x-sjis" | "ms_kanji" => "shift_jis",
+        "gbk" | "gb2312" | "gb_2312" | "x-gbk" => "gbk",
+        "big5" | "big5-hkscs" => "big5",
+        "euc-jp" | "x-euc-jp" => "euc-jp",
+        "euc-kr" | "ks_c_5601-1987" => "euc-kr",
+        _ => out,
+    }
+}
+
+fn extract_meta_charset(value: str) -> str {
+    let lower = unicode.to_lower_ascii(value)
+    let idx = lower.find("charset") ?? u64.MAX
+    if idx == u64.MAX { return "" }
+    let n = value.len()
+    let i = idx + 7
+    while i < n && b_ws(value.byte(i)) { i += 1 }
+    if i < n && value.byte(i) == 61 { i += 1 }
+    while i < n && b_ws(value.byte(i)) { i += 1 }
+    if i < n && (value.byte(i) == 34 || value.byte(i) == 39) { i += 1 }
+    let start = i
+    while i < n {
+        let b = value.byte(i)
+        if b_ws(b) || b == 59 || b == 34 || b == 39 { break }
+        i += 1
+    }
+    if i <= start { return "" }
+    get_encoding_label(value[start..i])
+}
+
+struct AttrScan {
+    found: bool,
+    name: str,
+    value: str,
+    pos: u64,
+}
+
+fn get_attr(bytes: [u8], pos_in: u64) -> AttrScan {
+    let limit = bytes.len()
+    let pos = pos_in
+    loop {
+        if pos >= limit { return AttrScan { found: false, name: "", value: "", pos } }
+        let b = bytes[pos]
+        if b_ws(b) || b == 47 { pos += 1 } else { break }
+    }
+    if pos >= limit { return AttrScan { found: false, name: "", value: "", pos } }
+    if bytes[pos] == 62 {
+        return AttrScan { found: false, name: "", value: "", pos }
+    }
+    let name = ""
+    let in_name = true
+    while pos < limit && in_name {
+        let b = bytes[pos]
+        if b == 61 {
+            if name.is_empty() {
+                name.push_byte(61)
+                pos += 1
+            } else {
+                in_name = false
+            }
+        } else if b_ws(b) || b == 47 || b == 62 {
+            in_name = false
+        } else if b >= 65 && b <= 90 {
+            name.push_byte(b + 32)
+            pos += 1
+        } else {
+            push_byte_safe(mut name, b)
+            pos += 1
+        }
+    }
+    // skip whitespace after name
+    while pos < limit && b_ws(bytes[pos]) { pos += 1 }
+    if pos >= limit || bytes[pos] != 61 {
+        return AttrScan { found: true, name, value: "", pos }
+    }
+    pos += 1
+    while pos < limit && b_ws(bytes[pos]) { pos += 1 }
+    if pos >= limit {
+        return AttrScan { found: true, name, value: "", pos }
+    }
+    let value = ""
+    let b = bytes[pos]
+    if b == 34 || b == 39 {
+        let quote = b
+        pos += 1
+        while pos < limit {
+            let c = bytes[pos]
+            if c == quote {
+                pos += 1
+                break
+            }
+            if c >= 65 && c <= 90 {
+                value.push_byte(c + 32)
+            } else {
+                push_byte_safe(mut value, c)
+            }
+            pos += 1
+        }
+        return AttrScan { found: true, name, value, pos }
+    }
+    let done = false
+    while pos < limit && !done {
+        let c = bytes[pos]
+        if b_ws(c) || c == 62 {
+            done = true
+        } else if c >= 65 && c <= 90 {
+            value.push_byte(c + 32)
+            pos += 1
+        } else {
+            push_byte_safe(mut value, c)
+            pos += 1
+        }
+    }
+    AttrScan { found: true, name, value, pos }
+}
+
+/// Prescans up to 1024 bytes of an HTML document for a `<meta charset>` declaration
+/// (WHATWG HTML §13.2.3.2) and returns the canonical encoding name, or "".
+pub fn prescan_encoding(bytes: [u8]) -> str {
+    let limit = if bytes.len() < 1024 { bytes.len() } else { 1024 }
+    if limit >= 6 {
+        if bytes[0] == 0x3C && bytes[1] == 0 && bytes[2] == 0x3F && bytes[3] == 0 && bytes[4] == 0x78 && bytes[5] == 0 {
+            return "utf-16le"
+        }
+        if bytes[0] == 0 && bytes[1] == 0x3C && bytes[2] == 0 && bytes[3] == 0x3F && bytes[4] == 0 && bytes[5] == 0x78 {
+            return "utf-16be"
+        }
+    }
+    let pos: u64 = 0
+    while pos < limit {
+        if bytes_match_exact(bytes, pos, "<!--") {
+            let i = pos + 2
+            let found = false
+            while i + 2 < limit {
+                if bytes[i] == 45 && bytes[i + 1] == 45 && bytes[i + 2] == 62 {
+                    pos = i + 3
+                    found = true
+                    break
+                }
+                i += 1
+            }
+            if !found { return "" }
+            continue
+        }
+        if bytes_match_ci(bytes, pos, "<meta") && pos + 5 < limit && (b_ws(bytes[pos + 5]) || bytes[pos + 5] == 47) {
+            let p = pos + 5
+            let attr_names = Vec.new<str>()
+            let got_pragma = false
+            let need_pragma: Option<bool> = Option.None
+            let charset: Option<str> = Option.None
+            let stop = false
+            while !stop {
+                let a = get_attr(bytes, p)
+                if !a.found {
+                    p = a.pos
+                    stop = true
+                } else {
+                    p = a.pos
+                    let seen = false
+                    for n in attr_names {
+                        if n == a.name { seen = true }
+                    }
+                    if !seen {
+                        attr_names.push(a.name.clone())
+                        if a.name == "http-equiv" {
+                            if a.value == "content-type" { got_pragma = true }
+                        } else if a.name == "content" {
+                            if charset is .None {
+                                let enc = extract_meta_charset(a.value)
+                                if !enc.is_empty() {
+                                    charset = Option.Some(enc)
+                                    need_pragma = Option.Some(true)
+                                }
+                            }
+                        } else if a.name == "charset" {
+                            charset = Option.Some(get_encoding_label(a.value))
+                            need_pragma = Option.Some(false)
+                        }
+                    }
+                }
+            }
+            if need_pragma is .Some(np) {
+                if !np || got_pragma {
+                    if charset is .Some(cs) {
+                        if !cs.is_empty() { return cs }
+                    }
+                }
+            }
+            pos = if p < limit { p + 1 } else { limit }
+            continue
+        }
+        if bytes[pos] == 60 && pos + 1 < limit {
+            let b1 = bytes[pos + 1]
+            if b1 == 47 && pos + 2 < limit && b_alpha(bytes[pos + 2]) {
+                let p = pos + 3
+                while p < limit {
+                    let b = bytes[p]
+                    if b_ws(b) || b == 62 { break }
+                    p += 1
+                }
+                let stop = false
+                while !stop {
+                    let a = get_attr(bytes, p)
+                    p = a.pos
+                    if !a.found { stop = true }
+                }
+                pos = if p < limit { p + 1 } else { limit }
+                continue
+            }
+            if b_alpha(b1) {
+                let p = pos + 2
+                while p < limit {
+                    let b = bytes[p]
+                    if b_ws(b) || b == 62 { break }
+                    p += 1
+                }
+                let stop = false
+                while !stop {
+                    let a = get_attr(bytes, p)
+                    p = a.pos
+                    if !a.found { stop = true }
+                }
+                pos = if p < limit { p + 1 } else { limit }
+                continue
+            }
+            if b1 == 33 || b1 == 47 || b1 == 63 {
+                let p = pos + 2
+                let found = false
+                while p < limit {
+                    if bytes[p] == 62 {
+                        pos = p + 1
+                        found = true
+                        break
+                    }
+                    p += 1
+                }
+                if !found { return "" }
+                continue
+            }
+        }
+        pos += 1
+    }
+    ""
+}

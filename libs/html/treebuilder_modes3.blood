@@ -1,0 +1,675 @@
+namespace html
+
+fn TreeBuilder.flush_table_text(mut tb: TreeBuilder) {
+    if tb.pending_table_chars.is_empty() { return }
+    let chars = tb.pending_table_chars.clone()
+    tb.pending_table_chars = ""
+    if tb.pending_table_non_ws {
+        tb.pending_table_non_ws = false
+        let _res = tb.process_in_body_with_foster(move Token.Character { data: chars })
+    } else {
+        tb.insert_text(chars)
+    }
+}
+
+fn TreeBuilder.handle_in_table(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    if tok is .Character {
+        let data = match tok { .Character { data } => data.clone(), _ => "" }
+        let cur = tb.current_node()
+        let tag = tb.tag_of(cur)
+        if cur != 0 && tb.ns_of(cur) == NS_HTML && (tag == "table" || tag == "tbody" || tag == "template" || tag == "tfoot" || tag == "thead" || tag == "tr") {
+            tb.pending_table_chars = ""
+            tb.pending_table_non_ws = false
+            tb.original_mode = tb.mode
+            tb.mode = .InTableText
+            return HandleResult.Reprocess(Token.Character { data })
+        }
+        return tb.process_in_body_with_foster(move Token.Character { data })
+    }
+    match tok {
+        .Character { .. } => HandleResult.Done,
+        .Comment { data } => {
+            tb.insert_comment(data)
+            HandleResult.Done
+        },
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .Doctype { .. } => HandleResult.Done,
+        .NeedMore => HandleResult.Done,
+        .Eof => tb.handle_in_body(move Token.Eof),
+        .StartTag { name, attrs, self_closing } => {
+            if name == "caption" {
+                tb.clear_stack_to_table_context()
+                tb.push_marker()
+                let _id = tb.insert_html_element("caption", attrs)
+                tb.mode = .InCaption
+                return HandleResult.Done
+            }
+            if name == "colgroup" {
+                tb.clear_stack_to_table_context()
+                let _id = tb.insert_html_element("colgroup", attrs)
+                tb.mode = .InColumnGroup
+                return HandleResult.Done
+            }
+            if name == "col" {
+                tb.clear_stack_to_table_context()
+                let _cg = tb.insert_synthetic("colgroup")
+                tb.mode = .InColumnGroup
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "tbody" || name == "tfoot" || name == "thead" {
+                tb.clear_stack_to_table_context()
+                let _id = tb.insert_html_element(name, attrs)
+                tb.mode = .InTableBody
+                return HandleResult.Done
+            }
+            if name == "td" || name == "th" || name == "tr" {
+                tb.clear_stack_to_table_context()
+                let _tb = tb.insert_synthetic("tbody")
+                tb.mode = .InTableBody
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "table" {
+                if !tb.in_table_scope("table") {
+                    return HandleResult.Done
+                }
+                tb.pop_until_tag("table")
+                tb.reset_insertion_mode()
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "style" || name == "script" || name == "template" {
+                return tb.handle_in_head(move Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "input" {
+                let hidden = match token_attr(attrs, "type") {
+                    .Some(v) => unicode.to_lower_ascii(v) == "hidden",
+                    .None => false,
+                }
+                if hidden {
+                    let _id = tb.insert_html_element("input", attrs)
+                    let _p = tb.pop_current()
+                    tb.acknowledge_self_closing(self_closing)
+                    return HandleResult.Done
+                }
+                return tb.process_in_body_with_foster(move Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "form" {
+                if tb.form_pointer != 0 && !tb.has_template_on_stack() {
+                    return HandleResult.Done
+                }
+                let id = tb.insert_html_element("form", attrs)
+                if !tb.has_template_on_stack() {
+                    tb.form_pointer = id
+                }
+                let _p = tb.pop_current()
+                return HandleResult.Done
+            }
+            return tb.process_in_body_with_foster(move Token.StartTag { name, attrs, self_closing })
+        },
+        .EndTag { name } => {
+            if name == "table" {
+                if !tb.in_table_scope("table") {
+                    return HandleResult.Done
+                }
+                tb.pop_until_tag("table")
+                tb.reset_insertion_mode()
+                return HandleResult.Done
+            }
+            if name == "body" || name == "caption" || name == "col" || name == "colgroup" || name == "html" || name == "tbody" || name == "td" || name == "tfoot" || name == "th" || name == "thead" || name == "tr" {
+                return HandleResult.Done
+            }
+            if name == "template" {
+                return tb.handle_in_head(move Token.EndTag { name })
+            }
+            return tb.process_in_body_with_foster(move Token.EndTag { name })
+        },
+    }
+}
+
+fn TreeBuilder.handle_in_table_text(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    if tok is .NeedMore { return HandleResult.Done }
+    if tok is .Character {
+        let data = match tok { .Character { data } => data.clone(), _ => "" }
+        let clean = strip_nuls(data)
+        if !clean.is_empty() {
+            tb.pending_table_chars.push(clean)
+            if has_non_ws(clean) { tb.pending_table_non_ws = true }
+        }
+        return HandleResult.Done
+    }
+    tb.flush_table_text()
+    tb.mode = tb.original_mode
+    HandleResult.Reprocess(tok)
+}
+
+fn TreeBuilder.handle_in_caption(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .EndTag { name } => {
+            if name == "caption" {
+                if !tb.in_table_scope("caption") { return HandleResult.Done }
+                tb.generate_implied_end_tags("")
+                tb.pop_until_tag("caption")
+                tb.clear_active_to_marker()
+                tb.mode = .InTable
+                return HandleResult.Done
+            }
+            if name == "table" {
+                if !tb.in_table_scope("caption") { return HandleResult.Done }
+                tb.generate_implied_end_tags("")
+                tb.pop_until_tag("caption")
+                tb.clear_active_to_marker()
+                tb.mode = .InTable
+                return HandleResult.Reprocess(Token.EndTag { name })
+            }
+            if name == "body" || name == "col" || name == "colgroup" || name == "html" || name == "tbody" || name == "td" || name == "tfoot" || name == "th" || name == "thead" || name == "tr" {
+                return HandleResult.Done
+            }
+            return tb.handle_in_body(move Token.EndTag { name })
+        },
+        .StartTag { name, attrs, self_closing } => {
+            if name == "caption" || name == "col" || name == "colgroup" || name == "tbody" || name == "td" || name == "tfoot" || name == "th" || name == "thead" || name == "tr" {
+                if !tb.in_table_scope("caption") { return HandleResult.Done }
+                tb.generate_implied_end_tags("")
+                tb.pop_until_tag("caption")
+                tb.clear_active_to_marker()
+                tb.mode = .InTable
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            return tb.handle_in_body(move Token.StartTag { name, attrs, self_closing })
+        },
+        .NeedMore => HandleResult.Done,
+        other => {
+            // Character, Comment, Doctype, PI, Eof go through in body rules.
+            tb.handle_in_body(move other)
+        },
+    }
+}
+
+fn TreeBuilder.handle_in_column_group(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    if tok is .Character {
+        let data = match tok { .Character { data } => data.clone(), _ => "" }
+        if all_html_ws(data) {
+            tb.insert_text(data)
+            return HandleResult.Done
+        }
+        let n = leading_ws_len(data)
+        if n > 0 {
+            let ws = split_prefix_chars(data, n)
+            tb.insert_text(ws)
+            let rest = split_suffix_chars(data, n)
+            let cur = tb.current_node()
+            if cur != 0 && tb.tag_of(cur) == "colgroup" {
+                let _p = tb.pop_current()
+                tb.mode = .InTable
+                return HandleResult.Reprocess(Token.Character { data: rest })
+            }
+            return HandleResult.Done
+        }
+        let cur = tb.current_node()
+        if cur != 0 && tb.tag_of(cur) == "colgroup" {
+            let _p = tb.pop_current()
+            tb.mode = .InTable
+            return HandleResult.Reprocess(Token.Character { data })
+        }
+        return HandleResult.Done
+    }
+    match tok {
+        .Character { .. } => HandleResult.Done,
+        .Comment { data } => {
+            tb.insert_comment(data)
+            HandleResult.Done
+        },
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .Doctype { .. } => HandleResult.Done,
+        .NeedMore => HandleResult.Done,
+        .Eof => tb.handle_in_body(move Token.Eof),
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                return tb.handle_in_body(move Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "col" {
+                let _id = tb.insert_html_element("col", attrs)
+                let _p = tb.pop_current()
+                tb.acknowledge_self_closing(self_closing)
+                return HandleResult.Done
+            }
+            if name == "template" {
+                return tb.handle_in_head(move Token.StartTag { name, attrs, self_closing })
+            }
+            let cur = tb.current_node()
+            if cur == 0 || tb.tag_of(cur) != "colgroup" {
+                return HandleResult.Done
+            }
+            let _p = tb.pop_current()
+            tb.mode = .InTable
+            HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+        },
+        .EndTag { name } => {
+            if name == "colgroup" {
+                let cur = tb.current_node()
+                if cur == 0 || tb.tag_of(cur) != "colgroup" {
+                    return HandleResult.Done
+                }
+                let _p = tb.pop_current()
+                tb.mode = .InTable
+                return HandleResult.Done
+            }
+            if name == "col" {
+                return HandleResult.Done
+            }
+            if name == "template" {
+                return tb.handle_in_head(move Token.EndTag { name })
+            }
+            let cur = tb.current_node()
+            if cur == 0 || tb.tag_of(cur) != "colgroup" {
+                return HandleResult.Done
+            }
+            let _p = tb.pop_current()
+            tb.mode = .InTable
+            HandleResult.Reprocess(Token.EndTag { name })
+        },
+    }
+}
+
+fn TreeBuilder.handle_in_table_body(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .StartTag { name, attrs, self_closing } => {
+            if name == "tr" {
+                tb.clear_stack_to_table_body_context()
+                let _id = tb.insert_html_element("tr", attrs)
+                tb.mode = .InRow
+                return HandleResult.Done
+            }
+            if name == "th" || name == "td" {
+                tb.clear_stack_to_table_body_context()
+                let _tr = tb.insert_synthetic("tr")
+                tb.mode = .InRow
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "caption" || name == "col" || name == "colgroup" || name == "tbody" || name == "tfoot" || name == "thead" {
+                if !tb.in_table_scope("tbody") && !tb.in_table_scope("thead") && !tb.in_table_scope("tfoot") {
+                    return HandleResult.Done
+                }
+                tb.clear_stack_to_table_body_context()
+                let _p = tb.pop_current()
+                tb.mode = .InTable
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            return tb.handle_in_table(move Token.StartTag { name, attrs, self_closing })
+        },
+        .EndTag { name } => {
+            if name == "tbody" || name == "tfoot" || name == "thead" {
+                if !tb.in_table_scope(name) { return HandleResult.Done }
+                tb.clear_stack_to_table_body_context()
+                let _p = tb.pop_current()
+                tb.mode = .InTable
+                return HandleResult.Done
+            }
+            if name == "table" {
+                if !tb.in_table_scope("tbody") && !tb.in_table_scope("thead") && !tb.in_table_scope("tfoot") {
+                    return HandleResult.Done
+                }
+                tb.clear_stack_to_table_body_context()
+                let _p = tb.pop_current()
+                tb.mode = .InTable
+                return HandleResult.Reprocess(Token.EndTag { name })
+            }
+            if name == "body" || name == "caption" || name == "col" || name == "colgroup" || name == "html" || name == "td" || name == "th" || name == "tr" {
+                return HandleResult.Done
+            }
+            return tb.handle_in_table(move Token.EndTag { name })
+        },
+        .NeedMore => HandleResult.Done,
+        other => tb.handle_in_table(move other),
+    }
+}
+
+fn TreeBuilder.handle_in_row(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .StartTag { name, attrs, self_closing } => {
+            if name == "th" || name == "td" {
+                tb.clear_stack_to_table_row_context()
+                let _id = tb.insert_html_element(name, attrs)
+                tb.mode = .InCell
+                tb.push_marker()
+                return HandleResult.Done
+            }
+            if name == "caption" || name == "col" || name == "colgroup" || name == "tbody" || name == "tfoot" || name == "thead" || name == "tr" {
+                if !tb.in_table_scope("tr") { return HandleResult.Done }
+                tb.clear_stack_to_table_row_context()
+                let _p = tb.pop_current()
+                tb.mode = .InTableBody
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            return tb.handle_in_table(move Token.StartTag { name, attrs, self_closing })
+        },
+        .EndTag { name } => {
+            if name == "tr" {
+                if !tb.in_table_scope("tr") { return HandleResult.Done }
+                tb.clear_stack_to_table_row_context()
+                let _p = tb.pop_current()
+                tb.mode = .InTableBody
+                return HandleResult.Done
+            }
+            if name == "table" {
+                if !tb.in_table_scope("tr") { return HandleResult.Done }
+                tb.clear_stack_to_table_row_context()
+                let _p = tb.pop_current()
+                tb.mode = .InTableBody
+                return HandleResult.Reprocess(Token.EndTag { name })
+            }
+            if name == "tbody" || name == "tfoot" || name == "thead" {
+                if !tb.in_table_scope(name) { return HandleResult.Done }
+                if !tb.in_table_scope("tr") { return HandleResult.Done }
+                tb.clear_stack_to_table_row_context()
+                let _p = tb.pop_current()
+                tb.mode = .InTableBody
+                return HandleResult.Reprocess(Token.EndTag { name })
+            }
+            if name == "body" || name == "caption" || name == "col" || name == "colgroup" || name == "html" || name == "td" || name == "th" {
+                return HandleResult.Done
+            }
+            return tb.handle_in_table(move Token.EndTag { name })
+        },
+        .NeedMore => HandleResult.Done,
+        other => tb.handle_in_table(move other),
+    }
+}
+
+fn TreeBuilder.handle_in_cell(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .EndTag { name } => {
+            if name == "td" || name == "th" {
+                if !tb.in_table_scope(name) { return HandleResult.Done }
+                tb.generate_implied_end_tags("")
+                tb.pop_until_tag(name)
+                tb.clear_active_to_marker()
+                tb.mode = .InRow
+                return HandleResult.Done
+            }
+            if name == "body" || name == "caption" || name == "col" || name == "colgroup" || name == "html" {
+                return HandleResult.Done
+            }
+            if name == "table" || name == "tbody" || name == "tfoot" || name == "thead" || name == "tr" {
+                if !tb.in_table_scope(name) { return HandleResult.Done }
+                tb.close_cell()
+                return HandleResult.Reprocess(Token.EndTag { name })
+            }
+            return tb.handle_in_body(move Token.EndTag { name })
+        },
+        .StartTag { name, attrs, self_closing } => {
+            if name == "caption" || name == "col" || name == "colgroup" || name == "tbody" || name == "td" || name == "tfoot" || name == "th" || name == "thead" || name == "tr" {
+                if !tb.in_table_scope("td") && !tb.in_table_scope("th") { return HandleResult.Done }
+                tb.close_cell()
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            return tb.handle_in_body(move Token.StartTag { name, attrs, self_closing })
+        },
+        .NeedMore => HandleResult.Done,
+        other => tb.handle_in_body(move other),
+    }
+}
+
+fn TreeBuilder.handle_in_template(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .StartTag { name, attrs, self_closing } => {
+            if name == "base" || name == "basefont" || name == "bgsound" || name == "link" || name == "meta" || name == "noframes" || name == "script" || name == "style" || name == "template" || name == "title" {
+                return tb.handle_in_head(move Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "caption" || name == "colgroup" || name == "tbody" || name == "tfoot" || name == "thead" {
+                let _m = tb.template_modes.pop() ?? .InTemplate
+                tb.template_modes.push(.InTable)
+                tb.mode = .InTable
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "col" {
+                let _m = tb.template_modes.pop() ?? .InTemplate
+                tb.template_modes.push(.InColumnGroup)
+                tb.mode = .InColumnGroup
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "tr" {
+                let _m = tb.template_modes.pop() ?? .InTemplate
+                tb.template_modes.push(.InTableBody)
+                tb.mode = .InTableBody
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "td" || name == "th" {
+                let _m = tb.template_modes.pop() ?? .InTemplate
+                tb.template_modes.push(.InRow)
+                tb.mode = .InRow
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            let _m = tb.template_modes.pop() ?? .InTemplate
+            tb.template_modes.push(.InBody)
+            tb.mode = .InBody
+            HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+        },
+        .EndTag { name } => {
+            if name == "template" {
+                return tb.handle_in_head(move Token.EndTag { name })
+            }
+            HandleResult.Done
+        },
+        .Character { data } => tb.handle_in_body(move Token.Character { data }),
+        .Comment { data } => tb.handle_in_body(move Token.Comment { data }),
+        .Doctype { name, public_id, system_id, force_quirks } => tb.handle_in_body(move Token.Doctype { name, public_id, system_id, force_quirks }),
+        .ProcessingInstruction { target, data } => tb.handle_in_body(move Token.ProcessingInstruction { target, data }),
+        .NeedMore => HandleResult.Done,
+        .Eof => {
+            if !tb.has_template_on_stack() {
+                tb.done = true
+                return HandleResult.Done
+            }
+            tb.pop_until_tag("template")
+            tb.clear_active_to_marker()
+            let _m = tb.template_modes.pop() ?? .InTemplate
+            tb.reset_insertion_mode()
+            HandleResult.Reprocess(Token.Eof)
+        },
+    }
+}
+
+fn TreeBuilder.handle_after_body(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .Character { data } => {
+            if all_html_ws(data) {
+                tb.handle_in_body(move Token.Character { data })
+            } else {
+                tb.mode = .InBody
+                HandleResult.Reprocess(Token.Character { data })
+            }
+        },
+        .Comment { data } => {
+            if !tb.open_elements.is_empty() {
+                tb.insert_comment_at(tb.open_elements[0], data)
+            }
+            HandleResult.Done
+        },
+        .Doctype { .. } => HandleResult.Done,
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .NeedMore => HandleResult.Done,
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                return tb.handle_in_body(move Token.StartTag { name, attrs, self_closing })
+            }
+            tb.mode = .InBody
+            HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+        },
+        .EndTag { name } => {
+            if name == "html" {
+                if tb.fragment { return HandleResult.Done }
+                tb.mode = .AfterAfterBody
+                return HandleResult.Done
+            }
+            tb.mode = .InBody
+            HandleResult.Reprocess(Token.EndTag { name })
+        },
+        .Eof => {
+            tb.done = true
+            HandleResult.Done
+        },
+    }
+}
+
+fn TreeBuilder.handle_in_frameset(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    if tok is .Character {
+        let data = match tok { .Character { data } => data.clone(), _ => "" }
+        let ws = filter_html_ws(data)
+        if !ws.is_empty() { tb.insert_text(ws) }
+        return HandleResult.Done
+    }
+    match tok {
+        .Character { .. } => HandleResult.Done,
+        .Comment { data } => {
+            tb.insert_comment(data)
+            HandleResult.Done
+        },
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .Doctype { .. } => HandleResult.Done,
+        .NeedMore => HandleResult.Done,
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                return tb.handle_in_body(move Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "frameset" {
+                let _id = tb.insert_html_element("frameset", attrs)
+                return HandleResult.Done
+            }
+            if name == "frame" {
+                let _id = tb.insert_html_element("frame", attrs)
+                let _p = tb.pop_current()
+                tb.acknowledge_self_closing(self_closing)
+                return HandleResult.Done
+            }
+            if name == "noframes" {
+                return tb.handle_in_head(move Token.StartTag { name, attrs, self_closing })
+            }
+            HandleResult.Done
+        },
+        .EndTag { name } => {
+            if name == "frameset" {
+                let cur = tb.current_node()
+                if cur != 0 && tb.tag_of(cur) == "html" {
+                    return HandleResult.Done
+                }
+                let _p = tb.pop_current()
+                let cur2 = tb.current_node()
+                if cur2 == 0 || tb.tag_of(cur2) != "frameset" {
+                    tb.mode = .AfterFrameset
+                }
+                return HandleResult.Done
+            }
+            HandleResult.Done
+        },
+        .Eof => {
+            tb.done = true
+            HandleResult.Done
+        },
+    }
+}
+
+fn TreeBuilder.handle_after_frameset(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    if tok is .Character {
+        let data = match tok { .Character { data } => data.clone(), _ => "" }
+        let ws = filter_html_ws(data)
+        if !ws.is_empty() { tb.insert_text(ws) }
+        return HandleResult.Done
+    }
+    match tok {
+        .Character { .. } => HandleResult.Done,
+        .Comment { data } => {
+            tb.insert_comment(data)
+            HandleResult.Done
+        },
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .Doctype { .. } => HandleResult.Done,
+        .NeedMore => HandleResult.Done,
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                return tb.handle_in_body(move Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "noframes" {
+                return tb.handle_in_head(move Token.StartTag { name, attrs, self_closing })
+            }
+            HandleResult.Done
+        },
+        .EndTag { name } => {
+            if name == "html" {
+                tb.mode = .AfterAfterFrameset
+            }
+            HandleResult.Done
+        },
+        .Eof => {
+            tb.done = true
+            HandleResult.Done
+        },
+    }
+}
+
+fn TreeBuilder.handle_after_after_body(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .Comment { data } => {
+            tb.insert_comment_at(0, data)
+            HandleResult.Done
+        },
+        .Doctype { .. } => HandleResult.Done,
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .NeedMore => HandleResult.Done,
+        .Character { data } => {
+            if all_html_ws(data) {
+                tb.handle_in_body(move Token.Character { data })
+            } else {
+                tb.mode = .InBody
+                HandleResult.Reprocess(Token.Character { data })
+            }
+        },
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                return tb.handle_in_body(move Token.StartTag { name, attrs, self_closing })
+            }
+            tb.mode = .InBody
+            HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+        },
+        .EndTag { name } => {
+            tb.mode = .InBody
+            HandleResult.Reprocess(Token.EndTag { name })
+        },
+        .Eof => {
+            tb.done = true
+            HandleResult.Done
+        },
+    }
+}
+
+fn TreeBuilder.handle_after_after_frameset(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .Comment { data } => {
+            tb.insert_comment_at(0, data)
+            HandleResult.Done
+        },
+        .Doctype { .. } => HandleResult.Done,
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .NeedMore => HandleResult.Done,
+        .Character { data } => {
+            let ws = filter_html_ws(data)
+            if !ws.is_empty() {
+                tb.handle_in_body(move Token.Character { data: ws })
+            }
+            HandleResult.Done
+        },
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                return tb.handle_in_body(move Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "noframes" {
+                return tb.handle_in_head(move Token.StartTag { name, attrs, self_closing })
+            }
+            HandleResult.Done
+        },
+        .EndTag { .. } => HandleResult.Done,
+        .Eof => {
+            tb.done = true
+            HandleResult.Done
+        },
+    }
+}

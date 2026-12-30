@@ -1,0 +1,1032 @@
+namespace html
+
+pub const NS_HTML: u8 = 0
+pub const NS_SVG: u8 = 1
+pub const NS_MATHML: u8 = 2
+
+@derive(Copy, Eq, Show)
+pub enum QuirksMode {
+    NoQuirks,
+    Quirks,
+    LimitedQuirks,
+}
+
+@derive(Eq, Show)
+pub struct Doctype {
+    pub name: Option<str>,
+    pub public_id: Option<str>,
+    pub system_id: Option<str>,
+    pub force_quirks: bool,
+}
+
+pub struct ParseOptions {
+    pub scripting: bool,
+    pub encoding: str,
+}
+
+pub fn ParseOptions.new() -> ParseOptions {
+    ParseOptions { scripting: false, encoding: "utf-8" }
+}
+
+pub struct ParseResult {
+    pub document: dom.Document,
+    pub namespaces: Vec<u8>,
+    pub quirks_mode: QuirksMode,
+    pub doctype: Option<Doctype>,
+    pub scripts: Vec<u64>,
+    pub scripting: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum InsertionMode {
+    Initial,
+    BeforeHtml,
+    BeforeHead,
+    InHead,
+    InHeadNoscript,
+    AfterHead,
+    InBody,
+    Text,
+    InTable,
+    InTableText,
+    InCaption,
+    InColumnGroup,
+    InTableBody,
+    InRow,
+    InCell,
+    InTemplate,
+    AfterBody,
+    InFrameset,
+    AfterFrameset,
+    AfterAfterBody,
+    AfterAfterFrameset,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScopeKind {
+    Default,
+    ListItem,
+    Button,
+    Table,
+    Select,
+}
+
+pub enum HandleResult {
+    Done,
+    Reprocess(Token),
+}
+
+/// Tree construction state for one HTML parse (§13.2.6).
+pub struct TreeBuilder {
+    pub doc: dom.Document,
+    pub ns: Vec<u8>,
+    pub tz: Tokenizer,
+    pub open_elements: Vec<u64>,
+    pub active_formatting: Vec<u64>,
+    pub template_modes: Vec<InsertionMode>,
+    pub mode: InsertionMode,
+    pub original_mode: InsertionMode,
+    pub head_pointer: u64,
+    pub form_pointer: u64,
+    pub frameset_ok: bool,
+    pub quirks: QuirksMode,
+    pub scripting: bool,
+    pub foster_parenting: bool,
+    pub pending_table_chars: str,
+    pub pending_table_non_ws: bool,
+    pub doctype: Option<Doctype>,
+    pub paused: bool,
+    pub pending_script: Option<u64>,
+    pub scripts: Vec<u64>,
+    pub script_nesting: u64,
+    pub fragment: bool,
+    pub context_tag: str,
+    pub context_ns: u8,
+    pub ignore_next_lf: bool,
+    pub done: bool,
+    pub saw_doctype: bool,
+}
+
+pub fn TreeBuilder.new(options: ParseOptions) -> TreeBuilder {
+    let doc = dom.Document.new()
+    let ns = Vec.new<u8>()
+    ns.push(NS_HTML)
+    TreeBuilder {
+        doc,
+        ns,
+        tz: Tokenizer.new_incremental(),
+        open_elements: Vec.new<u64>(),
+        active_formatting: Vec.new<u64>(),
+        template_modes: Vec.new<InsertionMode>(),
+        mode: .Initial,
+        original_mode: .Initial,
+        head_pointer: 0,
+        form_pointer: 0,
+        frameset_ok: true,
+        quirks: .NoQuirks,
+        scripting: options.scripting,
+        foster_parenting: false,
+        pending_table_chars: "",
+        pending_table_non_ws: false,
+        doctype: .None,
+        paused: false,
+        pending_script: .None,
+        scripts: Vec.new<u64>(),
+        script_nesting: 0,
+        fragment: false,
+        context_tag: "",
+        context_ns: NS_HTML,
+        ignore_next_lf: false,
+        done: false,
+        saw_doctype: false,
+    }
+}
+
+pub fn TreeBuilder.result(tb: TreeBuilder) -> ParseResult {
+    ParseResult {
+        document: tb.doc.clone(),
+        namespaces: tb.ns.clone(),
+        quirks_mode: tb.quirks,
+        doctype: tb.doctype.clone(),
+        scripts: tb.scripts.clone(),
+        scripting: tb.scripting,
+    }
+}
+
+fn TreeBuilder.push_ns(mut tb: TreeBuilder, ns: u8) {
+    tb.ns.push(ns)
+}
+
+fn TreeBuilder.new_element(mut tb: TreeBuilder, name: str, attrs: Vec<dom.Attr>, ns: u8) -> u64 {
+    let id = tb.doc.create_element(name)
+    tb.ns.push(ns)
+    tb.doc.nodes[id].attrs = attrs.clone()
+    id
+}
+
+fn TreeBuilder.new_text_node(mut tb: TreeBuilder, data: str) -> u64 {
+    let id = tb.doc.create_text(data)
+    tb.ns.push(NS_HTML)
+    id
+}
+
+fn TreeBuilder.new_comment_node(mut tb: TreeBuilder, data: str) -> u64 {
+    let id = tb.doc.create_comment(data)
+    tb.ns.push(NS_HTML)
+    id
+}
+
+fn TreeBuilder.tag_of(tb: TreeBuilder, id: u64) -> str {
+    tb.doc.tag_name(id)
+}
+
+fn TreeBuilder.ns_of(tb: TreeBuilder, id: u64) -> u8 {
+    if id < tb.ns.len() { tb.ns[id] } else { NS_HTML }
+}
+
+fn TreeBuilder.parent_of(tb: TreeBuilder, id: u64) -> u64 {
+    match tb.doc.nodes[id].parent {
+        .Some(p) => p,
+        .None => 0,
+    }
+}
+
+fn TreeBuilder.remove_child_at(mut tb: TreeBuilder, parent: u64, idx: u64) {
+    if idx < tb.doc.nodes[parent].children.len() {
+        let _r = tb.doc.nodes[parent].children.remove(idx) ?? 0
+    }
+}
+
+fn TreeBuilder.detach(mut tb: TreeBuilder, node: u64) {
+    let par_opt = tb.doc.nodes[node].parent
+    if par_opt is .Some(p) {
+        let idx = tb.index_of_child(p, node)
+        if idx != u64.MAX {
+            tb.remove_child_at(p, idx)
+        }
+        tb.doc.nodes[node].parent = .None
+    }
+}
+
+fn TreeBuilder.index_of_child(tb: TreeBuilder, parent: u64, node: u64) -> u64 {
+    let kids = tb.doc.nodes[parent].children
+    for i in 0..kids.len() {
+        if kids[i] == node { return i }
+    }
+    u64.MAX
+}
+
+fn TreeBuilder.insert_at(mut tb: TreeBuilder, parent: u64, ref_child: u64, node: u64) {
+    let idx = if ref_child != 0 { tb.index_of_child(parent, ref_child) } else { u64.MAX }
+    if idx == u64.MAX || idx >= tb.doc.nodes[parent].children.len() {
+        tb.doc.nodes[parent].children.push(node)
+    } else {
+        let _r = tb.doc.nodes[parent].children.insert(idx, node) ?? ()
+    }
+    tb.doc.nodes[node].parent = .Some(parent)
+}
+
+fn TreeBuilder.append_node(mut tb: TreeBuilder, parent: u64, node: u64) {
+    tb.detach(node)
+    tb.insert_at(parent, 0, node)
+}
+
+fn TreeBuilder.insert_before(mut tb: TreeBuilder, parent: u64, ref_child: u64, node: u64) {
+    tb.detach(node)
+    tb.insert_at(parent, ref_child, node)
+}
+
+fn TreeBuilder.current_node(tb: TreeBuilder) -> u64 {
+    if tb.open_elements.is_empty() { return 0 }
+    tb.open_elements[tb.open_elements.len() - 1]
+}
+
+fn TreeBuilder.adjusted_current_node(tb: TreeBuilder) -> u64 {
+    if tb.fragment && tb.open_elements.len() == 1 {
+        // The fragment context element is not part of the document; callers use
+        // adjusted_ns() and context_tag() for it.
+        return 0
+    }
+    tb.current_node()
+}
+
+fn TreeBuilder.adjusted_ns(tb: TreeBuilder) -> u8 {
+    if tb.fragment && tb.open_elements.len() == 1 { return tb.context_ns }
+    let cur = tb.current_node()
+    if cur == 0 { return NS_HTML }
+    tb.ns_of(cur)
+}
+
+fn TreeBuilder.adjusted_tag(tb: TreeBuilder) -> str {
+    if tb.fragment && tb.open_elements.len() == 1 { return tb.context_tag.clone() }
+    let cur = tb.current_node()
+    if cur == 0 { return "" }
+    tb.tag_of(cur)
+}
+
+fn TreeBuilder.is_foster_target(tb: TreeBuilder, id: u64) -> bool {
+    if id == 0 { return false }
+    if tb.ns_of(id) != NS_HTML { return false }
+    let tag = tb.tag_of(id)
+    tag == "table" || tag == "tbody" || tag == "tfoot" || tag == "thead" || tag == "tr"
+}
+
+/// Finds the appropriate place for inserting a node, returning (parent, reference child or 0).
+fn TreeBuilder.appropriate_place(tb: TreeBuilder, override_target: u64) -> (u64, u64) {
+    let target = if override_target != 0 { override_target } else { tb.current_node() }
+    if target == 0 { return (0, 0) }
+    if tb.foster_parenting && tb.is_foster_target(target) {
+        // Find the last template or table element in the stack of open elements.
+        let idx = tb.open_elements.len()
+        let found: u64 = 0
+        let found_idx: u64 = 0
+        while idx > 0 {
+            idx -= 1
+            let n = tb.open_elements[idx]
+            let tag = tb.tag_of(n)
+            if tag == "template" || tag == "table" {
+                found = n
+                found_idx = idx
+                break
+            }
+        }
+        if found == 0 {
+            if tb.open_elements.is_empty() { return (0, 0) }
+            return (tb.open_elements[0], 0)
+        }
+        if tb.tag_of(found) == "template" {
+            return (found, 0)
+        }
+        let par_opt = tb.doc.nodes[found].parent
+        if par_opt is .Some(p) {
+            return (p, found)
+        }
+        if found_idx > 0 {
+            return (tb.open_elements[found_idx - 1], 0)
+        }
+        return (tb.open_elements[0], 0)
+    }
+    (target, 0)
+}
+
+fn TreeBuilder.insert_at_appropriate_place(mut tb: TreeBuilder, node: u64, override_target: u64) {
+    let (parent, ref_child) = tb.appropriate_place(override_target)
+    tb.insert_at(parent, ref_child, node)
+}
+
+fn TreeBuilder.insert_text_at(mut tb: TreeBuilder, parent: u64, ref_child: u64, data: str) {
+    if data.is_empty() { return }
+    // Merge with an immediately preceding Text node.
+    let prev: u64 = 0
+    let kids = tb.doc.nodes[parent].children
+    if ref_child != 0 {
+        for i in 0..kids.len() {
+            if kids[i] == ref_child {
+                if i > 0 { prev = kids[i - 1] }
+                break
+            }
+        }
+    } else if kids.len() > 0 {
+        prev = kids[kids.len() - 1]
+    }
+    if prev != 0 && tb.doc.nodes[prev].kind is .Text {
+        let old = tb.doc.text_content(prev)
+        old.push(data)
+        tb.doc.nodes[prev].kind = dom.NodeKind.Text { data: old }
+        return
+    }
+    let tn = tb.new_text_node(data)
+    tb.insert_at(parent, ref_child, tn)
+}
+
+fn TreeBuilder.insert_text(mut tb: TreeBuilder, data: str) {
+    let (parent, ref_child) = tb.appropriate_place(0)
+    tb.insert_text_at(parent, ref_child, data)
+}
+
+fn TreeBuilder.insert_comment(mut tb: TreeBuilder, data: str) {
+    let (parent, ref_child) = tb.appropriate_place(0)
+    let c = tb.new_comment_node(data)
+    tb.insert_at(parent, ref_child, c)
+}
+
+fn TreeBuilder.insert_comment_at(mut tb: TreeBuilder, parent: u64, data: str) {
+    let c = tb.new_comment_node(data)
+    tb.insert_at(parent, 0, c)
+}
+
+fn TreeBuilder.insert_html_element(mut tb: TreeBuilder, name: str, attrs: Vec<dom.Attr>) -> u64 {
+    let id = tb.new_element(name, attrs, NS_HTML)
+    tb.insert_at_appropriate_place(id, 0)
+    tb.open_elements.push(id)
+    id
+}
+
+fn TreeBuilder.insert_foreign_element(mut tb: TreeBuilder, name: str, attrs: Vec<dom.Attr>, ns: u8) -> u64 {
+    let id = tb.new_element(name, attrs, ns)
+    tb.insert_at_appropriate_place(id, 0)
+    tb.open_elements.push(id)
+    id
+}
+
+fn TreeBuilder.insert_synthetic(mut tb: TreeBuilder, name: str) -> u64 {
+    tb.insert_html_element(name, Vec.new<dom.Attr>())
+}
+
+fn TreeBuilder.pop_current(mut tb: TreeBuilder) -> u64 {
+    if tb.open_elements.is_empty() { return 0 }
+    tb.open_elements.pop() ?? 0
+}
+
+fn TreeBuilder.stack_contains(tb: TreeBuilder, tag: str) -> bool {
+    for id in tb.open_elements {
+        if tb.tag_of(id) == tag { return true }
+    }
+    false
+}
+
+fn TreeBuilder.stack_contains_html(tb: TreeBuilder, tag: str) -> bool {
+    for id in tb.open_elements {
+        if tb.ns_of(id) == NS_HTML && tb.tag_of(id) == tag { return true }
+    }
+    false
+}
+
+fn TreeBuilder.stack_index_of(tb: TreeBuilder, node: u64) -> u64 {
+    for i in 0..tb.open_elements.len() {
+        if tb.open_elements[i] == node { return i }
+    }
+    u64.MAX
+}
+
+fn TreeBuilder.stack_contains_node(tb: TreeBuilder, node: u64) -> bool {
+    tb.stack_index_of(node) != u64.MAX
+}
+
+fn TreeBuilder.pop_until_tag(mut tb: TreeBuilder, tag: str) {
+    while !tb.open_elements.is_empty() {
+        let n = tb.pop_current()
+        if tb.ns_of(n) == NS_HTML && tb.tag_of(n) == tag { break }
+    }
+}
+
+fn TreeBuilder.pop_until_node(mut tb: TreeBuilder, node: u64) {
+    while !tb.open_elements.is_empty() {
+        let n = tb.pop_current()
+        if n == node { break }
+    }
+}
+
+fn TreeBuilder.scope_boundary(tb: TreeBuilder, id: u64, kind: ScopeKind) -> bool {
+    let tag = tb.tag_of(id)
+    let ns = tb.ns_of(id)
+    if kind == .Table {
+        if ns == NS_HTML && (tag == "html" || tag == "table" || tag == "template") { return true }
+        return false
+    }
+    if kind == .Select {
+        if !(ns == NS_HTML && (tag == "optgroup" || tag == "option")) {
+            return true
+        }
+        return false
+    }
+    if ns == NS_HTML {
+        if tag == "applet" || tag == "caption" || tag == "html" || tag == "table" || tag == "td" || tag == "th" || tag == "marquee" || tag == "object" || tag == "select" || tag == "template" {
+            return true
+        }
+        if kind == .ListItem && (tag == "ol" || tag == "ul") { return true }
+        if kind == .Button && tag == "button" { return true }
+        return false
+    }
+    if ns == NS_MATHML && (tag == "mi" || tag == "mo" || tag == "mn" || tag == "ms" || tag == "mtext" || tag == "annotation-xml") {
+        return true
+    }
+    if ns == NS_SVG && (tag == "foreignObject" || tag == "desc" || tag == "title") {
+        return true
+    }
+    false
+}
+
+fn TreeBuilder.in_scope_with(tb: TreeBuilder, tag: str, ns: u8, kind: ScopeKind) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        let id = tb.open_elements[i]
+        if tb.ns_of(id) == ns && tb.tag_of(id) == tag { return true }
+        if tb.scope_boundary(id, kind) { return false }
+    }
+    false
+}
+
+fn TreeBuilder.in_scope(tb: TreeBuilder, tag: str) -> bool {
+    tb.in_scope_with(tag, NS_HTML, .Default)
+}
+
+fn TreeBuilder.in_scope_any_ns(tb: TreeBuilder, tag: str) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        let id = tb.open_elements[i]
+        if tb.tag_of(id) == tag { return true }
+        if tb.scope_boundary(id, .Default) { return false }
+    }
+    false
+}
+
+fn TreeBuilder.in_button_scope(tb: TreeBuilder, tag: str) -> bool {
+    tb.in_scope_with(tag, NS_HTML, .Button)
+}
+
+fn TreeBuilder.in_list_item_scope(tb: TreeBuilder, tag: str) -> bool {
+    tb.in_scope_with(tag, NS_HTML, .ListItem)
+}
+
+fn TreeBuilder.in_table_scope(tb: TreeBuilder, tag: str) -> bool {
+    tb.in_scope_with(tag, NS_HTML, .Table)
+}
+
+fn TreeBuilder.in_select_scope(tb: TreeBuilder, tag: str) -> bool {
+    tb.in_scope_with(tag, NS_HTML, .Select)
+}
+
+fn TreeBuilder.is_special_node(tb: TreeBuilder, id: u64) -> bool {
+    let tag = tb.tag_of(id)
+    let ns = tb.ns_of(id)
+    if ns == NS_HTML {
+        match tag {
+            "address" | "applet" | "area" | "article" | "aside" | "base" | "basefont" | "bgsound" | "blockquote" | "body" | "br" | "button" | "caption" | "center" | "col" | "colgroup" | "dd" | "details" | "dir" | "div" | "dl" | "dt" | "embed" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "frame" | "frameset" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "header" | "hgroup" | "hr" | "html" | "iframe" | "img" | "input" | "keygen" | "li" | "link" | "listing" | "main" | "marquee" | "menu" | "meta" | "nav" | "noembed" | "noframes" | "noscript" | "object" | "ol" | "p" | "param" | "plaintext" | "pre" | "script" | "search" | "section" | "select" | "source" | "style" | "summary" | "table" | "tbody" | "td" | "template" | "textarea" | "tfoot" | "th" | "thead" | "title" | "tr" | "track" | "ul" | "wbr" | "xmp" => true,
+            _ => false,
+        }
+    } else if ns == NS_MATHML {
+        tag == "mi" || tag == "mo" || tag == "mn" || tag == "ms" || tag == "mtext" || tag == "annotation-xml"
+    } else {
+        tag == "foreignObject" || tag == "desc" || tag == "title"
+    }
+}
+
+fn is_formatting_tag(tag: str) -> bool {
+    match tag {
+        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u" => true,
+        _ => false,
+    }
+}
+
+fn TreeBuilder.generate_implied_end_tags(mut tb: TreeBuilder, except: str) {
+    loop {
+        let cur = tb.current_node()
+        if cur == 0 { break }
+        let tag = tb.tag_of(cur)
+        if tb.ns_of(cur) != NS_HTML { break }
+        let implied = tag == "dd" || tag == "dt" || tag == "li" || tag == "optgroup" || tag == "option" || tag == "p" || tag == "rb" || tag == "rp" || tag == "rt" || tag == "rtc"
+        if !implied { break }
+        if !except.is_empty() && tag == except { break }
+        let _p = tb.pop_current()
+    }
+}
+
+fn TreeBuilder.generate_implied_end_tags_thoroughly(mut tb: TreeBuilder) {
+    loop {
+        let cur = tb.current_node()
+        if cur == 0 { break }
+        let tag = tb.tag_of(cur)
+        if tb.ns_of(cur) != NS_HTML { break }
+        let implied = tag == "caption" || tag == "colgroup" || tag == "dd" || tag == "dt" || tag == "li" || tag == "optgroup" || tag == "option" || tag == "p" || tag == "rb" || tag == "rp" || tag == "rt" || tag == "rtc" || tag == "tbody" || tag == "td" || tag == "tfoot" || tag == "th" || tag == "thead" || tag == "tr"
+        if !implied { break }
+        let _p = tb.pop_current()
+    }
+}
+
+fn TreeBuilder.close_p_element(mut tb: TreeBuilder) {
+    tb.generate_implied_end_tags("p")
+    if tb.current_node() != 0 && !(tb.ns_of(tb.current_node()) == NS_HTML && tb.tag_of(tb.current_node()) == "p") {
+        // parse error
+    }
+    tb.pop_until_tag("p")
+}
+
+// ---- active formatting elements ----
+
+fn TreeBuilder.push_marker(mut tb: TreeBuilder) {
+    tb.active_formatting.push(0)
+}
+
+fn TreeBuilder.clear_active_to_marker(mut tb: TreeBuilder) {
+    while !tb.active_formatting.is_empty() {
+        let x = tb.active_formatting.pop() ?? 0
+        if x == 0 { break }
+    }
+}
+
+fn TreeBuilder.active_index_of(tb: TreeBuilder, node: u64) -> u64 {
+    for i in 0..tb.active_formatting.len() {
+        if tb.active_formatting[i] == node { return i }
+    }
+    u64.MAX
+}
+
+fn TreeBuilder.active_contains(tb: TreeBuilder, node: u64) -> bool {
+    tb.active_index_of(node) != u64.MAX
+}
+
+fn TreeBuilder.remove_active(mut tb: TreeBuilder, node: u64) {
+    let idx = tb.active_index_of(node)
+    if idx != u64.MAX {
+        let _r = tb.active_formatting.remove(idx) ?? 0
+    }
+}
+
+fn attrs_equal(a: Vec<dom.Attr>, b: Vec<dom.Attr>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        let found = for y in b {
+            if x.name == y.name && x.value == y.value { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+fn TreeBuilder.push_active_formatting(mut tb: TreeBuilder, node: u64) {
+    let tag = tb.tag_of(node)
+    let attrs = tb.doc.nodes[node].attrs
+    // Noah's Ark clause: at most three matching entries after the last marker.
+    let matches = Vec.new<u64>()
+    let i = tb.active_formatting.len()
+    while i > 0 {
+        i -= 1
+        let e = tb.active_formatting[i]
+        if e == 0 { break }
+        if tb.tag_of(e) == tag && tb.ns_of(e) == tb.ns_of(node) && attrs_equal(tb.doc.nodes[e].attrs, attrs) {
+            matches.push(e)
+        }
+    }
+    if matches.len() >= 3 {
+        // Remove the earliest matching entry (last in matches, since we walked backwards).
+        let earliest = matches[matches.len() - 1]
+        tb.remove_active(earliest)
+    }
+    tb.active_formatting.push(node)
+}
+
+fn TreeBuilder.element_like(mut tb: TreeBuilder, src: u64, ns: u8) -> u64 {
+    let tag = tb.tag_of(src)
+    let attrs = Vec.new<dom.Attr>()
+    for a in tb.doc.nodes[src].attrs {
+        attrs.push(dom.Attr { name: a.name.clone(), value: a.value.clone() })
+    }
+    tb.new_element(tag, attrs, ns)
+}
+
+fn TreeBuilder.reconstruct_active_formatting(mut tb: TreeBuilder) {
+    if tb.active_formatting.is_empty() { return }
+    let last = tb.active_formatting[tb.active_formatting.len() - 1]
+    if last == 0 || tb.stack_contains_node(last) { return }
+    let idx = tb.active_formatting.len() - 1
+    loop {
+        if idx == 0 { break }
+        let prev = tb.active_formatting[idx - 1]
+        if prev == 0 || tb.stack_contains_node(prev) { break }
+        idx -= 1
+    }
+    while idx < tb.active_formatting.len() {
+        let entry = tb.active_formatting[idx]
+        if entry == 0 { break }
+        let new_el = tb.element_like(entry, NS_HTML)
+        tb.insert_at_appropriate_place(new_el, 0)
+        tb.open_elements.push(new_el)
+        tb.active_formatting[idx] = new_el
+        idx += 1
+    }
+}
+
+fn TreeBuilder.find_active_since_marker(tb: TreeBuilder, tag: str) -> u64 {
+    let i = tb.active_formatting.len()
+    while i > 0 {
+        i -= 1
+        let e = tb.active_formatting[i]
+        if e == 0 { return 0 }
+        if tb.tag_of(e) == tag { return e }
+    }
+    0
+}
+
+fn TreeBuilder.insert_active_at(mut tb: TreeBuilder, idx: u64, node: u64) {
+    if idx >= tb.active_formatting.len() {
+        tb.active_formatting.push(node)
+    } else {
+        let _r = tb.active_formatting.insert(idx, node) ?? ()
+    }
+}
+
+// ---- adoption agency algorithm (§13.2.6.4.7) ----
+
+fn TreeBuilder.any_other_end_tag(mut tb: TreeBuilder, tag: str) {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        let node = tb.open_elements[i]
+        if tb.ns_of(node) == NS_HTML && tb.tag_of(node) == tag {
+            tb.generate_implied_end_tags(tag)
+            while !tb.open_elements.is_empty() {
+                let n = tb.pop_current()
+                if n == node { break }
+            }
+            return
+        }
+        if tb.is_special_node(node) {
+            return
+        }
+    }
+}
+
+fn TreeBuilder.adoption_agency(mut tb: TreeBuilder, subject: str) {
+    let cur = tb.current_node()
+    if cur != 0 && tb.ns_of(cur) == NS_HTML && tb.tag_of(cur) == subject && !tb.active_contains(cur) {
+        let _p = tb.pop_current()
+        return
+    }
+    let outer: u64 = 0
+    while outer < 8 {
+        outer += 1
+        let fmt = tb.find_active_since_marker(subject)
+        if fmt == 0 {
+            tb.any_other_end_tag(subject)
+            return
+        }
+        let fmt_stack_idx = tb.stack_index_of(fmt)
+        if fmt_stack_idx == u64.MAX {
+            tb.remove_active(fmt)
+            return
+        }
+        if !tb.in_scope_with(subject, NS_HTML, .Default) {
+            return
+        }
+        // Find furthest block: topmost node lower in stack than formatting element in special category.
+        let furthest: u64 = 0
+        let furthest_idx: u64 = 0
+        let k = fmt_stack_idx + 1
+        while k < tb.open_elements.len() {
+            let n = tb.open_elements[k]
+            if tb.is_special_node(n) {
+                furthest = n
+                furthest_idx = k
+                break
+            }
+            k += 1
+        }
+        if furthest == 0 {
+            tb.pop_until_node(fmt)
+            tb.remove_active(fmt)
+            return
+        }
+        let common_ancestor = if fmt_stack_idx > 0 { tb.open_elements[fmt_stack_idx - 1] } else { 0 }
+        let bookmark = tb.active_index_of(fmt)
+        let node = furthest
+        let node_idx = furthest_idx
+        let last_node = furthest
+        let inner: u64 = 0
+        let bookmark_moved = false
+        loop {
+            inner += 1
+            if node_idx == 0 { break }
+            node_idx -= 1
+            let candidate = tb.open_elements[node_idx]
+            if candidate == fmt { break }
+            if inner > 3 && tb.active_contains(candidate) {
+                tb.remove_active(candidate)
+            }
+            if !tb.active_contains(candidate) {
+                let _r = tb.open_elements.remove(node_idx) ?? 0
+                // Next iteration looks at the element above the removed one, which is now at node_idx - 1.
+                continue
+            }
+            let new_el = tb.element_like(candidate, NS_HTML)
+            let aidx = tb.active_index_of(candidate)
+            if aidx != u64.MAX { tb.active_formatting[aidx] = new_el }
+            tb.open_elements[node_idx] = new_el
+            node = new_el
+            if !bookmark_moved {
+                let nidx = tb.active_index_of(new_el)
+                bookmark = if nidx == u64.MAX { bookmark } else { nidx + 1 }
+                bookmark_moved = true
+            }
+            tb.append_node(node, last_node)
+            last_node = node
+        }
+        // Insert last_node at the appropriate place for common_ancestor.
+        let (target, ref_node) = tb.appropriate_place(common_ancestor)
+        if tb.parent_of(last_node) != 0 || (tb.doc.nodes[last_node].parent is .Some(_)) {
+            tb.detach(last_node)
+        }
+        // Avoid inserting an ancestor into itself.
+        let is_ancestor = false
+        let walk = target
+        while walk != 0 {
+            if walk == last_node {
+                is_ancestor = true
+                break
+            }
+            if tb.doc.nodes[walk].parent is .Some(p) {
+                walk = p
+            } else {
+                break
+            }
+        }
+        if !is_ancestor {
+            tb.insert_at(target, ref_node, last_node)
+        }
+        let new_fmt = tb.element_like(fmt, NS_HTML)
+        tb.remove_active(fmt)
+        tb.insert_active_at(bookmark, new_fmt)
+        let fidx = tb.stack_index_of(fmt)
+        if fidx != u64.MAX {
+            let _r = tb.open_elements.remove(fidx) ?? 0
+        }
+        let fb_idx = tb.stack_index_of(furthest)
+        let insert_idx = if fb_idx == u64.MAX { tb.open_elements.len() } else { fb_idx + 1 }
+        if insert_idx >= tb.open_elements.len() {
+            tb.open_elements.push(new_fmt)
+        } else {
+            let _r = tb.open_elements.insert(insert_idx, new_fmt) ?? ()
+        }
+        // Move all children of furthest into new_fmt.
+        let kids = tb.doc.nodes[furthest].children.clone()
+        for kid in kids {
+            tb.append_node(new_fmt, kid)
+        }
+        // Insert new_fmt at the appropriate place for furthest.
+        let (np, nref) = tb.appropriate_place(furthest)
+        tb.insert_at(np, nref, new_fmt)
+    }
+}
+
+// ---- reset insertion mode ----
+
+fn TreeBuilder.reset_insertion_mode(mut tb: TreeBuilder) {
+    if tb.open_elements.is_empty() { tb.mode = .InBody; return }
+    let last = false
+    let idx = tb.open_elements.len() - 1
+    loop {
+        let tag = tb.tag_of(tb.open_elements[idx])
+        let ns = tb.ns_of(tb.open_elements[idx])
+        if idx == 0 {
+            last = true
+            if tb.fragment {
+                tag = tb.context_tag.clone()
+                ns = tb.context_ns
+            }
+        }
+        if ns == NS_HTML {
+            if (tag == "td" || tag == "th") && !last {
+                tb.mode = .InCell
+                return
+            }
+            if tag == "tr" {
+                tb.mode = .InRow
+                return
+            }
+            if tag == "tbody" || tag == "thead" || tag == "tfoot" {
+                tb.mode = .InTableBody
+                return
+            }
+            if tag == "caption" {
+                tb.mode = .InCaption
+                return
+            }
+            if tag == "colgroup" {
+                tb.mode = .InColumnGroup
+                return
+            }
+            if tag == "table" {
+                tb.mode = .InTable
+                return
+            }
+            if tag == "template" {
+                tb.mode = if tb.template_modes.is_empty() { .InTemplate } else { tb.template_modes[tb.template_modes.len() - 1] }
+                return
+            }
+            if tag == "head" && !last {
+                tb.mode = .InHead
+                return
+            }
+            if tag == "body" {
+                tb.mode = .InBody
+                return
+            }
+            if tag == "frameset" {
+                tb.mode = .InFrameset
+                return
+            }
+            if tag == "html" {
+                tb.mode = if tb.head_pointer == 0 { .BeforeHead } else { .AfterHead }
+                return
+            }
+        }
+        if last {
+            tb.mode = .InBody
+            return
+        }
+        if idx == 0 { break }
+        idx -= 1
+    }
+    tb.mode = .InBody
+}
+
+// ---- tokenizer state commands ----
+
+fn TreeBuilder.set_tokenizer_state(mut tb: TreeBuilder, state: TokenizerState) {
+    tb.tz.set_state(state)
+}
+
+fn TreeBuilder.generic_rawtext(mut tb: TreeBuilder, name: str, attrs: Vec<dom.Attr>, state: TokenizerState) -> u64 {
+    let id = tb.insert_html_element(name, attrs)
+    tb.tz.set_state(state)
+    tb.original_mode = tb.mode
+    tb.mode = .Text
+    id
+}
+
+fn TreeBuilder.generic_rcdata(mut tb: TreeBuilder, name: str, attrs: Vec<dom.Attr>) -> u64 {
+    let id = tb.insert_html_element(name, attrs)
+    tb.tz.set_state(.Rcdata)
+    tb.original_mode = tb.mode
+    tb.mode = .Text
+    id
+}
+
+fn TreeBuilder.acknowledge_self_closing(tb: TreeBuilder, self_closing: bool) {
+    // Self-closing is tracked on the token; acknowledgement has no DOM effect here.
+}
+
+// ---- dispatcher ----
+
+fn TreeBuilder.is_mathml_text_integration_point(tb: TreeBuilder, id: u64) -> bool {
+    if tb.ns_of(id) != NS_MATHML { return false }
+    let tag = tb.tag_of(id)
+    tag == "mi" || tag == "mo" || tag == "mn" || tag == "ms" || tag == "mtext"
+}
+
+fn TreeBuilder.is_html_integration_point(tb: TreeBuilder, id: u64) -> bool {
+    let ns = tb.ns_of(id)
+    let tag = tb.tag_of(id)
+    if ns == NS_MATHML && tag == "annotation-xml" {
+        let enc = tb.doc.attribute(id, "encoding") ?? ""
+        let lower = unicode.to_lower_ascii(enc)
+        return lower == "text/html" || lower == "application/xhtml+xml"
+    }
+    if ns == NS_SVG {
+        return tag == "foreignObject" || tag == "desc" || tag == "title"
+    }
+    false
+}
+
+fn TreeBuilder.use_foreign_rules(tb: TreeBuilder, tok: Token) -> bool {
+    if tb.open_elements.is_empty() { return false }
+    if tok is .Eof { return false }
+    if tok is .NeedMore { return false }
+    if tb.adjusted_ns() == NS_HTML { return false }
+    // Check integration point exceptions.
+    let cur = tb.adjusted_current_node()
+    let cur_tag = tb.adjusted_tag()
+    if tok is .Character {
+        if cur != 0 {
+            if tb.is_mathml_text_integration_point(cur) || tb.is_html_integration_point(cur) { return false }
+        } else if tb.fragment {
+            // Fragment context element integration point checks.
+            if tb.context_ns == NS_MATHML && (cur_tag == "mi" || cur_tag == "mo" || cur_tag == "mn" || cur_tag == "ms" || cur_tag == "mtext") { return false }
+            if tb.context_ns == NS_SVG && (cur_tag == "foreignObject" || cur_tag == "desc" || cur_tag == "title") { return false }
+        }
+        return true
+    }
+    if tok is .StartTag {
+        // Inspect tag name without consuming the token by matching on a copy-free reference.
+        let name = token_start_name(tok)
+        if cur != 0 {
+            if tb.is_mathml_text_integration_point(cur) {
+                if name != "mglyph" && name != "malignmark" { return false }
+            }
+            if tb.is_html_integration_point(cur) { return false }
+            if tb.ns_of(cur) == NS_MATHML && tb.tag_of(cur) == "annotation-xml" && name == "svg" { return false }
+        } else if tb.fragment {
+            if tb.context_ns == NS_MATHML && (cur_tag == "mi" || cur_tag == "mo" || cur_tag == "mn" || cur_tag == "ms" || cur_tag == "mtext") {
+                if name != "mglyph" && name != "malignmark" { return false }
+            }
+            if tb.context_ns == NS_MATHML && cur_tag == "annotation-xml" && name == "svg" { return false }
+            if tb.context_ns == NS_SVG && (cur_tag == "foreignObject" || cur_tag == "desc" || cur_tag == "title") { return false }
+        }
+        return true
+    }
+    true
+}
+
+fn token_start_name(tok: Token) -> str {
+    match tok {
+        .StartTag { name, .. } => name.clone(),
+        _ => "",
+    }
+}
+
+/// Processes one token (handling reprocessing and foreign content dispatch).
+pub fn TreeBuilder.process(mut tb: TreeBuilder, move tok: Token) {
+    let cur = tok
+    let force_html = false
+    loop {
+        if tb.ignore_next_lf {
+            if cur is .Character {
+                let data = match cur {
+                    .Character { data } => data,
+                    _ => "",
+                }
+                tb.ignore_next_lf = false
+                if !data.is_empty() && data.byte(0) == 10 {
+                    let rest = if data.len() > 1 { data[1..data.len()].clone() } else { "" }
+                    if rest.is_empty() { return }
+                    cur = Token.Character { data: rest }
+                } else {
+                    cur = Token.Character { data }
+                }
+            } else if !(cur is .Eof) {
+                tb.ignore_next_lf = false
+            }
+        }
+        let use_foreign = !force_html && tb.use_foreign_rules(cur)
+        let res = if use_foreign {
+            tb.handle_foreign(move cur)
+        } else {
+            tb.handle_html(move cur)
+        }
+        match res {
+            .Done => { return },
+            .Reprocess(next) => {
+                cur = next
+                force_html = true
+            },
+        }
+    }
+}
+
+fn TreeBuilder.handle_html(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tb.mode {
+        .Initial => tb.handle_initial(move tok),
+        .BeforeHtml => tb.handle_before_html(move tok),
+        .BeforeHead => tb.handle_before_head(move tok),
+        .InHead => tb.handle_in_head(move tok),
+        .InHeadNoscript => tb.handle_in_head_noscript(move tok),
+        .AfterHead => tb.handle_after_head(move tok),
+        .InBody => tb.handle_in_body(move tok),
+        .Text => tb.handle_text(move tok),
+        .InTable => tb.handle_in_table(move tok),
+        .InTableText => tb.handle_in_table_text(move tok),
+        .InCaption => tb.handle_in_caption(move tok),
+        .InColumnGroup => tb.handle_in_column_group(move tok),
+        .InTableBody => tb.handle_in_table_body(move tok),
+        .InRow => tb.handle_in_row(move tok),
+        .InCell => tb.handle_in_cell(move tok),
+        .InTemplate => tb.handle_in_template(move tok),
+        .AfterBody => tb.handle_after_body(move tok),
+        .InFrameset => tb.handle_in_frameset(move tok),
+        .AfterFrameset => tb.handle_after_frameset(move tok),
+        .AfterAfterBody => tb.handle_after_after_body(move tok),
+        .AfterAfterFrameset => tb.handle_after_after_frameset(move tok),
+    }
+}

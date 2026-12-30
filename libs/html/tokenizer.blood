@@ -1,0 +1,2084 @@
+namespace html
+
+/// The tokenizer states of the WHATWG HTML tokenization stage (§13.2.5).
+@derive(Copy, Eq, Show)
+pub enum TokenizerState {
+    Data,
+    Rcdata,
+    Rawtext,
+    ScriptData,
+    Plaintext,
+    TagOpen,
+    EndTagOpen,
+    TagName,
+    RcdataLessThanSign,
+    RcdataEndTagOpen,
+    RcdataEndTagName,
+    RawtextLessThanSign,
+    RawtextEndTagOpen,
+    RawtextEndTagName,
+    ScriptDataLessThanSign,
+    ScriptDataEndTagOpen,
+    ScriptDataEndTagName,
+    ScriptDataEscapeStart,
+    ScriptDataEscapeStartDash,
+    ScriptDataEscaped,
+    ScriptDataEscapedDash,
+    ScriptDataEscapedDashDash,
+    ScriptDataEscapedLessThanSign,
+    ScriptDataEscapedEndTagOpen,
+    ScriptDataEscapedEndTagName,
+    ScriptDataDoubleEscapeStart,
+    ScriptDataDoubleEscaped,
+    ScriptDataDoubleEscapedDash,
+    ScriptDataDoubleEscapedDashDash,
+    ScriptDataDoubleEscapedLessThanSign,
+    ScriptDataDoubleEscapeEnd,
+    BeforeAttributeName,
+    AttributeName,
+    AfterAttributeName,
+    BeforeAttributeValue,
+    AttributeValueDoubleQuoted,
+    AttributeValueSingleQuoted,
+    AttributeValueUnquoted,
+    AfterAttributeValueQuoted,
+    SelfClosingStartTag,
+    BogusComment,
+    MarkupDeclarationOpen,
+    CommentStart,
+    CommentStartDash,
+    Comment,
+    CommentLessThanSign,
+    CommentLessThanSignBang,
+    CommentLessThanSignBangDash,
+    CommentLessThanSignBangDashDash,
+    CommentEndDash,
+    CommentEnd,
+    CommentEndBang,
+    Doctype,
+    BeforeDoctypeName,
+    DoctypeName,
+    AfterDoctypeName,
+    AfterDoctypePublicKeyword,
+    BeforeDoctypePublicIdentifier,
+    DoctypePublicIdentifierDoubleQuoted,
+    DoctypePublicIdentifierSingleQuoted,
+    AfterDoctypePublicIdentifier,
+    BetweenDoctypePublicAndSystemIdentifiers,
+    AfterDoctypeSystemKeyword,
+    BeforeDoctypeSystemIdentifier,
+    DoctypeSystemIdentifierDoubleQuoted,
+    DoctypeSystemIdentifierSingleQuoted,
+    AfterDoctypeSystemIdentifier,
+    BogusDoctype,
+    CdataSection,
+    CdataSectionBracket,
+    CdataSectionEnd,
+    ProcessingInstructionOpen,
+    ProcessingInstructionTarget,
+    AfterProcessingInstructionTarget,
+    ProcessingInstructionData,
+    ProcessingInstructionQuestionable,
+    CharacterReference,
+}
+
+/// A token emitted by the HTML tokenizer.
+pub enum Token {
+    Doctype {
+        name: Option<str>,
+        public_id: Option<str>,
+        system_id: Option<str>,
+        force_quirks: bool,
+    },
+    StartTag {
+        name: str,
+        attrs: Vec<dom.Attr>,
+        self_closing: bool,
+    },
+    EndTag {
+        name: str,
+    },
+    Comment {
+        data: str,
+    },
+    ProcessingInstruction {
+        target: str,
+        data: str,
+    },
+    Character {
+        data: str,
+    },
+    Eof,
+    NeedMore,
+}
+
+enum Step {
+    Continue,
+    Emit(Token),
+    NeedMore,
+}
+
+/// The HTML tokenizer: a resumable state machine over Unicode scalar values.
+pub struct Tokenizer {
+    input: Vec<u32>,
+    pos: u64,
+    finished: bool,
+    drop_lf: bool,
+    started: bool,
+    state: TokenizerState,
+    return_state: TokenizerState,
+    pending: str,
+    queued: Option<Token>,
+    last_start_tag: str,
+    current_tag_name: str,
+    current_attrs: Vec<dom.Attr>,
+    current_attr_name: str,
+    current_attr_value: str,
+    has_attr: bool,
+    is_end_tag: bool,
+    self_closing: bool,
+    current_comment: str,
+    temp_buffer: str,
+    current_doctype_name: str,
+    has_doctype_name: bool,
+    current_doctype_public: str,
+    has_doctype_public: bool,
+    current_doctype_system: str,
+    has_doctype_system: bool,
+    doctype_force_quirks: bool,
+    pi_target: str,
+    pi_data: str,
+    cr_start: u64,
+    cr_in_attr: bool,
+    allow_cdata: bool,
+}
+
+pub fn Tokenizer.empty() -> Tokenizer {
+    Tokenizer {
+        input: Vec.new<u32>(),
+        pos: 0,
+        finished: false,
+        drop_lf: false,
+        started: false,
+        state: .Data,
+        return_state: .Data,
+        pending: "",
+        queued: .None,
+        last_start_tag: "",
+        current_tag_name: "",
+        current_attrs: Vec.new<dom.Attr>(),
+        current_attr_name: "",
+        current_attr_value: "",
+        has_attr: false,
+        is_end_tag: false,
+        self_closing: false,
+        current_comment: "",
+        temp_buffer: "",
+        current_doctype_name: "",
+        has_doctype_name: false,
+        current_doctype_public: "",
+        has_doctype_public: false,
+        current_doctype_system: "",
+        has_doctype_system: false,
+        doctype_force_quirks: false,
+        pi_target: "",
+        pi_data: "",
+        cr_start: 0,
+        cr_in_attr: false,
+        allow_cdata: false,
+    }
+}
+
+/// Creates a tokenizer over a complete input string (preprocessed per §13.2.3.5).
+pub fn Tokenizer.new(input: str) -> Tokenizer {
+    let t = Tokenizer.empty()
+    t.feed(input)
+    t.finished = true
+    t
+}
+
+/// Creates an incremental tokenizer; call `feed` and finally `finish`.
+pub fn Tokenizer.new_incremental() -> Tokenizer {
+    Tokenizer.empty()
+}
+
+/// Appends more input to an incremental tokenizer (normalizing CRLF/CR and skipping a leading BOM).
+pub fn Tokenizer.feed(mut t: Tokenizer, text: str) {
+    let drop_lf = t.drop_lf
+    for c in text.chars() {
+        if drop_lf && c == 0x0A {
+            drop_lf = false
+        } else {
+            drop_lf = false
+            if c == 0x0D {
+                t.input.push(0x0A)
+                drop_lf = true
+            } else {
+                t.started = true
+                t.input.push(c.to_u64().to_u32())
+            }
+        }
+    }
+    t.drop_lf = drop_lf
+}
+
+/// Marks the end of an incremental input stream.
+pub fn Tokenizer.finish(mut t: Tokenizer) {
+    t.finished = true
+}
+
+pub fn Tokenizer.set_state(mut t: Tokenizer, state: TokenizerState) {
+    t.state = state
+}
+
+pub fn Tokenizer.state(t: Tokenizer) -> TokenizerState {
+    t.state
+}
+
+pub fn Tokenizer.set_last_start_tag(mut t: Tokenizer, tag: str) {
+    t.last_start_tag = tag.clone()
+}
+
+pub fn Tokenizer.set_allow_cdata(mut t: Tokenizer, allow: bool) {
+    t.allow_cdata = allow
+}
+
+pub fn Tokenizer.allow_cdata(t: Tokenizer) -> bool {
+    t.allow_cdata
+}
+
+fn ascii_ws(c: u32) -> bool {
+    c == 0x09 || c == 0x0A || c == 0x0C || c == 0x0D || c == 0x20
+}
+
+fn ascii_alpha(c: u32) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn ascii_upper(c: u32) -> bool {
+    c >= 65 && c <= 90
+}
+
+fn lower_cp(c: u32) -> u32 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn Tokenizer.next_cp(mut t: Tokenizer) -> i64 {
+    if t.pos < t.input.len() {
+        let c = t.input[t.pos]
+        t.pos += 1
+        return c.to_i64()
+    }
+    if t.finished { return -2 }
+    -1
+}
+
+fn Tokenizer.peek_cp(t: Tokenizer) -> i64 {
+    if t.pos < t.input.len() { return t.input[t.pos].to_i64() }
+    if t.finished { return -2 }
+    -1
+}
+
+fn Tokenizer.emit_cp(mut t: Tokenizer, c: u32) {
+    t.pending.push_scalar(c)
+}
+
+fn Tokenizer.emit_text(mut t: Tokenizer, s: str) {
+    if !s.is_empty() { t.pending.push(s) }
+}
+
+fn Tokenizer.flush_pending(mut t: Tokenizer) -> Token {
+    let data = t.pending.clone()
+    t.pending = ""
+    Token.Character { data }
+}
+
+fn Tokenizer.reset_tag(mut t: Tokenizer, is_end: bool) {
+    t.is_end_tag = is_end
+    t.current_tag_name = ""
+    t.current_attrs = Vec.new<dom.Attr>()
+    t.current_attr_name = ""
+    t.current_attr_value = ""
+    t.has_attr = false
+    t.self_closing = false
+}
+
+fn Tokenizer.flush_attr(mut t: Tokenizer) {
+    if t.has_attr {
+        if !t.current_attr_name.is_empty() {
+            t.current_attrs.push(dom.Attr { name: t.current_attr_name.clone(), value: t.current_attr_value.clone() })
+        }
+        t.has_attr = false
+        t.current_attr_name = ""
+        t.current_attr_value = ""
+    }
+}
+
+fn Tokenizer.start_attr(mut t: Tokenizer) {
+    t.flush_attr()
+    t.has_attr = true
+    t.current_attr_name = ""
+    t.current_attr_value = ""
+}
+
+fn Tokenizer.finish_tag(mut t: Tokenizer) -> Step {
+    t.flush_attr()
+    t.state = .Data
+    if t.is_end_tag {
+        return Step.Emit(Token.EndTag { name: t.current_tag_name.clone() })
+    }
+    let dedup = Vec.new<dom.Attr>()
+    for a in t.current_attrs {
+        let dup = false
+        for b in dedup {
+            if b.name == a.name { dup = true }
+        }
+        if !dup { dedup.push(a.clone()) }
+    }
+    let name = t.current_tag_name.clone()
+    t.last_start_tag = name.clone()
+    Step.Emit(Token.StartTag { name, attrs: dedup, self_closing: t.self_closing })
+}
+
+fn Tokenizer.reset_doctype(mut t: Tokenizer) {
+    t.current_doctype_name = ""
+    t.has_doctype_name = false
+    t.current_doctype_public = ""
+    t.has_doctype_public = false
+    t.current_doctype_system = ""
+    t.has_doctype_system = false
+    t.doctype_force_quirks = false
+}
+
+fn Tokenizer.finish_doctype(mut t: Tokenizer) -> Step {
+    let name: Option<str> = if t.has_doctype_name { Option.Some(t.current_doctype_name.clone()) } else { Option.None }
+    let public_id: Option<str> = if t.has_doctype_public { Option.Some(t.current_doctype_public.clone()) } else { Option.None }
+    let system_id: Option<str> = if t.has_doctype_system { Option.Some(t.current_doctype_system.clone()) } else { Option.None }
+    t.state = .Data
+    Step.Emit(Token.Doctype { name, public_id, system_id, force_quirks: t.doctype_force_quirks })
+}
+
+fn Tokenizer.emit_comment(mut t: Tokenizer) -> Step {
+    let data = t.current_comment.clone()
+    t.current_comment = ""
+    t.state = .Data
+    Step.Emit(Token.Comment { data })
+}
+
+fn Tokenizer.emit_pi(mut t: Tokenizer) -> Step {
+    let target = t.pi_target.clone()
+    let data = t.pi_data.clone()
+    t.state = .Data
+    Step.Emit(Token.ProcessingInstruction { target, data })
+}
+
+fn is_appropriate_end_tag(t: Tokenizer) -> bool {
+    !t.last_start_tag.is_empty() && t.current_tag_name == t.last_start_tag
+}
+
+/// Returns the next token. Returns `.NeedMore` when the incremental input is exhausted
+/// but not finished; `.Eof` once the complete stream is consumed.
+pub fn Tokenizer.next_token(mut t: Tokenizer) -> Token {
+    loop {
+        if t.queued is .Some(tok) {
+            let out = tok.clone()
+            t.queued = .None
+            return out
+        }
+        let step = t.step_state()
+        match step {
+            .Continue => {},
+            .NeedMore => {
+                if !t.pending.is_empty() { return t.flush_pending() }
+                return Token.NeedMore
+            },
+            .Emit(tok) => {
+                if !t.pending.is_empty() {
+                    t.queued = .Some(tok)
+                    return t.flush_pending()
+                }
+                return tok
+            },
+        }
+    }
+}
+
+fn Tokenizer.step_state(mut t: Tokenizer) -> Step {
+    match t.state {
+        .Data => t.step_data(),
+        .Rcdata => t.step_rcdata(),
+        .Rawtext => t.step_rawtext(),
+        .ScriptData => t.step_script_data(),
+        .Plaintext => t.step_plaintext(),
+        .TagOpen => t.step_tag_open(),
+        .EndTagOpen => t.step_end_tag_open(),
+        .TagName => t.step_tag_name(),
+        .RcdataLessThanSign => t.step_rcdata_lt(),
+        .RcdataEndTagOpen => t.step_rcdata_end_tag_open(),
+        .RcdataEndTagName => t.step_end_tag_name(.Rcdata),
+        .RawtextLessThanSign => t.step_rawtext_lt(),
+        .RawtextEndTagOpen => t.step_rawtext_end_tag_open(),
+        .RawtextEndTagName => t.step_end_tag_name(.Rawtext),
+        .ScriptDataLessThanSign => t.step_script_data_lt(),
+        .ScriptDataEndTagOpen => t.step_script_data_end_tag_open(),
+        .ScriptDataEndTagName => t.step_end_tag_name(.ScriptData),
+        .ScriptDataEscapeStart => t.step_script_escape_start(),
+        .ScriptDataEscapeStartDash => t.step_script_escape_start_dash(),
+        .ScriptDataEscaped => t.step_script_escaped(),
+        .ScriptDataEscapedDash => t.step_script_escaped_dash(),
+        .ScriptDataEscapedDashDash => t.step_script_escaped_dash_dash(),
+        .ScriptDataEscapedLessThanSign => t.step_script_escaped_lt(),
+        .ScriptDataEscapedEndTagOpen => t.step_script_escaped_end_tag_open(),
+        .ScriptDataEscapedEndTagName => t.step_end_tag_name(.ScriptDataEscaped),
+        .ScriptDataDoubleEscapeStart => t.step_script_double_escape(true),
+        .ScriptDataDoubleEscaped => t.step_script_double_escaped(),
+        .ScriptDataDoubleEscapedDash => t.step_script_double_escaped_dash(),
+        .ScriptDataDoubleEscapedDashDash => t.step_script_double_escaped_dash_dash(),
+        .ScriptDataDoubleEscapedLessThanSign => t.step_script_double_escaped_lt(),
+        .ScriptDataDoubleEscapeEnd => t.step_script_double_escape(false),
+        .BeforeAttributeName => t.step_before_attr_name(),
+        .AttributeName => t.step_attr_name(),
+        .AfterAttributeName => t.step_after_attr_name(),
+        .BeforeAttributeValue => t.step_before_attr_value(),
+        .AttributeValueDoubleQuoted => t.step_attr_value_quoted(0x22, .AttributeValueDoubleQuoted),
+        .AttributeValueSingleQuoted => t.step_attr_value_quoted(0x27, .AttributeValueSingleQuoted),
+        .AttributeValueUnquoted => t.step_attr_value_unquoted(),
+        .AfterAttributeValueQuoted => t.step_after_attr_value_quoted(),
+        .SelfClosingStartTag => t.step_self_closing(),
+        .BogusComment => t.step_bogus_comment(),
+        .MarkupDeclarationOpen => t.step_markup_declaration_open(),
+        .CommentStart => t.step_comment_start(),
+        .CommentStartDash => t.step_comment_start_dash(),
+        .Comment => t.step_comment(),
+        .CommentLessThanSign => t.step_comment_lt(),
+        .CommentLessThanSignBang => t.step_comment_lt_bang(),
+        .CommentLessThanSignBangDash => t.step_comment_lt_bang_dash(),
+        .CommentLessThanSignBangDashDash => t.step_comment_lt_bang_dash_dash(),
+        .CommentEndDash => t.step_comment_end_dash(),
+        .CommentEnd => t.step_comment_end(),
+        .CommentEndBang => t.step_comment_end_bang(),
+        .Doctype => t.step_doctype(),
+        .BeforeDoctypeName => t.step_before_doctype_name(),
+        .DoctypeName => t.step_doctype_name(),
+        .AfterDoctypeName => t.step_after_doctype_name(),
+        .AfterDoctypePublicKeyword => t.step_after_doctype_public_keyword(),
+        .BeforeDoctypePublicIdentifier => t.step_before_doctype_public_id(),
+        .DoctypePublicIdentifierDoubleQuoted => t.step_doctype_public_id_quoted(0x22, .DoctypePublicIdentifierDoubleQuoted),
+        .DoctypePublicIdentifierSingleQuoted => t.step_doctype_public_id_quoted(0x27, .DoctypePublicIdentifierSingleQuoted),
+        .AfterDoctypePublicIdentifier => t.step_after_doctype_public_id(),
+        .BetweenDoctypePublicAndSystemIdentifiers => t.step_between_doctype_ids(),
+        .AfterDoctypeSystemKeyword => t.step_after_doctype_system_keyword(),
+        .BeforeDoctypeSystemIdentifier => t.step_before_doctype_system_id(),
+        .DoctypeSystemIdentifierDoubleQuoted => t.step_doctype_system_id_quoted(0x22, .DoctypeSystemIdentifierDoubleQuoted),
+        .DoctypeSystemIdentifierSingleQuoted => t.step_doctype_system_id_quoted(0x27, .DoctypeSystemIdentifierSingleQuoted),
+        .AfterDoctypeSystemIdentifier => t.step_after_doctype_system_id(),
+        .BogusDoctype => t.step_bogus_doctype(),
+        .CdataSection => t.step_cdata(),
+        .CdataSectionBracket => t.step_cdata_bracket(),
+        .CdataSectionEnd => t.step_cdata_end(),
+        .ProcessingInstructionOpen => t.step_pi_open(),
+        .ProcessingInstructionTarget => t.step_pi_target(),
+        .AfterProcessingInstructionTarget => t.step_after_pi_target(),
+        .ProcessingInstructionData => t.step_pi_data(),
+        .ProcessingInstructionQuestionable => t.step_pi_questionable(),
+        .CharacterReference => t.step_character_reference(),
+    }
+}
+
+fn Tokenizer.step_data(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x26 {
+        t.pos -= 1
+        t.cr_start = t.pos
+        t.return_state = .Data
+        t.cr_in_attr = false
+        t.temp_buffer = "&"
+        t.state = .CharacterReference
+        return Step.Continue
+    }
+    if cp == 0x3C {
+        t.state = .TagOpen
+        return Step.Continue
+    }
+    t.emit_cp(cp)
+    Step.Continue
+}
+
+fn Tokenizer.step_rcdata(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x26 {
+        t.pos -= 1
+        t.cr_start = t.pos
+        t.return_state = .Rcdata
+        t.cr_in_attr = false
+        t.temp_buffer = "&"
+        t.state = .CharacterReference
+        return Step.Continue
+    }
+    if cp == 0x3C {
+        t.state = .RcdataLessThanSign
+        return Step.Continue
+    }
+    if cp == 0 {
+        t.emit_cp(0xFFFD)
+    } else {
+        t.emit_cp(cp)
+    }
+    Step.Continue
+}
+
+fn Tokenizer.step_rawtext(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x3C {
+        t.state = .RawtextLessThanSign
+        return Step.Continue
+    }
+    if cp == 0 { t.emit_cp(0xFFFD) } else { t.emit_cp(cp) }
+    Step.Continue
+}
+
+fn Tokenizer.step_script_data(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x3C {
+        t.state = .ScriptDataLessThanSign
+        return Step.Continue
+    }
+    if cp == 0 { t.emit_cp(0xFFFD) } else { t.emit_cp(cp) }
+    Step.Continue
+}
+
+fn Tokenizer.step_plaintext(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0 { t.emit_cp(0xFFFD) } else { t.emit_cp(cp) }
+    Step.Continue
+}
+
+fn Tokenizer.step_tag_open(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x3C)
+        return Step.Emit(Token.Eof)
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x21 {
+        t.state = .MarkupDeclarationOpen
+        return Step.Continue
+    }
+    if cp == 0x2F {
+        t.state = .EndTagOpen
+        return Step.Continue
+    }
+    if ascii_alpha(cp) {
+        t.reset_tag(false)
+        t.pos -= 1
+        t.state = .TagName
+        return Step.Continue
+    }
+    if cp == 0x3F {
+        t.temp_buffer = ""
+        t.state = .ProcessingInstructionOpen
+        return Step.Continue
+    }
+    t.emit_cp(0x3C)
+    t.pos -= 1
+    t.state = .Data
+    Step.Continue
+}
+
+fn Tokenizer.step_end_tag_open(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x3C)
+        t.emit_cp(0x2F)
+        return Step.Emit(Token.Eof)
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_alpha(cp) {
+        t.reset_tag(true)
+        t.pos -= 1
+        t.state = .TagName
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        t.state = .Data
+        return Step.Continue
+    }
+    t.current_comment = ""
+    t.pos -= 1
+    t.state = .BogusComment
+    Step.Continue
+}
+
+fn Tokenizer.step_tag_name(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        t.state = .BeforeAttributeName
+        return Step.Continue
+    }
+    if cp == 0x2F {
+        t.state = .SelfClosingStartTag
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.finish_tag()
+    }
+    if ascii_upper(cp) {
+        t.current_tag_name.push_scalar(lower_cp(cp))
+        return Step.Continue
+    }
+    if cp == 0 {
+        t.current_tag_name.push_scalar(0xFFFD)
+        return Step.Continue
+    }
+    t.current_tag_name.push_scalar(cp)
+    Step.Continue
+}
+
+fn Tokenizer.step_rcdata_lt(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x3C)
+        t.state = .Rcdata
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2F {
+        t.temp_buffer = ""
+        t.state = .RcdataEndTagOpen
+        return Step.Continue
+    }
+    t.emit_cp(0x3C)
+    t.pos -= 1
+    t.state = .Rcdata
+    Step.Continue
+}
+
+fn Tokenizer.step_rcdata_end_tag_open(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x3C)
+        t.emit_cp(0x2F)
+        t.state = .Rcdata
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_alpha(cp) {
+        t.reset_tag(true)
+        t.pos -= 1
+        t.state = .RcdataEndTagName
+        return Step.Continue
+    }
+    t.emit_cp(0x3C)
+    t.emit_cp(0x2F)
+    t.pos -= 1
+    t.state = .Rcdata
+    Step.Continue
+}
+
+fn Tokenizer.step_rawtext_lt(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x3C)
+        t.state = .Rawtext
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2F {
+        t.temp_buffer = ""
+        t.state = .RawtextEndTagOpen
+        return Step.Continue
+    }
+    t.emit_cp(0x3C)
+    t.pos -= 1
+    t.state = .Rawtext
+    Step.Continue
+}
+
+fn Tokenizer.step_rawtext_end_tag_open(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x3C)
+        t.emit_cp(0x2F)
+        t.state = .Rawtext
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_alpha(cp) {
+        t.reset_tag(true)
+        t.pos -= 1
+        t.state = .RawtextEndTagName
+        return Step.Continue
+    }
+    t.emit_cp(0x3C)
+    t.emit_cp(0x2F)
+    t.pos -= 1
+    t.state = .Rawtext
+    Step.Continue
+}
+
+fn Tokenizer.step_end_tag_name(mut t: Tokenizer, back: TokenizerState) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x3C)
+        t.emit_cp(0x2F)
+        t.emit_text(t.temp_buffer.clone())
+        t.temp_buffer = ""
+        t.state = back
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) && is_appropriate_end_tag(t) {
+        t.state = .BeforeAttributeName
+        return Step.Continue
+    }
+    if cp == 0x2F && is_appropriate_end_tag(t) {
+        t.state = .SelfClosingStartTag
+        return Step.Continue
+    }
+    if cp == 0x3E && is_appropriate_end_tag(t) {
+        return t.finish_tag()
+    }
+    if ascii_alpha(cp) {
+        t.current_tag_name.push_scalar(lower_cp(cp))
+        t.temp_buffer.push_scalar(cp)
+        return Step.Continue
+    }
+    t.emit_cp(0x3C)
+    t.emit_cp(0x2F)
+    t.emit_text(t.temp_buffer.clone())
+    t.temp_buffer = ""
+    t.pos -= 1
+    t.state = back
+    Step.Continue
+}
+
+fn Tokenizer.step_script_data_lt(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x3C)
+        t.state = .ScriptData
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2F {
+        t.temp_buffer = ""
+        t.state = .ScriptDataEndTagOpen
+        return Step.Continue
+    }
+    if cp == 0x21 {
+        t.emit_cp(0x3C)
+        t.emit_cp(0x21)
+        t.state = .ScriptDataEscapeStart
+        return Step.Continue
+    }
+    t.emit_cp(0x3C)
+    t.pos -= 1
+    t.state = .ScriptData
+    Step.Continue
+}
+
+fn Tokenizer.step_script_data_end_tag_open(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x3C)
+        t.emit_cp(0x2F)
+        t.state = .ScriptData
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_alpha(cp) {
+        t.reset_tag(true)
+        t.pos -= 1
+        t.state = .ScriptDataEndTagName
+        return Step.Continue
+    }
+    t.emit_cp(0x3C)
+    t.emit_cp(0x2F)
+    t.pos -= 1
+    t.state = .ScriptData
+    Step.Continue
+}
+
+fn Tokenizer.step_script_escape_start(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.state = .ScriptData
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.emit_cp(0x2D)
+        t.state = .ScriptDataEscapeStartDash
+        return Step.Continue
+    }
+    t.pos -= 1
+    t.state = .ScriptData
+    Step.Continue
+}
+
+fn Tokenizer.step_script_escape_start_dash(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.state = .ScriptData
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.emit_cp(0x2D)
+        t.state = .ScriptDataEscapedDashDash
+        return Step.Continue
+    }
+    t.pos -= 1
+    t.state = .ScriptData
+    Step.Continue
+}
+
+fn Tokenizer.step_script_escaped(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.emit_cp(0x2D)
+        t.state = .ScriptDataEscapedDash
+        return Step.Continue
+    }
+    if cp == 0x3C {
+        t.state = .ScriptDataEscapedLessThanSign
+        return Step.Continue
+    }
+    if cp == 0 { t.emit_cp(0xFFFD) } else { t.emit_cp(cp) }
+    Step.Continue
+}
+
+fn Tokenizer.step_script_escaped_dash(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.emit_cp(0x2D)
+        t.state = .ScriptDataEscapedDashDash
+        return Step.Continue
+    }
+    if cp == 0x3C {
+        t.state = .ScriptDataEscapedLessThanSign
+        return Step.Continue
+    }
+    t.state = .ScriptDataEscaped
+    if cp == 0 { t.emit_cp(0xFFFD) } else { t.emit_cp(cp) }
+    Step.Continue
+}
+
+fn Tokenizer.step_script_escaped_dash_dash(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.emit_cp(0x2D)
+        return Step.Continue
+    }
+    if cp == 0x3C {
+        t.state = .ScriptDataEscapedLessThanSign
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        t.emit_cp(0x3E)
+        t.state = .ScriptData
+        return Step.Continue
+    }
+    if cp == 0 { t.emit_cp(0xFFFD) } else { t.emit_cp(cp) }
+    t.state = .ScriptDataEscaped
+    Step.Continue
+}
+
+fn Tokenizer.step_script_escaped_lt(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x3C)
+        t.state = .ScriptDataEscaped
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2F {
+        t.temp_buffer = ""
+        t.state = .ScriptDataEscapedEndTagOpen
+        return Step.Continue
+    }
+    if ascii_alpha(cp) {
+        t.temp_buffer = ""
+        t.emit_cp(0x3C)
+        t.pos -= 1
+        t.state = .ScriptDataDoubleEscapeStart
+        return Step.Continue
+    }
+    t.emit_cp(0x3C)
+    t.pos -= 1
+    t.state = .ScriptDataEscaped
+    Step.Continue
+}
+
+fn Tokenizer.step_script_escaped_end_tag_open(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x3C)
+        t.emit_cp(0x2F)
+        t.state = .ScriptDataEscaped
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_alpha(cp) {
+        t.reset_tag(true)
+        t.pos -= 1
+        t.state = .ScriptDataEscapedEndTagName
+        return Step.Continue
+    }
+    t.emit_cp(0x3C)
+    t.emit_cp(0x2F)
+    t.pos -= 1
+    t.state = .ScriptDataEscaped
+    Step.Continue
+}
+
+fn Tokenizer.step_script_double_escape(mut t: Tokenizer, start: bool) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        if start { t.state = .ScriptDataEscaped } else { t.state = .ScriptDataDoubleEscaped }
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) || cp == 0x2F || cp == 0x3E {
+        let is_script = t.temp_buffer == "script"
+        if start {
+            t.state = if is_script { .ScriptDataDoubleEscaped } else { .ScriptDataEscaped }
+        } else {
+            t.state = if is_script { .ScriptDataEscaped } else { .ScriptDataDoubleEscaped }
+        }
+        t.emit_cp(cp)
+        return Step.Continue
+    }
+    if ascii_alpha(cp) {
+        t.temp_buffer.push_scalar(lower_cp(cp))
+        t.emit_cp(cp)
+        return Step.Continue
+    }
+    t.pos -= 1
+    if start { t.state = .ScriptDataEscaped } else { t.state = .ScriptDataDoubleEscaped }
+    Step.Continue
+}
+
+fn Tokenizer.step_script_double_escaped(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.emit_cp(0x2D)
+        t.state = .ScriptDataDoubleEscapedDash
+        return Step.Continue
+    }
+    if cp == 0x3C {
+        t.emit_cp(0x3C)
+        t.state = .ScriptDataDoubleEscapedLessThanSign
+        return Step.Continue
+    }
+    if cp == 0 { t.emit_cp(0xFFFD) } else { t.emit_cp(cp) }
+    Step.Continue
+}
+
+fn Tokenizer.step_script_double_escaped_dash(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.emit_cp(0x2D)
+        t.state = .ScriptDataDoubleEscapedDashDash
+        return Step.Continue
+    }
+    if cp == 0x3C {
+        t.emit_cp(0x3C)
+        t.state = .ScriptDataDoubleEscapedLessThanSign
+        return Step.Continue
+    }
+    t.state = .ScriptDataDoubleEscaped
+    if cp == 0 { t.emit_cp(0xFFFD) } else { t.emit_cp(cp) }
+    Step.Continue
+}
+
+fn Tokenizer.step_script_double_escaped_dash_dash(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.emit_cp(0x2D)
+        return Step.Continue
+    }
+    if cp == 0x3C {
+        t.emit_cp(0x3C)
+        t.state = .ScriptDataDoubleEscapedLessThanSign
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        t.emit_cp(0x3E)
+        t.state = .ScriptData
+        return Step.Continue
+    }
+    if cp == 0 { t.emit_cp(0xFFFD) } else { t.emit_cp(cp) }
+    t.state = .ScriptDataDoubleEscaped
+    Step.Continue
+}
+
+fn Tokenizer.step_script_double_escaped_lt(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.state = .ScriptDataDoubleEscaped
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2F {
+        t.temp_buffer = ""
+        t.emit_cp(0x2F)
+        t.state = .ScriptDataDoubleEscapeEnd
+        return Step.Continue
+    }
+    t.pos -= 1
+    t.state = .ScriptDataDoubleEscaped
+    Step.Continue
+}
+
+fn Tokenizer.step_before_attr_name(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.state = .AfterAttributeName
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        return Step.Continue
+    }
+    if cp == 0x2F || cp == 0x3E {
+        t.pos -= 1
+        t.state = .AfterAttributeName
+        return Step.Continue
+    }
+    if cp == 0x3D {
+        t.start_attr()
+        t.current_attr_name = "="
+        t.state = .AttributeName
+        return Step.Continue
+    }
+    t.start_attr()
+    t.pos -= 1
+    t.state = .AttributeName
+    Step.Continue
+}
+
+fn Tokenizer.step_attr_name(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.state = .AfterAttributeName
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) || cp == 0x2F || cp == 0x3E {
+        t.pos -= 1
+        t.state = .AfterAttributeName
+        return Step.Continue
+    }
+    if cp == 0x3D {
+        t.state = .BeforeAttributeValue
+        return Step.Continue
+    }
+    if ascii_upper(cp) {
+        t.current_attr_name.push_scalar(lower_cp(cp))
+        return Step.Continue
+    }
+    if cp == 0 {
+        t.current_attr_name.push_scalar(0xFFFD)
+        return Step.Continue
+    }
+    t.current_attr_name.push_scalar(cp)
+    Step.Continue
+}
+
+fn Tokenizer.step_after_attr_name(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        return Step.Continue
+    }
+    if cp == 0x2F {
+        t.state = .SelfClosingStartTag
+        return Step.Continue
+    }
+    if cp == 0x3D {
+        t.state = .BeforeAttributeValue
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.finish_tag()
+    }
+    t.start_attr()
+    t.pos -= 1
+    t.state = .AttributeName
+    Step.Continue
+}
+
+fn Tokenizer.step_before_attr_value(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        return Step.Continue
+    }
+    if cp == 0x22 {
+        t.state = .AttributeValueDoubleQuoted
+        return Step.Continue
+    }
+    if cp == 0x27 {
+        t.state = .AttributeValueSingleQuoted
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.finish_tag()
+    }
+    t.pos -= 1
+    t.state = .AttributeValueUnquoted
+    Step.Continue
+}
+
+fn Tokenizer.step_attr_value_quoted(mut t: Tokenizer, quote: u32, back: TokenizerState) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == quote {
+        t.state = .AfterAttributeValueQuoted
+        return Step.Continue
+    }
+    if cp == 0x26 {
+        t.pos -= 1
+        t.cr_start = t.pos
+        t.return_state = back
+        t.cr_in_attr = true
+        t.temp_buffer = "&"
+        t.state = .CharacterReference
+        return Step.Continue
+    }
+    if cp == 0 {
+        t.current_attr_value.push_scalar(0xFFFD)
+        return Step.Continue
+    }
+    t.current_attr_value.push_scalar(cp)
+    Step.Continue
+}
+
+fn Tokenizer.step_attr_value_unquoted(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        t.state = .BeforeAttributeName
+        return Step.Continue
+    }
+    if cp == 0x26 {
+        t.pos -= 1
+        t.cr_start = t.pos
+        t.return_state = .AttributeValueUnquoted
+        t.cr_in_attr = true
+        t.temp_buffer = "&"
+        t.state = .CharacterReference
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.finish_tag()
+    }
+    if cp == 0 {
+        t.current_attr_value.push_scalar(0xFFFD)
+        return Step.Continue
+    }
+    t.current_attr_value.push_scalar(cp)
+    Step.Continue
+}
+
+fn Tokenizer.step_after_attr_value_quoted(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        t.state = .BeforeAttributeName
+        return Step.Continue
+    }
+    if cp == 0x2F {
+        t.state = .SelfClosingStartTag
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.finish_tag()
+    }
+    t.pos -= 1
+    t.state = .BeforeAttributeName
+    Step.Continue
+}
+
+fn Tokenizer.step_self_closing(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x3E {
+        t.self_closing = true
+        return t.finish_tag()
+    }
+    t.pos -= 1
+    t.state = .BeforeAttributeName
+    Step.Continue
+}
+
+fn Tokenizer.step_bogus_comment(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return t.emit_comment() }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x3E {
+        return t.emit_comment()
+    }
+    if cp == 0 {
+        t.current_comment.push_scalar(0xFFFD)
+        return Step.Continue
+    }
+    t.current_comment.push_scalar(cp)
+    Step.Continue
+}
+
+fn match_at(t: Tokenizer, offset: u64, needle: str, ci: bool) -> i64 {
+    let n = needle.len()
+    let start = t.pos + offset
+    let i: u64 = 0
+    while i < n {
+        if start + i >= t.input.len() {
+            if t.finished { return 0 }
+            return -1
+        }
+        let cp = t.input[start + i].to_u64().to_u32()
+        let nb = needle.byte(i).to_u32()
+        let a = if ci { lower_cp(cp) } else { cp }
+        let b = if ci { lower_cp(nb) } else { nb }
+        if a != b { return 0 }
+        i += 1
+    }
+    1
+}
+
+fn Tokenizer.step_markup_declaration_open(mut t: Tokenizer) -> Step {
+    let m1 = match_at(t, 0, "--", false)
+    if m1 == -1 { return Step.NeedMore }
+    if m1 == 1 {
+        t.pos += 2
+        t.current_comment = ""
+        t.state = .CommentStart
+        return Step.Continue
+    }
+    let m2 = match_at(t, 0, "DOCTYPE", true)
+    if m2 == -1 { return Step.NeedMore }
+    if m2 == 1 {
+        t.pos += 7
+        t.state = .Doctype
+        return Step.Continue
+    }
+    let m3 = match_at(t, 0, "[CDATA[", false)
+    if m3 == -1 { return Step.NeedMore }
+    if m3 == 1 {
+        t.pos += 7
+        if t.allow_cdata {
+            t.state = .CdataSection
+        } else {
+            t.current_comment = "[CDATA["
+            t.state = .BogusComment
+        }
+        return Step.Continue
+    }
+    t.current_comment = ""
+    t.state = .BogusComment
+    Step.Continue
+}
+
+fn Tokenizer.step_comment_start(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        return t.emit_comment()
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.state = .CommentStartDash
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.emit_comment()
+    }
+    t.pos -= 1
+    t.state = .Comment
+    Step.Continue
+}
+
+fn Tokenizer.step_comment_start_dash(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        return t.emit_comment()
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.state = .CommentEnd
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.emit_comment()
+    }
+    t.current_comment.push_scalar(0x2D)
+    t.pos -= 1
+    t.state = .Comment
+    Step.Continue
+}
+
+fn Tokenizer.step_comment(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        return t.emit_comment()
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x3C {
+        t.current_comment.push_scalar(0x3C)
+        t.state = .CommentLessThanSign
+        return Step.Continue
+    }
+    if cp == 0x2D {
+        t.state = .CommentEndDash
+        return Step.Continue
+    }
+    if cp == 0 {
+        t.current_comment.push_scalar(0xFFFD)
+        return Step.Continue
+    }
+    t.current_comment.push_scalar(cp)
+    Step.Continue
+}
+
+fn Tokenizer.step_comment_lt(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        return t.emit_comment()
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x21 {
+        t.current_comment.push_scalar(0x21)
+        t.state = .CommentLessThanSignBang
+        return Step.Continue
+    }
+    if cp == 0x3C {
+        t.current_comment.push_scalar(0x3C)
+        return Step.Continue
+    }
+    t.pos -= 1
+    t.state = .Comment
+    Step.Continue
+}
+
+fn Tokenizer.step_comment_lt_bang(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        return t.emit_comment()
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.state = .CommentLessThanSignBangDash
+        return Step.Continue
+    }
+    t.pos -= 1
+    t.state = .Comment
+    Step.Continue
+}
+
+fn Tokenizer.step_comment_lt_bang_dash(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        return t.emit_comment()
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.state = .CommentLessThanSignBangDashDash
+        return Step.Continue
+    }
+    t.pos -= 1
+    t.state = .CommentEndDash
+    Step.Continue
+}
+
+fn Tokenizer.step_comment_lt_bang_dash_dash(mut t: Tokenizer) -> Step {
+    let c = t.peek_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.state = .CommentEnd
+        return Step.Continue
+    }
+    t.state = .CommentEnd
+    Step.Continue
+}
+
+fn Tokenizer.step_comment_end_dash(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        return t.emit_comment()
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.state = .CommentEnd
+        return Step.Continue
+    }
+    t.current_comment.push_scalar(0x2D)
+    t.pos -= 1
+    t.state = .Comment
+    Step.Continue
+}
+
+fn Tokenizer.step_comment_end(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        return t.emit_comment()
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x3E {
+        return t.emit_comment()
+    }
+    if cp == 0x21 {
+        t.state = .CommentEndBang
+        return Step.Continue
+    }
+    if cp == 0x2D {
+        t.current_comment.push_scalar(0x2D)
+        return Step.Continue
+    }
+    t.current_comment.push("--")
+    t.pos -= 1
+    t.state = .Comment
+    Step.Continue
+}
+
+fn Tokenizer.step_comment_end_bang(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        return t.emit_comment()
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x2D {
+        t.current_comment.push("--!")
+        t.state = .CommentEndDash
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.emit_comment()
+    }
+    t.current_comment.push("--!")
+    t.pos -= 1
+    t.state = .Comment
+    Step.Continue
+}
+
+fn Tokenizer.step_doctype(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.reset_doctype()
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        t.state = .BeforeDoctypeName
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        t.pos -= 1
+        t.state = .BeforeDoctypeName
+        return Step.Continue
+    }
+    t.pos -= 1
+    t.state = .BeforeDoctypeName
+    Step.Continue
+}
+
+fn Tokenizer.step_before_doctype_name(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.reset_doctype()
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        t.reset_doctype()
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    t.reset_doctype()
+    t.has_doctype_name = true
+    if ascii_upper(cp) {
+        t.current_doctype_name.push_scalar(lower_cp(cp))
+    } else if cp == 0 {
+        t.current_doctype_name.push_scalar(0xFFFD)
+    } else {
+        t.current_doctype_name.push_scalar(cp)
+    }
+    t.state = .DoctypeName
+    Step.Continue
+}
+
+fn Tokenizer.step_doctype_name(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        t.state = .AfterDoctypeName
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.finish_doctype()
+    }
+    if ascii_upper(cp) {
+        t.current_doctype_name.push_scalar(lower_cp(cp))
+        return Step.Continue
+    }
+    if cp == 0 {
+        t.current_doctype_name.push_scalar(0xFFFD)
+        return Step.Continue
+    }
+    t.current_doctype_name.push_scalar(cp)
+    Step.Continue
+}
+
+fn Tokenizer.step_after_doctype_name(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.finish_doctype()
+    }
+    t.pos -= 1
+    let mp = match_at(t, 0, "PUBLIC", true)
+    if mp == -1 { return Step.NeedMore }
+    if mp == 1 {
+        t.pos += 6
+        t.state = .AfterDoctypePublicKeyword
+        return Step.Continue
+    }
+    let ms = match_at(t, 0, "SYSTEM", true)
+    if ms == -1 { return Step.NeedMore }
+    if ms == 1 {
+        t.pos += 6
+        t.state = .AfterDoctypeSystemKeyword
+        return Step.Continue
+    }
+    t.doctype_force_quirks = true
+    t.state = .BogusDoctype
+    Step.Continue
+}
+
+fn Tokenizer.step_after_doctype_public_keyword(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        t.state = .BeforeDoctypePublicIdentifier
+        return Step.Continue
+    }
+    if cp == 0x22 {
+        t.has_doctype_public = true
+        t.current_doctype_public = ""
+        t.state = .DoctypePublicIdentifierDoubleQuoted
+        return Step.Continue
+    }
+    if cp == 0x27 {
+        t.has_doctype_public = true
+        t.current_doctype_public = ""
+        t.state = .DoctypePublicIdentifierSingleQuoted
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    t.doctype_force_quirks = true
+    t.pos -= 1
+    t.state = .BogusDoctype
+    Step.Continue
+}
+
+fn Tokenizer.step_before_doctype_public_id(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        return Step.Continue
+    }
+    if cp == 0x22 {
+        t.has_doctype_public = true
+        t.current_doctype_public = ""
+        t.state = .DoctypePublicIdentifierDoubleQuoted
+        return Step.Continue
+    }
+    if cp == 0x27 {
+        t.has_doctype_public = true
+        t.current_doctype_public = ""
+        t.state = .DoctypePublicIdentifierSingleQuoted
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    t.doctype_force_quirks = true
+    t.pos -= 1
+    t.state = .BogusDoctype
+    Step.Continue
+}
+
+fn Tokenizer.step_doctype_public_id_quoted(mut t: Tokenizer, quote: u32, back: TokenizerState) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == quote {
+        t.state = .AfterDoctypePublicIdentifier
+        return Step.Continue
+    }
+    if cp == 0 {
+        t.current_doctype_public.push_scalar(0xFFFD)
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    t.current_doctype_public.push_scalar(cp)
+    Step.Continue
+}
+
+fn Tokenizer.step_after_doctype_public_id(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        t.state = .BetweenDoctypePublicAndSystemIdentifiers
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.finish_doctype()
+    }
+    if cp == 0x22 {
+        t.has_doctype_system = true
+        t.current_doctype_system = ""
+        t.state = .DoctypeSystemIdentifierDoubleQuoted
+        return Step.Continue
+    }
+    if cp == 0x27 {
+        t.has_doctype_system = true
+        t.current_doctype_system = ""
+        t.state = .DoctypeSystemIdentifierSingleQuoted
+        return Step.Continue
+    }
+    t.doctype_force_quirks = true
+    t.pos -= 1
+    t.state = .BogusDoctype
+    Step.Continue
+}
+
+fn Tokenizer.step_between_doctype_ids(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.finish_doctype()
+    }
+    if cp == 0x22 {
+        t.has_doctype_system = true
+        t.current_doctype_system = ""
+        t.state = .DoctypeSystemIdentifierDoubleQuoted
+        return Step.Continue
+    }
+    if cp == 0x27 {
+        t.has_doctype_system = true
+        t.current_doctype_system = ""
+        t.state = .DoctypeSystemIdentifierSingleQuoted
+        return Step.Continue
+    }
+    t.doctype_force_quirks = true
+    t.pos -= 1
+    t.state = .BogusDoctype
+    Step.Continue
+}
+
+fn Tokenizer.step_after_doctype_system_keyword(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        t.state = .BeforeDoctypeSystemIdentifier
+        return Step.Continue
+    }
+    if cp == 0x22 {
+        t.has_doctype_system = true
+        t.current_doctype_system = ""
+        t.state = .DoctypeSystemIdentifierDoubleQuoted
+        return Step.Continue
+    }
+    if cp == 0x27 {
+        t.has_doctype_system = true
+        t.current_doctype_system = ""
+        t.state = .DoctypeSystemIdentifierSingleQuoted
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    t.doctype_force_quirks = true
+    t.pos -= 1
+    t.state = .BogusDoctype
+    Step.Continue
+}
+
+fn Tokenizer.step_before_doctype_system_id(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        return Step.Continue
+    }
+    if cp == 0x22 {
+        t.has_doctype_system = true
+        t.current_doctype_system = ""
+        t.state = .DoctypeSystemIdentifierDoubleQuoted
+        return Step.Continue
+    }
+    if cp == 0x27 {
+        t.has_doctype_system = true
+        t.current_doctype_system = ""
+        t.state = .DoctypeSystemIdentifierSingleQuoted
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    t.doctype_force_quirks = true
+    t.pos -= 1
+    t.state = .BogusDoctype
+    Step.Continue
+}
+
+fn Tokenizer.step_doctype_system_id_quoted(mut t: Tokenizer, quote: u32, back: TokenizerState) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == quote {
+        t.state = .AfterDoctypeSystemIdentifier
+        return Step.Continue
+    }
+    if cp == 0 {
+        t.current_doctype_system.push_scalar(0xFFFD)
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    t.current_doctype_system.push_scalar(cp)
+    Step.Continue
+}
+
+fn Tokenizer.step_after_doctype_system_id(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.doctype_force_quirks = true
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.finish_doctype()
+    }
+    t.pos -= 1
+    t.state = .BogusDoctype
+    Step.Continue
+}
+
+fn Tokenizer.step_bogus_doctype(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        return t.finish_doctype()
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x3E {
+        return t.finish_doctype()
+    }
+    Step.Continue
+}
+
+fn Tokenizer.step_cdata(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x5D {
+        t.state = .CdataSectionBracket
+        return Step.Continue
+    }
+    t.emit_cp(cp)
+    Step.Continue
+}
+
+fn Tokenizer.step_cdata_bracket(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x5D)
+        t.state = .CdataSection
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x5D {
+        t.state = .CdataSectionEnd
+        return Step.Continue
+    }
+    t.emit_cp(0x5D)
+    t.pos -= 1
+    t.state = .CdataSection
+    Step.Continue
+}
+
+fn Tokenizer.step_cdata_end(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 {
+        t.emit_cp(0x5D)
+        t.emit_cp(0x5D)
+        t.state = .CdataSection
+        return Step.Continue
+    }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x5D {
+        t.emit_cp(0x5D)
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        t.state = .Data
+        return Step.Continue
+    }
+    t.emit_cp(0x5D)
+    t.emit_cp(0x5D)
+    t.pos -= 1
+    t.state = .CdataSection
+    Step.Continue
+}
+
+fn Tokenizer.step_pi_open(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if ascii_alpha(cp) || cp == 0x5F {
+        t.pos -= 1
+        t.state = .ProcessingInstructionTarget
+        return Step.Continue
+    }
+    let cmt = "?"
+    cmt.push(t.temp_buffer.clone())
+    t.current_comment = cmt
+    t.temp_buffer = ""
+    t.pos -= 1
+    t.state = .BogusComment
+    Step.Continue
+}
+
+fn Tokenizer.step_pi_target(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) || cp == 0x3F || cp == 0x3E {
+        let lower = unicode.to_lower_ascii(t.temp_buffer)
+        if lower == "xml" || lower == "xml-stylesheet" {
+            let cmt = "?"
+            cmt.push(t.temp_buffer.clone())
+            t.current_comment = cmt
+            t.temp_buffer = ""
+            t.pos -= 1
+            t.state = .BogusComment
+            return Step.Continue
+        }
+        t.pi_target = t.temp_buffer.clone()
+        t.pi_data = ""
+        t.temp_buffer = ""
+        t.pos -= 1
+        t.state = .AfterProcessingInstructionTarget
+        return Step.Continue
+    }
+    if ascii_alpha(cp) || (cp >= 48 && cp <= 57) || cp == 0x2D || cp == 0x5F {
+        t.temp_buffer.push_scalar(cp)
+        return Step.Continue
+    }
+    let cmt = "?"
+    cmt.push(t.temp_buffer.clone())
+    t.current_comment = cmt
+    t.temp_buffer = ""
+    t.pos -= 1
+    t.state = .BogusComment
+    Step.Continue
+}
+
+fn Tokenizer.step_after_pi_target(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if ascii_ws(cp) {
+        return Step.Continue
+    }
+    t.pos -= 1
+    t.state = .ProcessingInstructionData
+    Step.Continue
+}
+
+fn Tokenizer.step_pi_data(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x3F {
+        t.state = .ProcessingInstructionQuestionable
+        return Step.Continue
+    }
+    if cp == 0x3E {
+        return t.emit_pi()
+    }
+    t.pi_data.push_scalar(cp)
+    Step.Continue
+}
+
+fn Tokenizer.step_pi_questionable(mut t: Tokenizer) -> Step {
+    let c = t.next_cp()
+    if c == -1 { return Step.NeedMore }
+    if c == -2 { return Step.Emit(Token.Eof) }
+    let cp = c.to_u64().to_u32()
+    if cp == 0x3E {
+        return t.emit_pi()
+    }
+    t.pi_data.push_scalar(0x3F)
+    t.pos -= 1
+    t.state = .ProcessingInstructionData
+    Step.Continue
+}

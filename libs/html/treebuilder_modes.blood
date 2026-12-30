@@ -1,0 +1,648 @@
+namespace html
+
+fn is_html_ws_cp(cp: u32) -> bool {
+    cp == 0x09 || cp == 0x0A || cp == 0x0C || cp == 0x0D || cp == 0x20
+}
+
+fn all_html_ws(data: str) -> bool {
+    for c in data.chars() {
+        if !is_html_ws_cp(c.to_u64().to_u32()) { return false }
+    }
+    true
+}
+
+fn has_non_ws(data: str) -> bool {
+    for c in data.chars() {
+        let cp = c.to_u64().to_u32()
+        if cp != 0 && !is_html_ws_cp(cp) { return true }
+    }
+    false
+}
+
+fn leading_ws_len(data: str) -> u64 {
+    let n: u64 = 0
+    for c in data.chars() {
+        if is_html_ws_cp(c.to_u64().to_u32()) {
+            n += 1
+        } else {
+            break
+        }
+    }
+    n
+}
+
+fn filter_html_ws(data: str) -> str {
+    let out = ""
+    for c in data.chars() {
+        let cp = c.to_u64().to_u32()
+        if is_html_ws_cp(cp) { let _n = out.push_scalar(cp) }
+    }
+    out
+}
+
+fn strip_nuls(data: str) -> str {
+    let out = ""
+    for c in data.chars() {
+        let cp = c.to_u64().to_u32()
+        if cp != 0 { let _n = out.push_scalar(cp) }
+    }
+    out
+}
+
+fn split_suffix_chars(data: str, skip: u64) -> str {
+    let out = ""
+    let idx: u64 = 0
+    for c in data.chars() {
+        if idx >= skip { let _n = out.push_scalar(c.to_u64().to_u32()) }
+        idx += 1
+    }
+    out
+}
+
+fn split_prefix_chars(data: str, take: u64) -> str {
+    let out = ""
+    let idx: u64 = 0
+    for c in data.chars() {
+        if idx < take {
+            let _n = out.push_scalar(c.to_u64().to_u32())
+            idx += 1
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn token_attr(attrs: Vec<dom.Attr>, name: str) -> Option<str> {
+    for a in attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+fn token_has_attr(attrs: Vec<dom.Attr>, name: str) -> bool {
+    for a in attrs {
+        if a.name == name { return true }
+    }
+    false
+}
+
+fn TreeBuilder.add_missing_attrs(mut tb: TreeBuilder, node: u64, attrs: Vec<dom.Attr>) {
+    for a in attrs {
+        let exists = false
+        for b in tb.doc.nodes[node].attrs {
+            if b.name == a.name { exists = true }
+        }
+        if !exists {
+            tb.doc.nodes[node].attrs.push(dom.Attr { name: a.name.clone(), value: a.value.clone() })
+        }
+    }
+}
+
+fn TreeBuilder.clear_stack_to_table_context(mut tb: TreeBuilder) {
+    while !tb.open_elements.is_empty() {
+        let cur = tb.current_node()
+        let tag = tb.tag_of(cur)
+        if tag == "table" || tag == "template" || tag == "html" { break }
+        let _p = tb.pop_current()
+    }
+}
+
+fn TreeBuilder.clear_stack_to_table_body_context(mut tb: TreeBuilder) {
+    while !tb.open_elements.is_empty() {
+        let cur = tb.current_node()
+        let tag = tb.tag_of(cur)
+        if tag == "tbody" || tag == "tfoot" || tag == "thead" || tag == "template" || tag == "html" { break }
+        let _p = tb.pop_current()
+    }
+}
+
+fn TreeBuilder.clear_stack_to_table_row_context(mut tb: TreeBuilder) {
+    while !tb.open_elements.is_empty() {
+        let cur = tb.current_node()
+        let tag = tb.tag_of(cur)
+        if tag == "tr" || tag == "template" || tag == "html" { break }
+        let _p = tb.pop_current()
+    }
+}
+
+fn TreeBuilder.close_cell(mut tb: TreeBuilder) {
+    tb.generate_implied_end_tags("")
+    while !tb.open_elements.is_empty() {
+        let n = tb.pop_current()
+        let tag = tb.tag_of(n)
+        if tag == "td" || tag == "th" { break }
+    }
+    tb.clear_active_to_marker()
+    tb.mode = .InRow
+}
+
+fn TreeBuilder.process_in_body_with_foster(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    tb.foster_parenting = true
+    let res = tb.handle_in_body(move tok)
+    tb.foster_parenting = false
+    res
+}
+
+fn TreeBuilder.has_template_on_stack(tb: TreeBuilder) -> bool {
+    if tb.fragment && tb.context_ns == NS_HTML && tb.context_tag == "template" { return true }
+    for id in tb.open_elements {
+        if tb.ns_of(id) == NS_HTML && tb.tag_of(id) == "template" { return true }
+    }
+    false
+}
+
+fn quirks_for_doctype(name: Option<str>, public_id: Option<str>, system_id: Option<str>, force_quirks: bool) -> QuirksMode {
+    if force_quirks { return .Quirks }
+    let nm = match name {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    if nm != "html" { return .Quirks }
+    let pub_s = match public_id {
+        .Some(v) => unicode.to_lower_ascii(v),
+        .None => "",
+    }
+    let sys_s = match system_id {
+        .Some(v) => unicode.to_lower_ascii(v),
+        .None => "",
+    }
+    let sys_missing = system_id is .None
+    let sys_empty = !sys_missing && sys_s.is_empty()
+    if pub_s == "-//w3o//dtd w3 html strict 3.0//en//" || pub_s == "-/w3c/dtd html 4.0 transitional/en" || pub_s == "html" {
+        return .Quirks
+    }
+    if sys_s == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd" {
+        return .Quirks
+    }
+    if pub_s.starts_with("+//silmaril//dtd html pro v0r11 19970101//")
+        || pub_s.starts_with("-//as//dtd html 3.0 aswedit + extensions//")
+        || pub_s.starts_with("-//advasoft ltd//dtd html 3.0 aswedit + extensions//")
+        || pub_s.starts_with("-//ietf//dtd html 2.0 level 1//")
+        || pub_s.starts_with("-//ietf//dtd html 2.0 level 2//")
+        || pub_s.starts_with("-//ietf//dtd html 2.0 strict level 1//")
+        || pub_s.starts_with("-//ietf//dtd html 2.0 strict level 2//")
+        || pub_s.starts_with("-//ietf//dtd html 2.0 strict//")
+        || pub_s.starts_with("-//ietf//dtd html 2.0//")
+        || pub_s.starts_with("-//ietf//dtd html 2.1e//")
+        || pub_s.starts_with("-//ietf//dtd html 3.0//")
+        || pub_s.starts_with("-//ietf//dtd html 3.2 final//")
+        || pub_s.starts_with("-//ietf//dtd html 3.2//")
+        || pub_s.starts_with("-//ietf//dtd html 3//")
+        || pub_s.starts_with("-//ietf//dtd html level 0//")
+        || pub_s.starts_with("-//ietf//dtd html level 1//")
+        || pub_s.starts_with("-//ietf//dtd html level 2//")
+        || pub_s.starts_with("-//ietf//dtd html level 3//")
+        || pub_s.starts_with("-//ietf//dtd html strict level 0//")
+        || pub_s.starts_with("-//ietf//dtd html strict level 1//")
+        || pub_s.starts_with("-//ietf//dtd html strict level 2//")
+        || pub_s.starts_with("-//ietf//dtd html strict level 3//")
+        || pub_s.starts_with("-//ietf//dtd html strict//")
+        || pub_s.starts_with("-//ietf//dtd html//")
+        || pub_s.starts_with("-//metrius//dtd metrius presentational//")
+        || pub_s.starts_with("-//microsoft//dtd internet explorer 2.0 html strict//")
+        || pub_s.starts_with("-//microsoft//dtd internet explorer 2.0 html//")
+        || pub_s.starts_with("-//microsoft//dtd internet explorer 2.0 tables//")
+        || pub_s.starts_with("-//microsoft//dtd internet explorer 3.0 html strict//")
+        || pub_s.starts_with("-//microsoft//dtd internet explorer 3.0 html//")
+        || pub_s.starts_with("-//microsoft//dtd internet explorer 3.0 tables//")
+        || pub_s.starts_with("-//netscape comm. corp.//dtd html//")
+        || pub_s.starts_with("-//netscape comm. corp.//dtd strict html//")
+        || pub_s.starts_with("-//o'reilly and associates//dtd html 2.0//")
+        || pub_s.starts_with("-//o'reilly and associates//dtd html extended 1.0//")
+        || pub_s.starts_with("-//o'reilly and associates//dtd html extended relaxed 1.0//")
+        || pub_s.starts_with("-//sq//dtd html 2.0 hotmetal + extensions//")
+        || pub_s.starts_with("-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//")
+        || pub_s.starts_with("-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//")
+        || pub_s.starts_with("-//spyglass//dtd html 2.0 extended//")
+        || pub_s.starts_with("-//sun microsystems corp.//dtd hotjava html//")
+        || pub_s.starts_with("-//sun microsystems corp.//dtd hotjava strict html//")
+        || pub_s.starts_with("-//w3c//dtd html 3 1995-03-24//")
+        || pub_s.starts_with("-//w3c//dtd html 3.2 draft//")
+        || pub_s.starts_with("-//w3c//dtd html 3.2 final//")
+        || pub_s.starts_with("-//w3c//dtd html 3.2//")
+        || pub_s.starts_with("-//w3c//dtd html 3.2s draft//")
+        || pub_s.starts_with("-//w3c//dtd html 4.0 frameset//")
+        || pub_s.starts_with("-//w3c//dtd html 4.0 transitional//")
+        || pub_s.starts_with("-//w3c//dtd html experimental 19960712//")
+        || pub_s.starts_with("-//w3c//dtd html experimental 970421//")
+        || pub_s.starts_with("-//w3c//dtd w3 html//")
+        || pub_s.starts_with("-//w3o//dtd w3 html 3.0//")
+        || pub_s.starts_with("-//webtechs//dtd mozilla html 2.0//")
+        || pub_s.starts_with("-//webtechs//dtd mozilla html//")
+    {
+        return .Quirks
+    }
+    if (sys_missing || sys_empty) && (pub_s.starts_with("-//w3c//dtd html 4.01 frameset//") || pub_s.starts_with("-//w3c//dtd html 4.01 transitional//")) {
+        return .Quirks
+    }
+    if pub_s.starts_with("-//w3c//dtd xhtml 1.0 frameset//") || pub_s.starts_with("-//w3c//dtd xhtml 1.0 transitional//") {
+        return .LimitedQuirks
+    }
+    if !sys_missing && !sys_empty && (pub_s.starts_with("-//w3c//dtd html 4.01 frameset//") || pub_s.starts_with("-//w3c//dtd html 4.01 transitional//")) {
+        return .LimitedQuirks
+    }
+    .NoQuirks
+}
+
+// ---- initial ----
+
+fn TreeBuilder.handle_initial(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .Character { data } => {
+            let n = leading_ws_len(data)
+            if n >= data.len() { return HandleResult.Done }
+            let rest = if n == 0 { data } else { split_suffix_chars(data, n) }
+            tb.quirks = .Quirks
+            tb.mode = .BeforeHtml
+            HandleResult.Reprocess(Token.Character { data: rest })
+        },
+        .Comment { data } => {
+            tb.insert_comment_at(0, data)
+            HandleResult.Done
+        },
+        .Doctype { name, public_id, system_id, force_quirks } => {
+            tb.quirks = quirks_for_doctype(name, public_id, system_id, force_quirks)
+            tb.doctype = Option.Some(Doctype { name: name.clone(), public_id: public_id.clone(), system_id: system_id.clone(), force_quirks })
+            tb.saw_doctype = true
+            tb.mode = .BeforeHtml
+            HandleResult.Done
+        },
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .NeedMore => HandleResult.Done,
+        .Eof => {
+            tb.quirks = .Quirks
+            tb.mode = .BeforeHtml
+            HandleResult.Reprocess(Token.Eof)
+        },
+        .StartTag { name, attrs, self_closing } => {
+            tb.quirks = .Quirks
+            tb.mode = .BeforeHtml
+            HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+        },
+        .EndTag { name } => {
+            tb.quirks = .Quirks
+            tb.mode = .BeforeHtml
+            HandleResult.Reprocess(Token.EndTag { name })
+        },
+    }
+}
+
+// ---- before html ----
+
+fn TreeBuilder.handle_before_html(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .Doctype { .. } => HandleResult.Done,
+        .Comment { data } => {
+            tb.insert_comment_at(0, data)
+            HandleResult.Done
+        },
+        .Character { data } => {
+            let n = leading_ws_len(data)
+            if n >= data.len() { return HandleResult.Done }
+            let rest = if n == 0 { data } else { split_suffix_chars(data, n) }
+            let html_id = tb.new_element("html", Vec.new<dom.Attr>(), NS_HTML)
+            tb.insert_at(0, 0, html_id)
+            tb.open_elements.push(html_id)
+            tb.mode = .BeforeHead
+            HandleResult.Reprocess(Token.Character { data: rest })
+        },
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                let html_id = tb.new_element("html", attrs, NS_HTML)
+                tb.insert_at(0, 0, html_id)
+                tb.open_elements.push(html_id)
+                tb.mode = .BeforeHead
+                HandleResult.Done
+            } else {
+                let html_id = tb.new_element("html", Vec.new<dom.Attr>(), NS_HTML)
+                tb.insert_at(0, 0, html_id)
+                tb.open_elements.push(html_id)
+                tb.mode = .BeforeHead
+                HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+        },
+        .EndTag { name } => {
+            if name == "head" || name == "body" || name == "html" || name == "br" {
+                let html_id = tb.new_element("html", Vec.new<dom.Attr>(), NS_HTML)
+                tb.insert_at(0, 0, html_id)
+                tb.open_elements.push(html_id)
+                tb.mode = .BeforeHead
+                HandleResult.Reprocess(Token.EndTag { name })
+            } else {
+                HandleResult.Done
+            }
+        },
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .Eof => {
+            let html_id = tb.new_element("html", Vec.new<dom.Attr>(), NS_HTML)
+            tb.insert_at(0, 0, html_id)
+            tb.open_elements.push(html_id)
+            tb.mode = .BeforeHead
+            HandleResult.Reprocess(Token.Eof)
+        },
+        .NeedMore => HandleResult.Done,
+    }
+}
+
+// ---- before head ----
+
+fn TreeBuilder.handle_before_head(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .Character { data } => {
+            let n = leading_ws_len(data)
+            if n >= data.len() { return HandleResult.Done }
+            let rest = if n == 0 { data } else { split_suffix_chars(data, n) }
+            let head_id = tb.insert_synthetic("head")
+            tb.head_pointer = head_id
+            tb.mode = .InHead
+            HandleResult.Reprocess(Token.Character { data: rest })
+        },
+        .Comment { data } => {
+            tb.insert_comment(data)
+            HandleResult.Done
+        },
+        .Doctype { .. } => HandleResult.Done,
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                tb.handle_in_body(move Token.StartTag { name, attrs, self_closing })
+            } else if name == "head" {
+                let head_id = tb.insert_html_element("head", attrs)
+                tb.head_pointer = head_id
+                tb.mode = .InHead
+                HandleResult.Done
+            } else {
+                let head_id = tb.insert_synthetic("head")
+                tb.head_pointer = head_id
+                tb.mode = .InHead
+                HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+        },
+        .EndTag { name } => {
+            if name == "head" || name == "body" || name == "html" || name == "br" {
+                let head_id = tb.insert_synthetic("head")
+                tb.head_pointer = head_id
+                tb.mode = .InHead
+                HandleResult.Reprocess(Token.EndTag { name })
+            } else {
+                HandleResult.Done
+            }
+        },
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .Eof => {
+            let head_id = tb.insert_synthetic("head")
+            tb.head_pointer = head_id
+            tb.mode = .InHead
+            HandleResult.Reprocess(Token.Eof)
+        },
+        .NeedMore => HandleResult.Done,
+    }
+}
+
+// ---- in head ----
+
+fn TreeBuilder.handle_in_head(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .Character { data } => {
+            if all_html_ws(data) {
+                tb.insert_text(data)
+                HandleResult.Done
+            } else {
+                let n = leading_ws_len(data)
+                if n > 0 {
+                    let ws = split_prefix_chars(data, n)
+                    tb.insert_text(ws)
+                    let rest = split_suffix_chars(data, n)
+                    let _p = tb.pop_current()
+                    tb.mode = .AfterHead
+                    return HandleResult.Reprocess(Token.Character { data: rest })
+                }
+                let _p = tb.pop_current()
+                tb.mode = .AfterHead
+                HandleResult.Reprocess(Token.Character { data })
+            }
+        },
+        .Comment { data } => {
+            tb.insert_comment(data)
+            HandleResult.Done
+        },
+        .Doctype { .. } => HandleResult.Done,
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                tb.handle_in_body(move Token.StartTag { name, attrs, self_closing })
+            } else if name == "base" || name == "basefont" || name == "bgsound" || name == "link" {
+                let _id = tb.insert_html_element(name, attrs)
+                let _p = tb.pop_current()
+                tb.acknowledge_self_closing(self_closing)
+                HandleResult.Done
+            } else if name == "meta" {
+                let _id = tb.insert_html_element(name, attrs)
+                let _p = tb.pop_current()
+                tb.acknowledge_self_closing(self_closing)
+                HandleResult.Done
+            } else if name == "title" {
+                let _id = tb.generic_rcdata("title", attrs)
+                HandleResult.Done
+            } else if name == "noscript" {
+                if tb.scripting {
+                    let _id = tb.generic_rawtext("noscript", attrs, .Rawtext)
+                } else {
+                    let _id = tb.insert_html_element("noscript", attrs)
+                    tb.mode = .InHeadNoscript
+                }
+                HandleResult.Done
+            } else if name == "noframes" || name == "style" {
+                let _id = tb.generic_rawtext(name, attrs, .Rawtext)
+                HandleResult.Done
+            } else if name == "script" {
+                let _id = tb.insert_html_element("script", attrs)
+                tb.tz.set_state(.ScriptData)
+                tb.original_mode = tb.mode
+                tb.mode = .Text
+                HandleResult.Done
+            } else if name == "template" {
+                let _id = tb.insert_html_element("template", attrs)
+                tb.push_marker()
+                tb.frameset_ok = false
+                tb.mode = .InTemplate
+                tb.template_modes.push(.InTemplate)
+                HandleResult.Done
+            } else if name == "head" {
+                HandleResult.Done
+            } else {
+                let _p = tb.pop_current()
+                tb.mode = .AfterHead
+                HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+        },
+        .EndTag { name } => {
+            if name == "head" {
+                let _p = tb.pop_current()
+                tb.mode = .AfterHead
+                HandleResult.Done
+            } else if name == "template" {
+                if !tb.has_template_on_stack() {
+                    return HandleResult.Done
+                }
+                tb.generate_implied_end_tags_thoroughly()
+                tb.pop_until_tag("template")
+                tb.clear_active_to_marker()
+                let _m = tb.template_modes.pop() ?? .InTemplate
+                tb.reset_insertion_mode()
+                HandleResult.Done
+            } else if name == "body" || name == "html" || name == "br" {
+                let _p = tb.pop_current()
+                tb.mode = .AfterHead
+                HandleResult.Reprocess(Token.EndTag { name })
+            } else {
+                HandleResult.Done
+            }
+        },
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .Eof => {
+            let _p = tb.pop_current()
+            tb.mode = .AfterHead
+            HandleResult.Reprocess(Token.Eof)
+        },
+        .NeedMore => HandleResult.Done,
+    }
+}
+
+fn TreeBuilder.handle_in_head_noscript(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .Doctype { .. } => HandleResult.Done,
+        .Comment { data } => {
+            tb.handle_in_head(move Token.Comment { data })
+        },
+        .Character { data } => {
+            if all_html_ws(data) {
+                tb.handle_in_head(move Token.Character { data })
+            } else {
+                let _p = tb.pop_current()
+                tb.mode = .InHead
+                HandleResult.Reprocess(Token.Character { data })
+            }
+        },
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                tb.handle_in_body(move Token.StartTag { name, attrs, self_closing })
+            } else if name == "basefont" || name == "bgsound" || name == "link" || name == "meta" || name == "noframes" || name == "style" {
+                tb.handle_in_head(move Token.StartTag { name, attrs, self_closing })
+            } else if name == "head" || name == "noscript" {
+                HandleResult.Done
+            } else {
+                let _p = tb.pop_current()
+                tb.mode = .InHead
+                HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+        },
+        .EndTag { name } => {
+            if name == "noscript" {
+                let _p = tb.pop_current()
+                tb.mode = .InHead
+                HandleResult.Done
+            } else if name == "br" {
+                let _p = tb.pop_current()
+                tb.mode = .InHead
+                HandleResult.Reprocess(Token.EndTag { name })
+            } else {
+                HandleResult.Done
+            }
+        },
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .Eof => {
+            let _p = tb.pop_current()
+            tb.mode = .InHead
+            HandleResult.Reprocess(Token.Eof)
+        },
+        .NeedMore => HandleResult.Done,
+    }
+}
+
+// ---- after head ----
+
+fn TreeBuilder.handle_after_head(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .Character { data } => {
+            if all_html_ws(data) {
+                tb.insert_text(data)
+                HandleResult.Done
+            } else {
+                let n = leading_ws_len(data)
+                if n > 0 {
+                    let ws = split_prefix_chars(data, n)
+                    tb.insert_text(ws)
+                    let rest = split_suffix_chars(data, n)
+                    let _b = tb.insert_synthetic("body")
+                    tb.frameset_ok = true
+                    tb.mode = .InBody
+                    return HandleResult.Reprocess(Token.Character { data: rest })
+                }
+                let _b = tb.insert_synthetic("body")
+                tb.frameset_ok = true
+                tb.mode = .InBody
+                HandleResult.Reprocess(Token.Character { data })
+            }
+        },
+        .Comment { data } => {
+            tb.insert_comment(data)
+            HandleResult.Done
+        },
+        .Doctype { .. } => HandleResult.Done,
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                tb.handle_in_body(move Token.StartTag { name, attrs, self_closing })
+            } else if name == "body" {
+                let _b = tb.insert_html_element("body", attrs)
+                tb.frameset_ok = false
+                tb.mode = .InBody
+                HandleResult.Done
+            } else if name == "frameset" {
+                let _f = tb.insert_html_element("frameset", attrs)
+                tb.mode = .InFrameset
+                HandleResult.Done
+            } else if name == "base" || name == "basefont" || name == "bgsound" || name == "link" || name == "meta" || name == "noframes" || name == "script" || name == "style" || name == "template" || name == "title" {
+                let hp = tb.head_pointer
+                if hp != 0 { tb.open_elements.push(hp) }
+                let res = tb.handle_in_head(move Token.StartTag { name, attrs, self_closing })
+                if hp != 0 {
+                    let idx = tb.stack_index_of(hp)
+                    if idx != u64.MAX {
+                        let _r = tb.open_elements.remove(idx) ?? 0
+                    }
+                }
+                match res {
+                    .Done => HandleResult.Done,
+                    .Reprocess(t) => HandleResult.Reprocess(t),
+                }
+            } else if name == "head" {
+                HandleResult.Done
+            } else {
+                let _b = tb.insert_synthetic("body")
+                tb.frameset_ok = true
+                tb.mode = .InBody
+                HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+        },
+        .EndTag { name } => {
+            if name == "template" {
+                tb.handle_in_head(move Token.EndTag { name })
+            } else if name == "body" || name == "html" || name == "br" {
+                let _b = tb.insert_synthetic("body")
+                tb.frameset_ok = true
+                tb.mode = .InBody
+                HandleResult.Reprocess(Token.EndTag { name })
+            } else {
+                HandleResult.Done
+            }
+        },
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .Eof => {
+            let _b = tb.insert_synthetic("body")
+            tb.frameset_ok = true
+            tb.mode = .InBody
+            HandleResult.Reprocess(Token.Eof)
+        },
+        .NeedMore => HandleResult.Done,
+    }
+}

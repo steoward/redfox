@@ -1,0 +1,201 @@
+namespace html
+
+fn is_ascii_alnum_cp(c: u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn is_ascii_digit_cp(c: u32) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn hex_digit_value(c: u32) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i64() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i64() }
+    -1
+}
+
+fn cp_at(t: Tokenizer, idx: u64) -> i64 {
+    if idx < t.input.len() { return t.input[idx].to_i64() }
+    if t.finished { return -2 }
+    -1
+}
+
+fn Tokenizer.cr_append(mut t: Tokenizer, s: str) {
+    if s.is_empty() { return }
+    if t.cr_in_attr {
+        t.current_attr_value.push(s)
+    } else {
+        t.pending.push(s)
+    }
+}
+
+fn Tokenizer.cr_append_cp(mut t: Tokenizer, cp: u32) {
+    if t.cr_in_attr {
+        t.current_attr_value.push_scalar(cp)
+    } else {
+        t.pending.push_scalar(cp)
+    }
+}
+
+fn cps_range_str(t: Tokenizer, from: u64, to: u64) -> str {
+    let s = ""
+    let i = from
+    while i < to {
+        s.push_scalar(t.input[i])
+        i += 1
+    }
+    s
+}
+
+fn numeric_ref_codepoint(v: u64) -> u32 {
+    if v == 0 { return 0xFFFD }
+    if v > 0x10FFFF { return 0xFFFD }
+    if v >= 0xD800 && v <= 0xDFFF { return 0xFFFD }
+    match v {
+        0x80 => 0x20AC,
+        0x82 => 0x201A,
+        0x83 => 0x0192,
+        0x84 => 0x201E,
+        0x85 => 0x2026,
+        0x86 => 0x2020,
+        0x87 => 0x2021,
+        0x88 => 0x02C6,
+        0x89 => 0x2030,
+        0x8A => 0x0160,
+        0x8B => 0x2039,
+        0x8C => 0x0152,
+        0x8E => 0x017D,
+        0x91 => 0x2018,
+        0x92 => 0x2019,
+        0x93 => 0x201C,
+        0x94 => 0x201D,
+        0x95 => 0x2022,
+        0x96 => 0x2013,
+        0x97 => 0x2014,
+        0x98 => 0x02DC,
+        0x99 => 0x2122,
+        0x9A => 0x0161,
+        0x9B => 0x203A,
+        0x9C => 0x0153,
+        0x9E => 0x017E,
+        0x9F => 0x0178,
+        _ => v.to_u32(),
+    }
+}
+
+/// Steps the character reference states starting at `t.pos` (which points at '&').
+/// On `.NeedMore`, no input is consumed so the whole reference is re-parsed once
+/// more input arrives.
+fn Tokenizer.step_character_reference(mut t: Tokenizer) -> Step {
+    let start = t.pos
+    let c = cp_at(t, start + 1)
+    if c == -1 { return Step.NeedMore }
+    if c >= 0 && is_ascii_alnum_cp(c.to_u64().to_u32()) {
+        let idx = start + 1
+        let scan = scan_named(t.input.view_of(), idx, t.input.len())
+        if scan.hit_end && !t.finished { return Step.NeedMore }
+        if scan.found {
+            let after = idx + scan.len
+            let nextc = cp_at(t, after)
+            if nextc == -1 { return Step.NeedMore }
+            if t.cr_in_attr && !scan.semicolon && (nextc == 0x3D || (nextc >= 0 && is_ascii_alnum_cp(nextc.to_u64().to_u32()))) {
+                let literal = cps_range_str(t, start, after)
+                t.cr_append(literal)
+                t.pos = after
+                t.state = t.return_state
+                return Step.Continue
+            }
+            t.cr_append(scan.value)
+            t.pos = after
+            t.state = t.return_state
+            return Step.Continue
+        }
+        t.cr_append("&")
+        let j = idx
+        loop {
+            let cj = cp_at(t, j)
+            if cj == -1 { return Step.NeedMore }
+            if cj >= 0 && is_ascii_alnum_cp(cj.to_u64().to_u32()) {
+                t.cr_append_cp(cj.to_u64().to_u32())
+                j += 1
+            } else {
+                break
+            }
+        }
+        t.pos = j
+        t.state = t.return_state
+        return Step.Continue
+    }
+    if c == 0x23 {
+        let c2 = cp_at(t, start + 2)
+        if c2 == -1 { return Step.NeedMore }
+        if c2 == 0x78 || c2 == 0x58 {
+            let idx = start + 3
+            let digits: u64 = 0
+            let val: u64 = 0
+            let cur = idx
+            loop {
+                let cd = cp_at(t, cur)
+                if cd == -1 { return Step.NeedMore }
+                if cd < 0 { break }
+                let d = hex_digit_value(cd.to_u64().to_u32())
+                if d < 0 { break }
+                val = val * 16 + d.to_u64()
+                if val > 0x10FFFF { val = 0x110000 }
+                digits += 1
+                cur += 1
+            }
+            if digits == 0 {
+                let prefix = cps_range_str(t, start, start + 3)
+                t.cr_append(prefix)
+                t.pos = start + 3
+                t.state = t.return_state
+                return Step.Continue
+            }
+            let after = cur
+            let sep = cp_at(t, after)
+            if sep == -1 { return Step.NeedMore }
+            if sep == 0x3B {
+                t.pos = after + 1
+            } else {
+                t.pos = after
+            }
+            t.cr_append_cp(numeric_ref_codepoint(val))
+            t.state = t.return_state
+            return Step.Continue
+        }
+        if c2 >= 0 && is_ascii_digit_cp(c2.to_u64().to_u32()) {
+            let idx = start + 2
+            let val: u64 = 0
+            let cur = idx
+            loop {
+                let cd = cp_at(t, cur)
+                if cd == -1 { return Step.NeedMore }
+                if cd < 0 { break }
+                if !is_ascii_digit_cp(cd.to_u64().to_u32()) { break }
+                val = val * 10 + (cd.to_u64() - 48)
+                if val > 0x10FFFF { val = 0x110000 }
+                cur += 1
+            }
+            let sep = cp_at(t, cur)
+            if sep == -1 { return Step.NeedMore }
+            if sep == 0x3B {
+                t.pos = cur + 1
+            } else {
+                t.pos = cur
+            }
+            t.cr_append_cp(numeric_ref_codepoint(val))
+            t.state = t.return_state
+            return Step.Continue
+        }
+        t.cr_append("&#")
+        t.pos = start + 2
+        t.state = t.return_state
+        return Step.Continue
+    }
+    t.cr_append("&")
+    t.pos = start + 1
+    t.state = t.return_state
+    Step.Continue
+}

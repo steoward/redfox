@@ -1,0 +1,742 @@
+namespace html
+
+fn t_indent(depth: u64) -> str {
+    let s = "| "
+    let i: u64 = 0
+    while i < depth * 2 {
+        s.push(" ")
+        i += 1
+    }
+    s
+}
+
+fn t_push_line(mut out: str, line: str) {
+    if !out.is_empty() { out.push("\n") }
+    out.push(line)
+}
+
+fn t_attr_display(elem_ns: u8, name: str) -> str {
+    if elem_ns == NS_HTML { return name.clone() }
+    if name == "xlink:actuate" || name == "xlink:arcrole" || name == "xlink:href" || name == "xlink:role" || name == "xlink:show" || name == "xlink:title" || name == "xlink:type" {
+        let s = "xlink "
+        s.push(name[6..name.len()].clone())
+        return s
+    }
+    if name == "xml:lang" || name == "xml:space" {
+        let s = "xml "
+        s.push(name[4..name.len()].clone())
+        return s
+    }
+    if name == "xmlns:xlink" {
+        let s = "xmlns "
+        s.push(name[6..name.len()].clone())
+        return s
+    }
+    name.clone()
+}
+
+fn t_ns_of(ns: Vec<u8>, id: u64) -> u8 {
+    if id < ns.len() { ns[id] } else { NS_HTML }
+}
+
+fn t_ser_node(doc: dom.Document, ns: Vec<u8>, id: u64, depth: u64, mut out: str) {
+    match doc.nodes[id].kind {
+        .Element { tag } => {
+            let n = t_ns_of(ns, id)
+            let line = t_indent(depth)
+            line.push("<")
+            if n == NS_SVG {
+                line.push("svg ")
+            } else if n == NS_MATHML {
+                line.push("math ")
+            }
+            line.push(tag)
+            line.push(">")
+            t_push_line(mut out, line)
+            let attrs = Vec.new<dom.Attr>()
+            for a in doc.nodes[id].attrs {
+                attrs.push(dom.Attr { name: a.name.clone(), value: a.value.clone() })
+            }
+            let ai: u64 = 0
+            while ai < attrs.len() {
+                let aj = ai + 1
+                while aj < attrs.len() {
+                    let ka = t_attr_display(n, attrs[ai].name.clone())
+                    let kb = t_attr_display(n, attrs[aj].name.clone())
+                    if kb < ka { attrs.swap(ai, aj) }
+                    aj += 1
+                }
+                ai += 1
+            }
+            for a in attrs {
+                let al = t_indent(depth + 1)
+                al.push(t_attr_display(n, a.name))
+                al.push("=\"")
+                al.push(a.value)
+                al.push("\"")
+                t_push_line(mut out, al)
+            }
+            if n == NS_HTML && tag == "template" {
+                let cl = t_indent(depth + 1)
+                cl.push("content")
+                t_push_line(mut out, cl)
+                for c in doc.nodes[id].children {
+                    t_ser_node(doc, ns, c, depth + 2, mut out)
+                }
+            } else {
+                for c in doc.nodes[id].children {
+                    t_ser_node(doc, ns, c, depth + 1, mut out)
+                }
+            }
+        },
+        .Text { data } => {
+            let line = t_indent(depth)
+            line.push("\"")
+            line.push(data)
+            line.push("\"")
+            t_push_line(mut out, line)
+        },
+        .Comment { data } => {
+            let line = t_indent(depth)
+            line.push("<!-- ")
+            line.push(data)
+            line.push(" -->")
+            t_push_line(mut out, line)
+        },
+        .Document => {
+            for c in doc.nodes[id].children {
+                t_ser_node(doc, ns, c, depth, mut out)
+            }
+        },
+    }
+}
+
+fn t_doctype_line(dt: Option<Doctype>) -> str {
+    match dt {
+        .None => "",
+        .Some(d) => {
+            let s = "<!DOCTYPE "
+            match d.name {
+                .Some(n) => s.push(n),
+                .None => {},
+            }
+            let pub_id = match d.public_id {
+                .Some(v) => v,
+                .None => "",
+            }
+            let sys_id = match d.system_id {
+                .Some(v) => v,
+                .None => "",
+            }
+            if !pub_id.is_empty() || !sys_id.is_empty() {
+                s.push(" \"")
+                s.push(pub_id)
+                s.push("\" \"")
+                s.push(sys_id)
+                s.push("\"")
+            }
+            s.push(">")
+            s
+        },
+    }
+}
+
+fn t_serialize(res: ParseResult, fragment: bool) -> str {
+    let out = ""
+    if fragment {
+        for root in res.document.nodes[0].children {
+            for c in res.document.nodes[root].children {
+                t_ser_node(res.document, res.namespaces, c, 0, mut out)
+            }
+        }
+    } else {
+        let dl = t_doctype_line(res.doctype)
+        if !dl.is_empty() {
+            let dline = t_indent(0)
+            dline.push(dl)
+            t_push_line(mut out, dline)
+        }
+        for c in res.document.nodes[0].children {
+            t_ser_node(res.document, res.namespaces, c, 0, mut out)
+        }
+    }
+    out
+}
+
+fn t_check_file(path: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let lines = text.lines()
+    let i: u64 = 0
+    let total: u64 = 0
+    let failed: u64 = 0
+    let shown: u64 = 0
+    while i < lines.len() {
+        if lines[i].is_empty() {
+            i += 1
+            continue
+        }
+        let desc = ""
+        if lines[i] == "#description" {
+            i += 1
+            let first_desc = true
+            while i < lines.len() && lines[i] != "#data" {
+                if !first_desc { desc.push(" ") }
+                desc.push(lines[i].clone())
+                first_desc = false
+                i += 1
+            }
+        }
+        if i >= lines.len() || lines[i] != "#data" {
+            i += 1
+            continue
+        }
+        i += 1
+        let data = ""
+        let first_data = true
+        while i < lines.len() && lines[i] != "#errors" {
+            if !first_data { data.push("\n") }
+            data.push(lines[i].clone())
+            first_data = false
+            i += 1
+        }
+        if i < lines.len() && lines[i] == "#errors" { i += 1 }
+        let frag: Option<str> = Option.None
+        let script: Option<bool> = Option.None
+        let want = ""
+        let got_doc = false
+        while i < lines.len() {
+            let l = lines[i].clone()
+            if l == "#new-errors" {
+                i += 1
+                while i < lines.len() && !lines[i].starts_with("#") && !lines[i].is_empty() {
+                    i += 1
+                }
+            } else if l == "#document-fragment" {
+                i += 1
+                if i < lines.len() {
+                    frag = Option.Some(lines[i].clone())
+                    i += 1
+                }
+            } else if l == "#script-on" {
+                script = Option.Some(true)
+                i += 1
+            } else if l == "#script-off" {
+                script = Option.Some(false)
+                i += 1
+            } else if l == "#document" {
+                i += 1
+                let want_lines = Vec.new<str>()
+                while i < lines.len() && !lines[i].starts_with("#") {
+                    want_lines.push(lines[i].clone())
+                    i += 1
+                }
+                while !want_lines.is_empty() && want_lines[want_lines.len() - 1].is_empty() {
+                    let _r = want_lines.pop() ?? ""
+                }
+                let first_want = true
+                for wl in want_lines {
+                    if !first_want { want.push("\n") }
+                    want.push(wl)
+                    first_want = false
+                }
+                got_doc = true
+                break
+            } else if l.is_empty() {
+                i += 1
+                break
+            } else {
+                i += 1
+            }
+        }
+        if !got_doc { continue }
+        if want.contains("<?") { continue }
+        total += 1
+        let opts = ParseOptions.new()
+        if script is .Some(true) { opts.scripting = true }
+        let is_frag = frag is .Some(_)
+        let res = if frag is .Some(ctx) {
+            parse_fragment_result(ctx, data, opts)
+        } else {
+            parse_document(data, opts)
+        }
+        let got = t_serialize(res, is_frag)
+        if got != want {
+            failed += 1
+            if shown < 10 {
+                shown += 1
+                std.sys.Stdio.eprintln("TREE MISMATCH $path #$total ${desc}\n--- data ---\n${data}\n--- want ---\n${want}\n--- got ---\n${got}\n") 
+            }
+        }
+    }
+    (total, failed)
+}
+
+fn t_fixture(rel: str) -> str needs { std.sys.Fs } {
+    let a = "libs/html/fixtures/tree-construction/$rel"
+    if (std.sys.Fs.exists(a) ?? false) { return a }
+    "fixtures/tree-construction/$rel"
+}
+
+test "html5lib tree: adoption01" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("adoption01.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: adoption02" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("adoption02.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: blocks" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("blocks.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: comments01" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("comments01.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: doctype01" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("doctype01.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: domjs-unsafe" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("domjs-unsafe.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: entities01" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("entities01.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: entities02" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("entities02.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: foreign-fragment" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("foreign-fragment.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: html5test-com" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("html5test-com.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: inbody01" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("inbody01.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: isindex" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("isindex.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: main-element" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("main-element.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: math" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("math.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: menuitem-element" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("menuitem-element.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: namespace-sensitivity" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("namespace-sensitivity.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: noscript01" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("noscript01.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: pending-spec-changes-plain-text-unsafe" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("pending-spec-changes-plain-text-unsafe.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: pending-spec-changes" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("pending-spec-changes.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: plain-text-unsafe" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("plain-text-unsafe.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: processing-instructions" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("processing-instructions.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: quirks01" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("quirks01.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: ruby" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("ruby.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: scriptdata01" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("scriptdata01.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: search-element" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("search-element.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: svg" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("svg.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tables01" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tables01.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: template" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("template.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests1" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests1.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests10" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests10.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests11" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests11.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests12" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests12.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests14" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests14.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests15" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests15.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests16" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests16.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests17" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests17.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests18" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests18.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests19" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests19.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests2" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests2.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests20" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests20.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests21" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests21.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests22" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests22.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests23" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests23.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests24" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests24.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests25" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests25.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests26" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests26.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests3" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests3.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests4" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests4.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests5" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests5.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests6" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests6.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests7" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests7.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests8" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests8.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests9" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests9.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tests_innerHTML_1" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tests_innerHTML_1.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: tricky01" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("tricky01.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: void-in-phrasing" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("void-in-phrasing.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: webkit01" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("webkit01.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}
+
+test "html5lib tree: webkit02" {
+    provide { std.sys.Host } {
+        let (total, failed) = t_check_file(t_fixture("webkit02.dat"))?
+        assert total > 0
+        assert failed == 0
+    }
+}

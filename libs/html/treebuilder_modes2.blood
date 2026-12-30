@@ -1,0 +1,527 @@
+namespace html
+
+fn is_block_start_tag(tag: str) -> bool {
+    match tag {
+        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" | "search" | "section" | "summary" | "ul" => true,
+        _ => false,
+    }
+}
+
+fn is_heading_tag(tag: str) -> bool {
+    match tag {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => true,
+        _ => false,
+    }
+}
+
+fn is_block_end_tag(tag: str) -> bool {
+    match tag {
+        "address" | "article" | "aside" | "blockquote" | "button" | "center" | "details" | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "listing" | "main" | "menu" | "nav" | "ol" | "pre" | "search" | "section" | "select" | "summary" | "ul" => true,
+        _ => false,
+    }
+}
+
+fn TreeBuilder.in_scope_node(tb: TreeBuilder, node: u64) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        let id = tb.open_elements[i]
+        if id == node { return true }
+        if tb.scope_boundary(id, .Default) { return false }
+    }
+    false
+}
+
+fn TreeBuilder.handle_in_body(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .Character { data } => {
+            let clean = strip_nuls(data)
+            if clean.is_empty() { return HandleResult.Done }
+            tb.reconstruct_active_formatting()
+            let non_ws = has_non_ws(clean)
+            tb.insert_text(clean)
+            if non_ws { tb.frameset_ok = false }
+            HandleResult.Done
+        },
+        .Comment { data } => {
+            tb.insert_comment(data)
+            HandleResult.Done
+        },
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .Doctype { .. } => HandleResult.Done,
+        .NeedMore => HandleResult.Done,
+        .Eof => {
+            if !tb.template_modes.is_empty() {
+                tb.handle_in_template(move Token.Eof)
+            } else {
+                tb.done = true
+                HandleResult.Done
+            }
+        },
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                if !tb.has_template_on_stack() && !tb.open_elements.is_empty() {
+                    let html_id = tb.open_elements[0]
+                    tb.add_missing_attrs(html_id, attrs)
+                }
+                return HandleResult.Done
+            }
+            if name == "base" || name == "basefont" || name == "bgsound" || name == "link" || name == "meta" || name == "noframes" || name == "script" || name == "style" || name == "template" || name == "title" {
+                return tb.handle_in_head(move Token.StartTag { name, attrs, self_closing })
+            }
+            if name == "body" {
+                if tb.open_elements.len() == 1 || tb.tag_of(tb.open_elements[1]) != "body" || tb.has_template_on_stack() {
+                    return HandleResult.Done
+                }
+                tb.frameset_ok = false
+                let body_id = tb.open_elements[1]
+                tb.add_missing_attrs(body_id, attrs)
+                return HandleResult.Done
+            }
+            if name == "frameset" {
+                if tb.open_elements.len() == 1 || tb.tag_of(tb.open_elements[1]) != "body" {
+                    return HandleResult.Done
+                }
+                if !tb.frameset_ok { return HandleResult.Done }
+                let body_id = tb.open_elements[1]
+                tb.detach(body_id)
+                let root = tb.open_elements[0]
+                while tb.current_node() != root {
+                    let _p = tb.pop_current()
+                }
+                let _f = tb.insert_html_element("frameset", attrs)
+                tb.mode = .InFrameset
+                return HandleResult.Done
+            }
+            if is_block_start_tag(name) {
+                if tb.in_button_scope("p") { tb.close_p_element() }
+                let _id = tb.insert_html_element(name, attrs)
+                return HandleResult.Done
+            }
+            if is_heading_tag(name) {
+                if tb.in_button_scope("p") { tb.close_p_element() }
+                let cur = tb.current_node()
+                if cur != 0 && tb.ns_of(cur) == NS_HTML && is_heading_tag(tb.tag_of(cur)) {
+                    let _p = tb.pop_current()
+                }
+                let _id = tb.insert_html_element(name, attrs)
+                return HandleResult.Done
+            }
+            if name == "pre" || name == "listing" {
+                if tb.in_button_scope("p") { tb.close_p_element() }
+                let _id = tb.insert_html_element(name, attrs)
+                tb.ignore_next_lf = true
+                tb.frameset_ok = false
+                return HandleResult.Done
+            }
+            if name == "form" {
+                if tb.form_pointer != 0 && !tb.has_template_on_stack() {
+                    return HandleResult.Done
+                }
+                if tb.in_button_scope("p") { tb.close_p_element() }
+                let id = tb.insert_html_element("form", attrs)
+                if !tb.has_template_on_stack() {
+                    tb.form_pointer = id
+                }
+                return HandleResult.Done
+            }
+            if name == "li" {
+                tb.frameset_ok = false
+                let idx = tb.open_elements.len()
+                while idx > 0 {
+                    idx -= 1
+                    let node = tb.open_elements[idx]
+                    let tag = tb.tag_of(node)
+                    if tb.ns_of(node) == NS_HTML && tag == "li" {
+                        tb.generate_implied_end_tags("li")
+                        tb.pop_until_tag("li")
+                        break
+                    }
+                    if tb.is_special_node(node) && !(tag == "address" || tag == "div" || tag == "p") {
+                        break
+                    }
+                }
+                if tb.in_button_scope("p") { tb.close_p_element() }
+                let _id = tb.insert_html_element("li", attrs)
+                return HandleResult.Done
+            }
+            if name == "dd" || name == "dt" {
+                tb.frameset_ok = false
+                let idx = tb.open_elements.len()
+                while idx > 0 {
+                    idx -= 1
+                    let node = tb.open_elements[idx]
+                    let tag = tb.tag_of(node)
+                    if tb.ns_of(node) == NS_HTML && tag == "dd" {
+                        tb.generate_implied_end_tags("dd")
+                        tb.pop_until_tag("dd")
+                        break
+                    }
+                    if tb.ns_of(node) == NS_HTML && tag == "dt" {
+                        tb.generate_implied_end_tags("dt")
+                        tb.pop_until_tag("dt")
+                        break
+                    }
+                    if tb.is_special_node(node) && !(tag == "address" || tag == "div" || tag == "p") {
+                        break
+                    }
+                }
+                if tb.in_button_scope("p") { tb.close_p_element() }
+                let _id = tb.insert_html_element(name, attrs)
+                return HandleResult.Done
+            }
+            if name == "plaintext" {
+                if tb.in_button_scope("p") { tb.close_p_element() }
+                let _id = tb.insert_html_element("plaintext", attrs)
+                tb.tz.set_state(.Plaintext)
+                return HandleResult.Done
+            }
+            if name == "button" {
+                if tb.in_scope("button") {
+                    tb.generate_implied_end_tags("")
+                    tb.pop_until_tag("button")
+                }
+                tb.reconstruct_active_formatting()
+                let _id = tb.insert_html_element("button", attrs)
+                tb.frameset_ok = false
+                return HandleResult.Done
+            }
+            if name == "a" {
+                let existing = tb.find_active_since_marker("a")
+                if existing != 0 {
+                    tb.adoption_agency("a")
+                    if tb.active_contains(existing) { tb.remove_active(existing) }
+                    let sidx = tb.stack_index_of(existing)
+                    if sidx != u64.MAX {
+                        let _r = tb.open_elements.remove(sidx) ?? 0
+                    }
+                }
+                tb.reconstruct_active_formatting()
+                let id = tb.insert_html_element("a", attrs)
+                tb.push_active_formatting(id)
+                return HandleResult.Done
+            }
+            if name == "b" || name == "big" || name == "code" || name == "em" || name == "font" || name == "i" || name == "s" || name == "small" || name == "strike" || name == "strong" || name == "tt" || name == "u" {
+                tb.reconstruct_active_formatting()
+                let id = tb.insert_html_element(name, attrs)
+                tb.push_active_formatting(id)
+                return HandleResult.Done
+            }
+            if name == "nobr" {
+                tb.reconstruct_active_formatting()
+                if tb.in_scope("nobr") {
+                    tb.adoption_agency("nobr")
+                    tb.reconstruct_active_formatting()
+                }
+                let id = tb.insert_html_element("nobr", attrs)
+                tb.push_active_formatting(id)
+                return HandleResult.Done
+            }
+            if name == "applet" || name == "marquee" || name == "object" {
+                tb.reconstruct_active_formatting()
+                let _id = tb.insert_html_element(name, attrs)
+                tb.push_marker()
+                tb.frameset_ok = false
+                return HandleResult.Done
+            }
+            if name == "table" {
+                if tb.quirks != .Quirks && tb.in_button_scope("p") { tb.close_p_element() }
+                let _id = tb.insert_html_element("table", attrs)
+                tb.frameset_ok = false
+                tb.mode = .InTable
+                return HandleResult.Done
+            }
+            if name == "area" || name == "br" || name == "embed" || name == "img" || name == "keygen" || name == "wbr" {
+                tb.reconstruct_active_formatting()
+                let _id = tb.insert_html_element(name, attrs)
+                let _p = tb.pop_current()
+                tb.acknowledge_self_closing(self_closing)
+                tb.frameset_ok = false
+                return HandleResult.Done
+            }
+            if name == "input" {
+                if tb.fragment && tb.context_tag == "select" {
+                    return HandleResult.Done
+                }
+                if tb.in_scope("select") {
+                    tb.pop_until_tag("select")
+                }
+                let is_hidden = match token_attr(attrs, "type") {
+                    .Some(v) => unicode.to_lower_ascii(v) == "hidden",
+                    .None => false,
+                }
+                tb.reconstruct_active_formatting()
+                let _id = tb.insert_html_element("input", attrs)
+                let _p = tb.pop_current()
+                tb.acknowledge_self_closing(self_closing)
+                if !is_hidden { tb.frameset_ok = false }
+                return HandleResult.Done
+            }
+            if name == "param" || name == "source" || name == "track" {
+                let _id = tb.insert_html_element(name, attrs)
+                let _p = tb.pop_current()
+                tb.acknowledge_self_closing(self_closing)
+                return HandleResult.Done
+            }
+            if name == "hr" {
+                if tb.in_button_scope("p") { tb.close_p_element() }
+                if tb.in_scope("select") {
+                    tb.generate_implied_end_tags("")
+                }
+                let _id = tb.insert_html_element("hr", attrs)
+                let _p = tb.pop_current()
+                tb.acknowledge_self_closing(self_closing)
+                tb.frameset_ok = false
+                return HandleResult.Done
+            }
+            if name == "image" {
+                let new_name = "img"
+                return HandleResult.Reprocess(Token.StartTag { name: new_name, attrs, self_closing })
+            }
+            if name == "textarea" {
+                let _id = tb.insert_html_element("textarea", attrs)
+                tb.ignore_next_lf = true
+                tb.tz.set_state(.Rcdata)
+                tb.original_mode = tb.mode
+                tb.frameset_ok = false
+                tb.mode = .Text
+                return HandleResult.Done
+            }
+            if name == "xmp" {
+                if tb.in_button_scope("p") { tb.close_p_element() }
+                tb.reconstruct_active_formatting()
+                tb.frameset_ok = false
+                let _id = tb.generic_rawtext("xmp", attrs, .Rawtext)
+                return HandleResult.Done
+            }
+            if name == "iframe" {
+                tb.frameset_ok = false
+                let _id = tb.generic_rawtext("iframe", attrs, .Rawtext)
+                return HandleResult.Done
+            }
+            if name == "noembed" {
+                let _id = tb.generic_rawtext("noembed", attrs, .Rawtext)
+                return HandleResult.Done
+            }
+            if name == "noscript" && tb.scripting {
+                let _id = tb.generic_rawtext("noscript", attrs, .Rawtext)
+                return HandleResult.Done
+            }
+            if name == "select" {
+                if tb.fragment && tb.context_tag == "select" {
+                    return HandleResult.Done
+                }
+                if tb.in_scope("select") {
+                    tb.pop_until_tag("select")
+                } else {
+                    tb.reconstruct_active_formatting()
+                    let _id = tb.insert_html_element("select", attrs)
+                    tb.frameset_ok = false
+                }
+                return HandleResult.Done
+            }
+            if name == "option" {
+                if tb.in_scope("select") {
+                    tb.generate_implied_end_tags("optgroup")
+                } else {
+                    let cur = tb.current_node()
+                    if cur != 0 && tb.ns_of(cur) == NS_HTML && tb.tag_of(cur) == "option" {
+                        let _p = tb.pop_current()
+                    }
+                }
+                tb.reconstruct_active_formatting()
+                let _id = tb.insert_html_element("option", attrs)
+                return HandleResult.Done
+            }
+            if name == "optgroup" {
+                if tb.in_scope("select") {
+                    tb.generate_implied_end_tags("")
+                } else {
+                    let cur = tb.current_node()
+                    if cur != 0 && tb.ns_of(cur) == NS_HTML && tb.tag_of(cur) == "option" {
+                        let _p = tb.pop_current()
+                    }
+                }
+                tb.reconstruct_active_formatting()
+                let _id = tb.insert_html_element("optgroup", attrs)
+                return HandleResult.Done
+            }
+            if name == "rb" || name == "rtc" {
+                if tb.in_scope("ruby") {
+                    tb.generate_implied_end_tags("")
+                }
+                let _id = tb.insert_html_element(name, attrs)
+                return HandleResult.Done
+            }
+            if name == "rp" || name == "rt" {
+                if tb.in_scope("ruby") {
+                    tb.generate_implied_end_tags("rtc")
+                }
+                let _id = tb.insert_html_element(name, attrs)
+                return HandleResult.Done
+            }
+            if name == "math" {
+                tb.reconstruct_active_formatting()
+                let adj = adjust_mathml_attributes(attrs)
+                let adj2 = adjust_foreign_attributes(adj)
+                let _id = tb.insert_foreign_element("math", adj2, NS_MATHML)
+                if self_closing {
+                    let _p = tb.pop_current()
+                    tb.acknowledge_self_closing(true)
+                }
+                return HandleResult.Done
+            }
+            if name == "svg" {
+                tb.reconstruct_active_formatting()
+                let adj = adjust_svg_attributes(attrs)
+                let adj2 = adjust_foreign_attributes(adj)
+                let _id = tb.insert_foreign_element("svg", adj2, NS_SVG)
+                if self_closing {
+                    let _p = tb.pop_current()
+                    tb.acknowledge_self_closing(true)
+                }
+                return HandleResult.Done
+            }
+            if name == "caption" || name == "col" || name == "colgroup" || name == "frame" || name == "head" || name == "tbody" || name == "td" || name == "tfoot" || name == "th" || name == "thead" || name == "tr" {
+                return HandleResult.Done
+            }
+            tb.reconstruct_active_formatting()
+            let _id = tb.insert_html_element(name, attrs)
+            HandleResult.Done
+        },
+        .EndTag { name } => {
+            if name == "template" {
+                return tb.handle_in_head(move Token.EndTag { name })
+            }
+            if name == "body" {
+                if !tb.in_scope("body") { return HandleResult.Done }
+                tb.mode = .AfterBody
+                return HandleResult.Done
+            }
+            if name == "html" {
+                if !tb.in_scope("body") { return HandleResult.Done }
+                tb.mode = .AfterBody
+                return HandleResult.Reprocess(Token.EndTag { name })
+            }
+            if is_block_end_tag(name) {
+                if !tb.in_scope(name) { return HandleResult.Done }
+                tb.generate_implied_end_tags("")
+                tb.pop_until_tag(name)
+                return HandleResult.Done
+            }
+            if name == "form" {
+                if !tb.has_template_on_stack() {
+                    let node = tb.form_pointer
+                    tb.form_pointer = 0
+                    if node == 0 || !tb.in_scope_node(node) {
+                        return HandleResult.Done
+                    }
+                    tb.generate_implied_end_tags("")
+                    let idx = tb.stack_index_of(node)
+                    if idx != u64.MAX {
+                        let _r = tb.open_elements.remove(idx) ?? 0
+                    }
+                } else {
+                    if !tb.in_scope("form") { return HandleResult.Done }
+                    tb.generate_implied_end_tags("")
+                    tb.pop_until_tag("form")
+                }
+                return HandleResult.Done
+            }
+            if name == "p" {
+                if !tb.in_button_scope("p") {
+                    let _p = tb.insert_synthetic("p")
+                }
+                tb.close_p_element()
+                return HandleResult.Done
+            }
+            if name == "li" {
+                if !tb.in_list_item_scope("li") { return HandleResult.Done }
+                tb.generate_implied_end_tags("li")
+                tb.pop_until_tag("li")
+                return HandleResult.Done
+            }
+            if name == "dd" || name == "dt" {
+                if !tb.in_scope(name) { return HandleResult.Done }
+                tb.generate_implied_end_tags(name)
+                tb.pop_until_tag(name)
+                return HandleResult.Done
+            }
+            if is_heading_tag(name) {
+                let found = false
+                for h in ["h1", "h2", "h3", "h4", "h5", "h6"] {
+                    if tb.in_scope(h) { found = true }
+                }
+                if !found { return HandleResult.Done }
+                tb.generate_implied_end_tags("")
+                while !tb.open_elements.is_empty() {
+                    let n = tb.pop_current()
+                    if tb.ns_of(n) == NS_HTML && is_heading_tag(tb.tag_of(n)) { break }
+                }
+                return HandleResult.Done
+            }
+            if is_formatting_tag(name) {
+                tb.adoption_agency(name)
+                return HandleResult.Done
+            }
+            if name == "applet" || name == "marquee" || name == "object" {
+                if !tb.in_scope(name) { return HandleResult.Done }
+                tb.generate_implied_end_tags("")
+                tb.pop_until_tag(name)
+                tb.clear_active_to_marker()
+                return HandleResult.Done
+            }
+            if name == "br" {
+                tb.reconstruct_active_formatting()
+                let _id = tb.insert_html_element("br", Vec.new<dom.Attr>())
+                let _p = tb.pop_current()
+                tb.frameset_ok = false
+                return HandleResult.Done
+            }
+            tb.any_other_end_tag(name)
+            HandleResult.Done
+        },
+    }
+}
+
+fn TreeBuilder.handle_text(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    match tok {
+        .Character { data } => {
+            tb.insert_text(data)
+            HandleResult.Done
+        },
+        .Eof => {
+            let cur = tb.current_node()
+            if cur != 0 && tb.tag_of(cur) == "script" {
+                // Mark script as already started (no DOM representation).
+            }
+            let _p = tb.pop_current()
+            tb.mode = tb.original_mode
+            HandleResult.Reprocess(Token.Eof)
+        },
+        .EndTag { name } => {
+            let cur = tb.current_node()
+            let _p = tb.pop_current()
+            tb.mode = tb.original_mode
+            if name == "script" && tb.scripting {
+                if cur != 0 {
+                    tb.scripts.push(cur)
+                    tb.pending_script = Option.Some(cur)
+                    tb.paused = true
+                }
+            }
+            HandleResult.Done
+        },
+        .Comment { .. } => HandleResult.Done,
+        .Doctype { .. } => HandleResult.Done,
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .NeedMore => HandleResult.Done,
+        .StartTag { name, attrs, self_closing } => {
+            // Text mode ignores start tags.
+            let _ = name
+            let _ = attrs
+            let _ = self_closing
+            HandleResult.Done
+        },
+    }
+}

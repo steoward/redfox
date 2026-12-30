@@ -1,0 +1,276 @@
+namespace html
+
+fn adjust_mathml_attributes(attrs: Vec<dom.Attr>) -> Vec<dom.Attr> {
+    let out = Vec.new<dom.Attr>()
+    for a in attrs {
+        let nm = if a.name == "definitionurl" { "definitionURL" } else { a.name }
+        out.push(dom.Attr { name: nm.clone(), value: a.value.clone() })
+    }
+    out
+}
+
+fn svg_attr_name(name: str) -> str {
+    match name {
+        "attributename" => "attributeName",
+        "attributetype" => "attributeType",
+        "basefrequency" => "baseFrequency",
+        "baseprofile" => "baseProfile",
+        "calcmode" => "calcMode",
+        "clippathunits" => "clipPathUnits",
+        "diffuseconstant" => "diffuseConstant",
+        "edgemode" => "edgeMode",
+        "filterunits" => "filterUnits",
+        "glyphref" => "glyphRef",
+        "gradienttransform" => "gradientTransform",
+        "gradientunits" => "gradientUnits",
+        "kernelmatrix" => "kernelMatrix",
+        "kernelunitlength" => "kernelUnitLength",
+        "keypoints" => "keyPoints",
+        "keysplines" => "keySplines",
+        "keytimes" => "keyTimes",
+        "lengthadjust" => "lengthAdjust",
+        "limitingconeangle" => "limitingConeAngle",
+        "markerheight" => "markerHeight",
+        "markerunits" => "markerUnits",
+        "markerwidth" => "markerWidth",
+        "maskcontentunits" => "maskContentUnits",
+        "maskunits" => "maskUnits",
+        "numoctaves" => "numOctaves",
+        "pathlength" => "pathLength",
+        "patterncontentunits" => "patternContentUnits",
+        "patterntransform" => "patternTransform",
+        "patternunits" => "patternUnits",
+        "pointsatx" => "pointsAtX",
+        "pointsaty" => "pointsAtY",
+        "pointsatz" => "pointsAtZ",
+        "preservealpha" => "preserveAlpha",
+        "preserveaspectratio" => "preserveAspectRatio",
+        "primitiveunits" => "primitiveUnits",
+        "refx" => "refX",
+        "refy" => "refY",
+        "repeatcount" => "repeatCount",
+        "repeatdur" => "repeatDur",
+        "requiredextensions" => "requiredExtensions",
+        "requiredfeatures" => "requiredFeatures",
+        "specularconstant" => "specularConstant",
+        "specularexponent" => "specularExponent",
+        "spreadmethod" => "spreadMethod",
+        "startoffset" => "startOffset",
+        "stddeviation" => "stdDeviation",
+        "stitchtiles" => "stitchTiles",
+        "surfacescale" => "surfaceScale",
+        "systemlanguage" => "systemLanguage",
+        "tablevalues" => "tableValues",
+        "targetx" => "targetX",
+        "targety" => "targetY",
+        "textlength" => "textLength",
+        "viewbox" => "viewBox",
+        "viewtarget" => "viewTarget",
+        "xchannelselector" => "xChannelSelector",
+        "ychannelselector" => "yChannelSelector",
+        "zoomandpan" => "zoomAndPan",
+        _ => name.clone(),
+    }
+}
+
+fn adjust_svg_attributes(attrs: Vec<dom.Attr>) -> Vec<dom.Attr> {
+    let out = Vec.new<dom.Attr>()
+    for a in attrs {
+        let nm = svg_attr_name(a.name)
+        out.push(dom.Attr { name: nm.clone(), value: a.value.clone() })
+    }
+    out
+}
+
+fn adjust_foreign_attributes(attrs: Vec<dom.Attr>) -> Vec<dom.Attr> {
+    // The DOM arena stores attribute names as plain strings; namespaced attribute
+    // names (xlink:href, xml:lang, xmlns, ...) already use their qualified form.
+    attrs.clone()
+}
+
+fn svg_tag_name(name: str) -> str {
+    match name {
+        "altglyph" => "altGlyph",
+        "altglyphdef" => "altGlyphDef",
+        "altglyphitem" => "altGlyphItem",
+        "animatecolor" => "animateColor",
+        "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite",
+        "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting",
+        "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight",
+        "fedropshadow" => "feDropShadow",
+        "feflood" => "feFlood",
+        "fefunca" => "feFuncA",
+        "fefuncb" => "feFuncB",
+        "fefuncg" => "feFuncG",
+        "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur",
+        "feimage" => "feImage",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        "femorphology" => "feMorphology",
+        "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight",
+        "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight",
+        "fetile" => "feTile",
+        "feturbulence" => "feTurbulence",
+        "foreignobject" => "foreignObject",
+        "glyphref" => "glyphRef",
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "textpath" => "textPath",
+        _ => name.clone(),
+    }
+}
+
+fn is_foreign_breakout_tag(name: str) -> bool {
+    match name {
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl" | "dt" | "em" | "embed" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "hr" | "i" | "img" | "li" | "listing" | "menu" | "meta" | "nobr" | "ol" | "p" | "pre" | "ruby" | "s" | "small" | "span" | "strong" | "strike" | "sub" | "sup" | "table" | "tt" | "u" | "ul" | "var" => true,
+        _ => false,
+    }
+}
+
+fn TreeBuilder.foreign_breakout_target(tb: TreeBuilder) -> u64 {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        let n = tb.open_elements[i]
+        if tb.ns_of(n) == NS_HTML { return n }
+        if tb.is_mathml_text_integration_point(n) { return n }
+        if tb.is_html_integration_point(n) { return n }
+    }
+    0
+}
+
+fn TreeBuilder.handle_foreign(mut tb: TreeBuilder, move tok: Token) -> HandleResult {
+    if tok is .Character {
+        let data = match tok { .Character { data } => data.clone(), _ => "" }
+        let out = ""
+        let non_ws = false
+        for c in data.chars() {
+            let cp = c.to_u64().to_u32()
+            if cp == 0 {
+                let _n = out.push_scalar(0xFFFD)
+            } else {
+                if !is_html_ws_cp(cp) { non_ws = true }
+                let _n = out.push_scalar(cp)
+            }
+        }
+        if !out.is_empty() {
+            tb.reconstruct_active_formatting()
+            tb.insert_text(out)
+        }
+        if non_ws { tb.frameset_ok = false }
+        return HandleResult.Done
+    }
+    match tok {
+        .Character { .. } => HandleResult.Done,
+        .Comment { data } => {
+            tb.insert_comment(data)
+            HandleResult.Done
+        },
+        .ProcessingInstruction { .. } => HandleResult.Done,
+        .Doctype { .. } => HandleResult.Done,
+        .NeedMore => HandleResult.Done,
+        .Eof => HandleResult.Done,
+        .StartTag { name, attrs, self_closing } => {
+            let breakout = is_foreign_breakout_tag(name)
+            if name == "font" {
+                if token_has_attr(attrs, "color") || token_has_attr(attrs, "face") || token_has_attr(attrs, "size") {
+                    breakout = true
+                }
+            }
+            if breakout {
+                let target = tb.foreign_breakout_target()
+                if target == 0 { return HandleResult.Done }
+                while tb.current_node() != target && !tb.open_elements.is_empty() {
+                    let _p = tb.pop_current()
+                }
+                return HandleResult.Reprocess(Token.StartTag { name, attrs, self_closing })
+            }
+            let ns = tb.adjusted_ns()
+            let adj = attrs
+            let tag = name.clone()
+            if ns == NS_MATHML {
+                adj = adjust_mathml_attributes(adj)
+            } else if ns == NS_SVG {
+                tag = svg_tag_name(name)
+                adj = adjust_svg_attributes(adj)
+            }
+            adj = adjust_foreign_attributes(adj)
+            let id = tb.insert_foreign_element(tag, adj, ns)
+            if self_closing {
+                let _p = tb.pop_current()
+                tb.acknowledge_self_closing(true)
+                if name == "script" && ns == NS_SVG {
+                    if tb.scripting {
+                        tb.scripts.push(id)
+                        tb.pending_script = Option.Some(id)
+                        tb.paused = true
+                    }
+                }
+            }
+            HandleResult.Done
+        },
+        .EndTag { name } => {
+            if name == "br" || name == "p" {
+                let target = tb.foreign_breakout_target()
+                if target == 0 { return HandleResult.Done }
+                while tb.current_node() != target && !tb.open_elements.is_empty() {
+                    let _p = tb.pop_current()
+                }
+                return HandleResult.Reprocess(Token.EndTag { name })
+            }
+            let cur = tb.current_node()
+            if name == "script" && cur != 0 && tb.ns_of(cur) == NS_SVG && tb.tag_of(cur) == "script" {
+                let _p = tb.pop_current()
+                if tb.scripting {
+                    tb.scripts.push(cur)
+                    tb.pending_script = Option.Some(cur)
+                    tb.paused = true
+                }
+                return HandleResult.Done
+            }
+            let idx = tb.open_elements.len()
+            if idx == 0 { return HandleResult.Done }
+            idx -= 1
+            let node = tb.open_elements[idx]
+            let first_lower = unicode.to_lower_ascii(tb.tag_of(node))
+            if first_lower != name {
+                // parse error
+            }
+            if tb.tag_of(node) == "template" && tb.ns_of(node) == NS_HTML {
+                if name == "template" {
+                    return tb.handle_in_head(move Token.EndTag { name })
+                }
+            }
+            loop {
+                if idx == 0 { return HandleResult.Done }
+                let node_lower = unicode.to_lower_ascii(tb.tag_of(node))
+                if node_lower == name {
+                    tb.pop_until_node(node)
+                    return HandleResult.Done
+                }
+                idx -= 1
+                node = tb.open_elements[idx]
+                if tb.ns_of(node) != NS_HTML {
+                    continue
+                }
+                if tb.tag_of(node) == "template" {
+                    if name == "template" {
+                        return tb.handle_in_head(move Token.EndTag { name })
+                    }
+                }
+                return tb.handle_html(move Token.EndTag { name })
+            }
+        },
+    }
+}

@@ -1,0 +1,314 @@
+namespace html
+
+/// Parses a complete HTML document with the default options.
+pub fn parse(input: str) -> dom.Document {
+    parse_with_options(input, ParseOptions.new())
+}
+
+/// Parses a complete HTML document with explicit options.
+pub fn parse_with_options(input: str, options: ParseOptions) -> dom.Document {
+    parse_document(input, options).document
+}
+
+/// Alias for `parse`, provided for callers that parse XHTML served as text/html.
+pub fn parse_xml_as_html(input: str) -> dom.Document {
+    parse(input)
+}
+
+/// Parses a complete HTML document and returns the document plus parser metadata.
+pub fn parse_document(input: str, options: ParseOptions) -> ParseResult {
+    let tb = TreeBuilder.new(options)
+    tb.tz.feed(input)
+    tb.tz.finish()
+    drain_complete(mut tb)
+    tb.finalize()
+    tb.result()
+}
+
+fn sc_fill(mut doc: dom.Document, select_id: u64, first_opt: u64, sel_opt: u64, sc_id: u64) {
+    let _ = select_id
+    let chosen = if sel_opt != 0 { sel_opt } else { first_opt }
+    if chosen == 0 || sc_id == 0 { return }
+    while !doc.nodes[sc_id].children.is_empty() {
+        let _r = doc.nodes[sc_id].children.pop() ?? 0
+    }
+    let src = doc.clone()
+    for c in src.nodes[chosen].children {
+        let cid = copy_subtree_into(src, c, mut doc)
+        doc.append_child(sc_id, cid)
+    }
+}
+
+fn sc_walk_select(mut doc: dom.Document, select_id: u64) {
+    let stack = Vec.new<u64>()
+    let si = doc.nodes[select_id].children.len()
+    while si > 0 {
+        si -= 1
+        stack.push(doc.nodes[select_id].children[si])
+    }
+    let first_opt: u64 = 0
+    let sel_opt: u64 = 0
+    let sc_id: u64 = 0
+    while !stack.is_empty() {
+        let id = stack.pop() ?? 0
+        let is_el = doc.is_element(id)
+        if is_el {
+            let tag = doc.tag_name(id).clone()
+            if tag == "option" {
+                if first_opt == 0 { first_opt = id }
+                let has_sel = doc.attribute(id, "selected") is .Some(_)
+                if has_sel { sel_opt = id }
+            }
+            if tag == "selectedcontent" && sc_id == 0 { sc_id = id }
+            if tag != "option" {
+                let ci = doc.nodes[id].children.len()
+                while ci > 0 {
+                    ci -= 1
+                    stack.push(doc.nodes[id].children[ci])
+                }
+            }
+        }
+    }
+    if sc_id != 0 && (first_opt != 0) {
+        sc_fill(mut doc, select_id, first_opt, sel_opt, sc_id)
+    }
+}
+
+fn finalize_document(mut doc: dom.Document) {
+    let stack = Vec.new<u64>()
+    for c in doc.nodes[0].children { stack.push(c) }
+    while !stack.is_empty() {
+        let id = stack.pop() ?? 0
+        let is_el = doc.is_element(id)
+        if is_el {
+            let tag = doc.tag_name(id).clone()
+            if tag == "select" {
+                sc_walk_select(mut doc, id)
+            }
+            for c in doc.nodes[id].children { stack.push(c) }
+        }
+    }
+}
+
+fn TreeBuilder.finalize(mut tb: TreeBuilder) {
+    finalize_document(mut tb.doc)
+}
+
+fn drain_complete(mut tb: TreeBuilder) {
+    loop {
+        if tb.done { break }
+        if tb.paused {
+            tb.paused = false
+            tb.pending_script = Option.None
+        }
+        tb.tz.set_allow_cdata(tb.adjusted_ns() != NS_HTML)
+        let tok = tb.tz.next_token()
+        if tok is .NeedMore { break }
+        if tok is .Eof {
+            tb.process(move Token.Eof)
+            break
+        }
+        tb.process(move tok)
+    }
+}
+
+fn TreeBuilder.setup_fragment(mut tb: TreeBuilder, context_tag: str) {
+    tb.fragment = true
+    let ctx = context_tag.clone()
+    let lower = unicode.to_lower_ascii(ctx)
+    if lower.starts_with("svg ") {
+        tb.context_ns = NS_SVG
+        tb.context_tag = ctx[4..ctx.len()].clone()
+    } else if lower.starts_with("math ") {
+        tb.context_ns = NS_MATHML
+        tb.context_tag = lower[5..lower.len()].clone()
+    } else {
+        tb.context_ns = NS_HTML
+        tb.context_tag = lower
+    }
+    let root = tb.new_element("html", Vec.new<dom.Attr>(), NS_HTML)
+    tb.insert_at(0, 0, root)
+    tb.open_elements.push(root)
+    let tag = tb.context_tag.clone()
+    if tb.context_ns == NS_HTML {
+        if tag == "title" || tag == "textarea" {
+            tb.tz.set_state(.Rcdata)
+        } else if tag == "style" || tag == "xmp" || tag == "iframe" || tag == "noembed" || tag == "noframes" {
+            tb.tz.set_state(.Rawtext)
+        } else if tag == "script" {
+            tb.tz.set_state(.ScriptData)
+        } else if tag == "noscript" && tb.scripting {
+            tb.tz.set_state(.Rawtext)
+        } else if tag == "plaintext" {
+            tb.tz.set_state(.Plaintext)
+        }
+    }
+    if tb.context_ns == NS_HTML && tag == "template" {
+        tb.template_modes.push(.InTemplate)
+    }
+    tb.reset_insertion_mode()
+}
+
+/// Parses an HTML fragment with the given context element (e.g. "div", "table", "body").
+/// Returns a fresh Document whose root node (id 0) has the fragment nodes as children.
+pub fn parse_fragment(context_tag: str, input: str) -> dom.Document {
+    let res = parse_fragment_result(context_tag, input, ParseOptions.new())
+    let out = dom.Document.new()
+    copy_fragment_children(res.document, mut out, 0)
+    out
+}
+
+/// Parses an HTML fragment and appends its nodes into `parent` in `doc`.
+/// Returns the ids of the appended top-level nodes.
+pub fn parse_fragment_into(mut doc: dom.Document, parent: u64, context_tag: str, input: str) -> Vec<u64> {
+    let res = parse_fragment_result(context_tag, input, ParseOptions.new())
+    let out = Vec.new<u64>()
+    for root in res.document.nodes[0].children {
+        for c in res.document.nodes[root].children {
+            let cid = copy_subtree_into(res.document, c, mut doc)
+            doc.append_child(parent, cid)
+            out.push(cid)
+        }
+    }
+    out
+}
+
+/// Parses a fragment and returns the raw ParseResult (its Document contains the
+/// synthetic html root element whose children are the fragment nodes).
+pub fn parse_fragment_result(context_tag: str, input: str, options: ParseOptions) -> ParseResult {
+    let tb = TreeBuilder.new(options)
+    tb.setup_fragment(context_tag)
+    tb.tz.feed(input)
+    tb.tz.finish()
+    drain_complete(mut tb)
+    tb.finalize()
+    tb.result()
+}
+
+fn copy_fragment_children(src: dom.Document, mut dst: dom.Document, parent: u64) {
+    if src.nodes.len() == 0 { return }
+    for root in src.nodes[0].children {
+        for c in src.nodes[root].children {
+            let cid = copy_subtree_into(src, c, mut dst)
+            dst.append_child(parent, cid)
+        }
+    }
+}
+
+fn copy_subtree_into(src: dom.Document, src_id: u64, mut dst: dom.Document) -> u64 {
+    match src.nodes[src_id].kind {
+        .Element { tag } => {
+            let id = dst.create_element(tag)
+            for a in src.nodes[src_id].attrs {
+                dst.set_attribute(id, a.name, a.value)
+            }
+            for c in src.nodes[src_id].children {
+                let cid = copy_subtree_into(src, c, mut dst)
+                dst.append_child(id, cid)
+            }
+            id
+        },
+        .Text { data } => dst.create_text(data),
+        .Comment { data } => dst.create_comment(data),
+        .Document => 0,
+    }
+}
+
+/// Incremental HTML parser with script pause/resume hooks.
+pub struct Parser {
+    pub tb: TreeBuilder,
+}
+
+pub fn Parser.new(options: ParseOptions) -> Parser {
+    Parser { tb: TreeBuilder.new(options) }
+}
+
+pub fn Parser.new_fragment(context_tag: str, options: ParseOptions) -> Parser {
+    let tb = TreeBuilder.new(options)
+    tb.setup_fragment(context_tag)
+    Parser { tb }
+}
+
+fn Parser.pump(mut p: Parser, auto_resume: bool) {
+    loop {
+        if p.tb.done { break }
+        if p.tb.paused {
+            if auto_resume {
+                p.tb.paused = false
+                p.tb.pending_script = Option.None
+            } else {
+                break
+            }
+        }
+        p.tb.tz.set_allow_cdata(p.tb.adjusted_ns() != NS_HTML)
+        let tok = p.tb.tz.next_token()
+        if tok is .NeedMore { break }
+        if tok is .Eof {
+            p.tb.process(move Token.Eof)
+            break
+        }
+        p.tb.process(move tok)
+    }
+}
+
+/// Feeds more input. Processing stops at a script pause or when the input is consumed.
+pub fn Parser.feed(mut p: Parser, text: str) {
+    p.tb.tz.feed(text)
+    p.pump(false)
+}
+
+/// Marks the end of input and drains all remaining tokens (auto-resuming script pauses).
+pub fn Parser.finish(mut p: Parser) -> ParseResult {
+    p.tb.tz.finish()
+    p.pump(true)
+    p.tb.finalize()
+    p.tb.result()
+}
+
+/// Parses a complete document through the incremental parser.
+pub fn Parser.parse_all(input: str) -> ParseResult {
+    let p = Parser.new(ParseOptions.new())
+    p.feed(input)
+    p.finish()
+}
+
+pub fn Parser.is_paused(p: Parser) -> bool {
+    p.tb.paused
+}
+
+pub fn Parser.pending_script(p: Parser) -> Option<u64> {
+    p.tb.pending_script
+}
+
+pub fn Parser.take_pending_script(mut p: Parser) -> Option<u64> {
+    let out = p.tb.pending_script
+    p.tb.pending_script = Option.None
+    out
+}
+
+/// Manually pause the parser for script execution (increments the script nesting level).
+pub fn Parser.pause_for_script(mut p: Parser) {
+    p.tb.script_nesting += 1
+    p.tb.paused = true
+}
+
+/// Resumes the parser after script execution.
+pub fn Parser.resume(mut p: Parser) {
+    if p.tb.script_nesting > 0 {
+        p.tb.script_nesting -= 1
+    }
+    p.tb.paused = false
+    p.tb.pending_script = Option.None
+}
+
+pub fn Parser.document(p: Parser) -> dom.Document {
+    p.tb.doc.clone()
+}
+
+pub fn Parser.quirks_mode(p: Parser) -> QuirksMode {
+    p.tb.quirks
+}
+
+pub fn Parser.scripts(p: Parser) -> Vec<u64> {
+    p.tb.scripts.clone()
+}

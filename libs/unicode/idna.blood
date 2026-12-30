@@ -1,0 +1,272 @@
+namespace unicode
+
+// UTS #46 (IDNA) basic mapping and Punycode (RFC 3492), Unicode 15.1.0.
+// Options: Transitional_Processing=false (nontransitional), UseSTD3ASCIIRules=false,
+// CheckHyphens=false, CheckBidi=false, CheckJoiners=false, VerifyDnsLength=false.
+
+priv const PUNY_BASE: u64 = 36
+priv const PUNY_TMIN: u64 = 1
+priv const PUNY_TMAX: u64 = 26
+priv const PUNY_SKEW: u64 = 38
+priv const PUNY_DAMP: u64 = 700
+priv const PUNY_INIT_BIAS: u64 = 72
+priv const PUNY_INIT_N: u64 = 128
+priv const PUNY_MAX: u64 = 0x7FFFFFFF
+
+priv fn puny_adapt(delta: u64, numpoints: u64, firsttime: bool) -> u64 {
+    let d = if firsttime { delta / PUNY_DAMP } else { delta / 2u64 }
+    d += d / numpoints
+    let k: u64 = 0
+    while d > ((PUNY_BASE - PUNY_TMIN) * PUNY_TMAX) / 2u64 {
+        d /= PUNY_BASE - PUNY_TMIN
+        k += PUNY_BASE
+    }
+    k + ((PUNY_BASE - PUNY_TMIN + 1u64) * d) / (d + PUNY_SKEW)
+}
+
+priv fn puny_digit_char(d: u64) -> u8 {
+    if d < 26u64 { ('a' + d).to_u8() } else { ('0' + (d - 26u64)).to_u8() }
+}
+
+priv fn puny_digit_value(cp: u32) -> u64 {
+    if cp >= 'a' && cp <= 'z' { (cp - 'a').to_u64() }
+    else if cp >= 'A' && cp <= 'Z' { (cp - 'A').to_u64() }
+    else if cp >= '0' && cp <= '9' { (cp - '0' + 26u32).to_u64() }
+    else { 36u64 }
+}
+
+/// Punycode (RFC 3492) encoding of a Unicode label (without the `xn--` prefix).
+pub fn punycode_encode(label: str) -> Option<str> {
+    let input = codepoints(label)
+    let total = input.len()
+    let out = std.bytes.Bytes.new()
+    let basic: u64 = 0
+    for i in 0..total {
+        if input[i] < 0x80 {
+            out.push_byte(input[i].to_u8())
+            basic += 1
+        }
+    }
+    if basic > 0 { out.push_byte('-') }
+    let h = basic
+    let n: u32 = PUNY_INIT_N.to_u32()
+    let delta: u64 = 0
+    let bias: u64 = PUNY_INIT_BIAS
+    while h < total {
+        let m: u32 = 0x110000
+        for i in 0..total {
+            let c = input[i]
+            if c >= n && c < m { m = c }
+        }
+        let step = (m - n).to_u64()
+        if step > 0 && (h + 1) > PUNY_MAX / step { return .None }
+        let inc = step * (h + 1)
+        if inc > PUNY_MAX - delta { return .None }
+        delta += inc
+        n = m
+        for i in 0..total {
+            let c = input[i]
+            if c < n {
+                if delta >= PUNY_MAX { return .None }
+                delta += 1
+            } else if c == n {
+                let q = delta
+                let k = PUNY_BASE
+                while true {
+                    let t = if k <= bias { PUNY_TMIN } else if k >= bias + PUNY_TMAX { PUNY_TMAX } else { k - bias }
+                    if q < t {
+                        out.push_byte(puny_digit_char(q))
+                        break
+                    }
+                    out.push_byte(puny_digit_char(t + ((q - t) % (PUNY_BASE - t))))
+                    q = (q - t) / (PUNY_BASE - t)
+                    k += PUNY_BASE
+                }
+                bias = puny_adapt(delta, h + 1, h == basic)
+                delta = 0
+                h += 1
+            }
+        }
+        delta += 1
+        n += 1
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Punycode (RFC 3492) decoding of a label (without the `xn--` prefix).
+/// Returns `.None` on malformed input, surrogate or out-of-range scalars.
+pub fn punycode_decode(label: str) -> Option<str> {
+    let input = codepoints(label)
+    let total = input.len()
+    for i in 0..total {
+        if input[i] >= 0x80 { return .None }
+    }
+    let delim: i64 = -1
+    for i in 0..total {
+        if input[i] == '-' { delim = i.to_i64() }
+    }
+    let out: Vec<u32> = Vec.new()
+    let pos: u64 = 0
+    if delim >= 0 {
+        let d = delim.to_u64()
+        for i in 0..d { out.push(input[i]) }
+        pos = d + 1
+    }
+    let n: u64 = PUNY_INIT_N
+    let i: u64 = 0
+    let bias: u64 = PUNY_INIT_BIAS
+    while pos < total {
+        let oldi = i
+        let w: u64 = 1
+        let k: u64 = PUNY_BASE
+        while true {
+            if pos >= total { return .None }
+            let digit = puny_digit_value(input[pos])
+            pos += 1
+            if digit >= PUNY_BASE { return .None }
+            if w > 0 && digit > (PUNY_MAX - i) / w { return .None }
+            i += digit * w
+            let t = if k <= bias { PUNY_TMIN } else if k >= bias + PUNY_TMAX { PUNY_TMAX } else { k - bias }
+            if digit < t { break }
+            if w > PUNY_MAX / (PUNY_BASE - t) { return .None }
+            w *= PUNY_BASE - t
+            k += PUNY_BASE
+        }
+        let count = out.len() + 1
+        bias = puny_adapt(i - oldi, count, oldi == 0)
+        let q = i / count
+        if q > PUNY_MAX - n { return .None }
+        n += q
+        i = i % count
+        if n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF) { return .None }
+        let cp = n.to_u32()
+        let nv: Vec<u32> = Vec.new()
+        for j in 0..out.len() {
+            if j == i { nv.push(cp) }
+            nv.push(out[j])
+        }
+        if i == out.len() { nv.push(cp) }
+        out = nv
+        i += 1
+    }
+    let bytes = std.bytes.Bytes.new()
+    for j in 0..out.len() {
+        encode_codepoint(mut bytes, out[j])
+    }
+    .Some(bytes.to_str() ?? "")
+}
+
+priv fn idna_entry(cp: u32) -> (u8, u64, u64) {
+    let k = range_slot(IDNA_START, cp)
+    if k == 0 { return (4u8, 0u64, 0u64) }
+    let i = k - 1
+    if cp > IDNA_END[i] { return (4u8, 0u64, 0u64) }
+    (IDNA_STATUS[i], IDNA_OFF[i].to_u64(), IDNA_LEN[i].to_u64())
+}
+
+/// UTS #46 mapping step (nontransitional, UseSTD3ASCIIRules=false) followed by NFC.
+/// Returns `.None` when any scalar has status disallowed.
+pub fn idna_map(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    for cp: u32 in s.chars() {
+        let (st, off, len) = idna_entry(cp)
+        if st == 0 || st == 3 || st == 5 {
+            encode_codepoint(mut out, cp)
+        } else if st == 1 {
+            // ignored
+        } else if st == 2 || st == 6 {
+            for j in off..off + len {
+                encode_codepoint(mut out, IDNA_DATA[j])
+            }
+        } else {
+            return .None
+        }
+    }
+    let mapped = out.to_str() ?? ""
+    .Some(nfc(mapped))
+}
+
+priv fn idna_label_to_ascii(label: str) -> Option<str> {
+    if label.len() == 0 { return .None }
+    if is_ascii(label) {
+        if label.starts_with("xn--") {
+            let suffix = label[4..].clone()
+            let decoded = match punycode_decode(suffix) { .Some(v) => v, .None => return .None }
+            if decoded.len() == 0 { return .None }
+            let round = match punycode_encode(decoded) { .Some(v) => v, .None => return .None }
+            if round != label[4..] { return .None }
+            let mapped = match idna_map(decoded) { .Some(v) => v, .None => return .None }
+            if mapped != decoded { return .None }
+        }
+        return .Some(label.clone())
+    }
+    if label.starts_with("xn--") { return .None }
+    let enc = match punycode_encode(label) { .Some(v) => v, .None => return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("xn--")
+    out.push_str(enc)
+    .Some(out.to_str() ?? "")
+}
+
+/// UTS #46 ToASCII for a domain name (labels separated by `.`; a single trailing
+/// dot is preserved). Returns `.None` on disallowed input or malformed `xn--` labels.
+pub fn idna_to_ascii(domain: str) -> Option<str> {
+    let mapped = match idna_map(domain) { .Some(v) => v, .None => return .None }
+    let n = mapped.len()
+    if n == 0 { return .None }
+    let trailing = mapped.byte(n - 1) == '.'
+    let body_len = if trailing { n - 1 } else { n }
+    if body_len == 0 { return .None }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    let first = true
+    while i <= body_len {
+        if i == body_len || mapped.byte(i) == '.' {
+            let label: str = mapped[start..i].clone()
+            let alabel = match idna_label_to_ascii(label) { .Some(v) => v, .None => return .None }
+            if !first { out.push_byte('.') }
+            out.push_str(alabel)
+            first = false
+            start = i + 1
+        }
+        i += 1
+    }
+    if trailing { out.push_byte('.') }
+    .Some(out.to_str() ?? "")
+}
+
+/// UTS #46 ToUnicode for a domain name: maps, decodes `xn--` labels via Punycode,
+/// normalizes to NFC and rejects disallowed scalars. A trailing dot is preserved.
+pub fn idna_to_unicode(domain: str) -> Option<str> {
+    let mapped = match idna_map(domain) { .Some(v) => v, .None => return .None }
+    let n = mapped.len()
+    if n == 0 { return .None }
+    let trailing = mapped.byte(n - 1) == '.'
+    let body_len = if trailing { n - 1 } else { n }
+    if body_len == 0 { return .None }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    let first = true
+    while i <= body_len {
+        if i == body_len || mapped.byte(i) == '.' {
+            let label: str = mapped[start..i].clone()
+            if label.len() == 0 { return .None }
+            let ulabel: str = if label.starts_with("xn--") {
+                let suffix = label[4..].clone()
+                let decoded = match punycode_decode(suffix) { .Some(v) => v, .None => return .None }
+                match idna_map(decoded) { .Some(v) => v, .None => return .None }
+            } else {
+                label.clone()
+            }
+            if !first { out.push_byte('.') }
+            out.push_str(ulabel)
+            first = false
+            start = i + 1
+        }
+        i += 1
+    }
+    if trailing { out.push_byte('.') }
+    .Some(out.to_str() ?? "")
+}

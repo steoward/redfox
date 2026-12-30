@@ -1,0 +1,670 @@
+namespace unicode
+
+// Unicode Bidirectional Algorithm (UAX #9), Unicode 15.1.0, single paragraph:
+// P2-P3, X1-X8, X9 removal, isolating run sequences (BD13), W1-W7, N0 (paired
+// brackets), N1-N2, I1-I2, L1-L2.
+
+pub const BIDI_L: u8 = 0
+pub const BIDI_R: u8 = 1
+pub const BIDI_AL: u8 = 2
+pub const BIDI_EN: u8 = 3
+pub const BIDI_ES: u8 = 4
+pub const BIDI_ET: u8 = 5
+pub const BIDI_AN: u8 = 6
+pub const BIDI_CS: u8 = 7
+pub const BIDI_NSM: u8 = 8
+pub const BIDI_BN: u8 = 9
+pub const BIDI_B: u8 = 10
+pub const BIDI_S: u8 = 11
+pub const BIDI_WS: u8 = 12
+pub const BIDI_ON: u8 = 13
+pub const BIDI_LRE: u8 = 14
+pub const BIDI_LRO: u8 = 15
+pub const BIDI_RLE: u8 = 16
+pub const BIDI_RLO: u8 = 17
+pub const BIDI_PDF: u8 = 18
+pub const BIDI_LRI: u8 = 19
+pub const BIDI_RLI: u8 = 20
+pub const BIDI_FSI: u8 = 21
+pub const BIDI_PDI: u8 = 22
+
+/// Bidi_Class of `cp` as a `BIDI_*` constant (unassigned code points follow the
+/// UCD @missing defaults, e.g. R/AL in right-to-left blocks).
+pub fn bidi_class(cp: u32) -> u8 {
+    range_val(BIDI_START, BIDI_END, BIDI_VAL, cp, BIDI_L)
+}
+
+/// UCD abbreviation of a `BIDI_*` class constant.
+pub fn bidi_class_name(cls: u8) -> str {
+    match cls {
+        0 => "L", 1 => "R", 2 => "AL", 3 => "EN", 4 => "ES", 5 => "ET", 6 => "AN",
+        7 => "CS", 8 => "NSM", 9 => "BN", 10 => "B", 11 => "S", 12 => "WS", 13 => "ON",
+        14 => "LRE", 15 => "LRO", 16 => "RLE", 17 => "RLO", 18 => "PDF",
+        19 => "LRI", 20 => "RLI", 21 => "FSI", 22 => "PDI",
+        _ => "?",
+    }
+}
+
+/// Bidi_Mirroring_Glyph of `cp`, or `cp` itself when no mirrored glyph exists.
+pub fn bidi_mirror(cp: u32) -> u32 {
+    let i = lookup_u32(MIRROR_FROM, cp)
+    if i < 0 { cp } else { MIRROR_TO[i.to_u64()] }
+}
+
+/// Result of `bidi_analyze`: resolved embedding levels per scalar (X9-removed
+/// characters have level 255) and visual order of non-removed scalar indices.
+@derive(Show)
+pub struct BidiResult {
+    pub levels: Vec<u8>,
+    pub order: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct BidiStackEntry {
+    level: u8,
+    override_status: u8,
+    isolate: bool,
+}
+
+@derive(Copy)
+priv struct BidiRun {
+    first: u64,
+    last: u64,
+    level: u8,
+}
+
+@derive(Copy)
+priv struct BidiPair {
+    open: u64,
+    close: u64,
+}
+
+priv fn stack_default() -> BidiStackEntry {
+    BidiStackEntry { level: 0, override_status: 0, isolate: false }
+}
+
+priv fn is_isolate_initiator(t: u8) -> bool {
+    t == BIDI_LRI || t == BIDI_RLI || t == BIDI_FSI
+}
+
+priv fn is_ni(t: u8) -> bool {
+    t == BIDI_B || t == BIDI_S || t == BIDI_WS || t == BIDI_ON || t == BIDI_LRI || t == BIDI_RLI || t == BIDI_FSI || t == BIDI_PDI
+}
+
+/// Strong direction for the N rules: L -> L; R, AL, EN, AN -> R; otherwise 255.
+priv fn strong_dir(t: u8) -> u8 {
+    if t == BIDI_L { BIDI_L }
+    else if t == BIDI_R || t == BIDI_AL || t == BIDI_EN || t == BIDI_AN { BIDI_R }
+    else { 255u8 }
+}
+
+priv fn canon_bracket(cp: u32) -> u32 {
+    if cp == 0x2329 { 0x3008 } else if cp == 0x232A { 0x3009 } else { cp }
+}
+
+/// P2/P3 paragraph embedding level: 0 (LTR) or 1 (RTL), skipping isolate contents.
+pub fn bidi_paragraph_level(s: str) -> u8 {
+    let cps = codepoints(s)
+    let n = cps.len()
+    let depth: u64 = 0
+    for i in 0..n {
+        let t = bidi_class(cps[i])
+        if is_isolate_initiator(t) {
+            depth += 1
+        } else if t == BIDI_PDI {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 {
+            if t == BIDI_L { return 0 }
+            if t == BIDI_R || t == BIDI_AL { return 1 }
+        }
+    }
+    0
+}
+
+/// P2/P3 applied to the text starting at `start` until the matching PDI of an
+/// enclosing FSI (or end of paragraph); returns 0 for L, 1 for R.
+priv fn fsi_dir(cps: [u32], start: u64) -> u8 {
+    let n = cps.len()
+    let depth: u64 = 0
+    let i = start
+    while i < n {
+        let t = bidi_class(cps[i])
+        if is_isolate_initiator(t) {
+            depth += 1
+        } else if t == BIDI_PDI {
+            if depth == 0 { break }
+            depth -= 1
+        } else if depth == 0 {
+            if t == BIDI_L { return 0 }
+            if t == BIDI_R || t == BIDI_AL { return 1 }
+        }
+        i += 1
+    }
+    0
+}
+
+/// Runs the full UAX #9 algorithm on one paragraph with explicit base level
+/// (0 = LTR, 1 = RTL; use `bidi_paragraph_level` for auto).
+pub fn bidi_analyze(s: str, base_level: u8) -> BidiResult {
+    let cps = codepoints(s)
+    let n = cps.len()
+    let orig: Vec<u8> = Vec.new()
+    let types: Vec<u8> = Vec.new()
+    let levels: Vec<u8> = Vec.new()
+    let removed: Vec<bool> = Vec.new()
+    for i in 0..n {
+        let t = bidi_class(cps[i])
+        orig.push(t)
+        types.push(t)
+        levels.push(0)
+        removed.push(false)
+    }
+    if n == 0 {
+        return BidiResult { levels: levels, order: Vec.new() }
+    }
+
+    // Matching isolate initiator <-> PDI (BD9), by scalar index.
+    let match_pdi: Vec<i64> = Vec.new()
+    let match_init: Vec<i64> = Vec.new()
+    for i in 0..n {
+        match_pdi.push(-1)
+        match_init.push(-1)
+    }
+    let iso_stack: Vec<u64> = Vec.new()
+    for i in 0..n {
+        let t = orig[i]
+        if is_isolate_initiator(t) {
+            iso_stack.push(i)
+        } else if t == BIDI_PDI {
+            if iso_stack.len() > 0 {
+                let op = iso_stack.pop() ?? 0
+                match_pdi[op] = i.to_i64()
+                match_init[i] = op.to_i64()
+            }
+        }
+    }
+
+    // X1-X8: explicit levels and directional overrides.
+    let stack: Vec<BidiStackEntry> = Vec.new()
+    stack.push(BidiStackEntry { level: base_level, override_status: 0, isolate: false })
+    let overflow_isolate: u64 = 0
+    let overflow_embedding: u64 = 0
+    let valid_isolate: u64 = 0
+    for i in 0..n {
+        let t = orig[i]
+        let top = stack[stack.len() - 1]
+        if t == BIDI_RLE || t == BIDI_LRE || t == BIDI_RLO || t == BIDI_LRO {
+            let odd = t == BIDI_RLE || t == BIDI_RLO
+            let new_level: u8 = if odd { (top.level + 1u8) | 1u8 } else { (top.level + 2u8) & 0xFEu8 }
+            if new_level <= 125u8 && overflow_isolate == 0 && overflow_embedding == 0 {
+                let ov: u8 = if t == BIDI_RLO { 2 } else if t == BIDI_LRO { 1 } else { 0 }
+                stack.push(BidiStackEntry { level: new_level, override_status: ov, isolate: false })
+            } else if overflow_isolate == 0 {
+                overflow_embedding += 1
+            }
+            removed[i] = true
+        } else if is_isolate_initiator(t) {
+            levels[i] = top.level
+            if top.override_status != 0 {
+                types[i] = if top.override_status == 1 { BIDI_L } else { BIDI_R }
+            }
+            let odd = if t == BIDI_RLI { true } else if t == BIDI_LRI { false } else { fsi_dir(cps, i + 1) == 1 }
+            let new_level: u8 = if odd { (top.level + 1u8) | 1u8 } else { (top.level + 2u8) & 0xFEu8 }
+            if new_level <= 125u8 && overflow_isolate == 0 && overflow_embedding == 0 {
+                valid_isolate += 1
+                stack.push(BidiStackEntry { level: new_level, override_status: 0, isolate: true })
+            } else {
+                overflow_isolate += 1
+            }
+        } else if t == BIDI_PDI {
+            if overflow_isolate > 0 {
+                overflow_isolate -= 1
+            } else if valid_isolate == 0 {
+                // do nothing
+            } else {
+                overflow_embedding = 0
+                while stack.len() > 1 && !stack[stack.len() - 1].isolate {
+                    let _ = stack.pop() ?? stack_default()
+                }
+                if stack.len() > 1 {
+                    let _ = stack.pop() ?? stack_default()
+                }
+                valid_isolate -= 1
+            }
+            let tp = stack[stack.len() - 1]
+            levels[i] = tp.level
+            if tp.override_status != 0 {
+                types[i] = if tp.override_status == 1 { BIDI_L } else { BIDI_R }
+            }
+        } else if t == BIDI_PDF {
+            if overflow_isolate > 0 {
+                // do nothing
+            } else if overflow_embedding > 0 {
+                overflow_embedding -= 1
+            } else if stack.len() > 1 && !stack[stack.len() - 1].isolate {
+                let _ = stack.pop() ?? stack_default()
+            }
+            removed[i] = true
+        } else if t == BIDI_BN {
+            removed[i] = true
+        } else if t == BIDI_B {
+            levels[i] = base_level
+        } else {
+            levels[i] = top.level
+            if top.override_status != 0 {
+                types[i] = if top.override_status == 1 { BIDI_L } else { BIDI_R }
+            }
+        }
+    }
+
+    // Level runs over the non-removed characters (active sequence).
+    let active: Vec<u64> = Vec.new()
+    let active_pos: Vec<i64> = Vec.new()
+    for i in 0..n { active_pos.push(-1) }
+    for i in 0..n {
+        if !removed[i] {
+            active_pos[i] = active.len().to_i64()
+            active.push(i)
+        }
+    }
+    let runs: Vec<BidiRun> = Vec.new()
+    let run_of_active: Vec<u64> = Vec.new()
+    let na = active.len()
+    let a: u64 = 0
+    while a < na {
+        let lvl = levels[active[a]]
+        let b = a
+        while b + 1 < na && levels[active[b + 1]] == lvl { b += 1 }
+        let ri = runs.len()
+        runs.push(BidiRun { first: a, last: b, level: lvl })
+        for k in a..b + 1 { run_of_active.push(ri) }
+        a = b + 1
+    }
+
+    // Snapshot embedding levels before implicit resolution (sos/eos and N0
+    // compare embedding levels, not levels already bumped by I1/I2).
+    let elev: Vec<u8> = Vec.new()
+    for i in 0..n { elev.push(levels[i]) }
+
+    // BD13: chain level runs connected by isolate initiator -> matching PDI.
+    let nr = runs.len()
+    let next_run: Vec<i64> = Vec.new()
+    let prev_run: Vec<i64> = Vec.new()
+    for r in 0..nr {
+        next_run.push(-1)
+        prev_run.push(-1)
+    }
+    for r in 0..nr {
+        let last_scalar = active[runs[r].last]
+        if is_isolate_initiator(orig[last_scalar]) {
+            let mp = match_pdi[last_scalar]
+            if mp >= 0 {
+                let pdi_scalar = mp.to_u64()
+                let ap = active_pos[pdi_scalar]
+                if ap >= 0 {
+                    let r2 = run_of_active[ap.to_u64()]
+                    if r2 != r && runs[r2].first == ap.to_u64() {
+                        next_run[r] = r2.to_i64()
+                        prev_run[r2] = r.to_i64()
+                    }
+                }
+            }
+        }
+    }
+
+    // Process each isolating run sequence.
+    for r in 0..nr {
+        if prev_run[r] >= 0 { continue }
+        let seq: Vec<u64> = Vec.new()
+        let mut_run = r
+        loop {
+            let run = runs[mut_run]
+            for p in run.first..run.last + 1 {
+                seq.push(active[p])
+            }
+            let nx = next_run[mut_run]
+            if nx < 0 { break }
+            mut_run = nx.to_u64()
+        }
+        let slen = seq.len()
+        let first_scalar = seq[0]
+        let last_scalar = seq[slen - 1]
+        // sos
+        let first_pos = active_pos[first_scalar].to_u64()
+        let sos_level: u8 = if first_pos > 0 {
+            let pl = elev[active[first_pos - 1]]
+            if pl > elev[first_scalar] { pl } else { elev[first_scalar] }
+        } else if base_level > elev[first_scalar] { base_level } else { elev[first_scalar] }
+        let sos: u8 = if sos_level % 2 == 0 { BIDI_L } else { BIDI_R }
+        // eos
+        let last_pos = active_pos[last_scalar].to_u64()
+        let eos_para = is_isolate_initiator(orig[last_scalar]) && match_pdi[last_scalar] < 0
+        let eos_level: u8 = if eos_para {
+            if base_level > elev[last_scalar] { base_level } else { elev[last_scalar] }
+        } else if last_pos + 1 < na {
+            let nl = elev[active[last_pos + 1]]
+            if nl > elev[last_scalar] { nl } else { elev[last_scalar] }
+        } else if base_level > elev[last_scalar] { base_level } else { elev[last_scalar] }
+        let eos: u8 = if eos_level % 2 == 0 { BIDI_L } else { BIDI_R }
+
+        // W1: NSM takes the previous type (or ON after isolate initiator/PDI; sos at start).
+        for k in 0..slen {
+            let idx = seq[k]
+            if types[idx] == BIDI_NSM {
+                if k == 0 {
+                    types[idx] = sos
+                } else {
+                    let pt = types[seq[k - 1]]
+                    if is_isolate_initiator(pt) || pt == BIDI_PDI {
+                        types[idx] = BIDI_ON
+                    } else {
+                        types[idx] = pt
+                    }
+                }
+            }
+        }
+        // W2: EN -> AN when the previous strong type is AL.
+        let strong_w2: u8 = sos
+        for k in 0..slen {
+            let idx = seq[k]
+            let t = types[idx]
+            if t == BIDI_L || t == BIDI_R || t == BIDI_AL {
+                strong_w2 = t
+            } else if t == BIDI_EN && strong_w2 == BIDI_AL {
+                types[idx] = BIDI_AN
+            }
+        }
+        // W3: AL -> R.
+        for k in 0..slen {
+            let idx = seq[k]
+            if types[idx] == BIDI_AL { types[idx] = BIDI_R }
+        }
+        // W4: ES between EN, CS between EN or AN.
+        for k in 1..slen - 1 {
+            let idx = seq[k]
+            let t = types[idx]
+            if t == BIDI_ES {
+                if types[seq[k - 1]] == BIDI_EN && types[seq[k + 1]] == BIDI_EN {
+                    types[idx] = BIDI_EN
+                }
+            } else if t == BIDI_CS {
+                let pt = types[seq[k - 1]]
+                let nt = types[seq[k + 1]]
+                if pt == BIDI_EN && nt == BIDI_EN {
+                    types[idx] = BIDI_EN
+                } else if pt == BIDI_AN && nt == BIDI_AN {
+                    types[idx] = BIDI_AN
+                }
+            }
+        }
+        // W5: ET runs adjacent to EN -> EN.
+        let wk: u64 = 0
+        while wk < slen {
+            let idx = seq[wk]
+            if types[idx] == BIDI_ET {
+                let wj = wk
+                while wj < slen && types[seq[wj]] == BIDI_ET { wj += 1 }
+                let before_en = wk > 0 && types[seq[wk - 1]] == BIDI_EN
+                let after_en = wj < slen && types[seq[wj]] == BIDI_EN
+                if before_en || after_en {
+                    for m in wk..wj { types[seq[m]] = BIDI_EN }
+                }
+                wk = wj
+            } else {
+                wk += 1
+            }
+        }
+        // W6: remaining ES, ET, CS -> ON.
+        for k in 0..slen {
+            let idx = seq[k]
+            let t = types[idx]
+            if t == BIDI_ES || t == BIDI_ET || t == BIDI_CS {
+                types[idx] = BIDI_ON
+            }
+        }
+        // W7: EN -> L when the previous strong type is L.
+        let strong_w7: u8 = sos
+        for k in 0..slen {
+            let idx = seq[k]
+            let t = types[idx]
+            if t == BIDI_L || t == BIDI_R {
+                strong_w7 = t
+            } else if t == BIDI_EN && strong_w7 == BIDI_L {
+                types[idx] = BIDI_L
+            }
+        }
+        // N0: paired brackets (BD16).
+        let open_stack: Vec<u64> = Vec.new()
+        let pairs: Vec<BidiPair> = Vec.new()
+        for k in 0..slen {
+            if types[seq[k]] != BIDI_ON { continue }
+            let cp = cps[seq[k]]
+            let bi = lookup_u32(BRACKET_CP, cp)
+            if bi >= 0 {
+                let bku = bi.to_u64()
+                if BRACKET_OPEN[bku] != 0 {
+                    if open_stack.len() >= 63 { break }
+                    open_stack.push(k)
+                } else {
+                    let want = canon_bracket(BRACKET_PAIR[bku])
+                    let found: i64 = -1
+                    let si = open_stack.len()
+                    while si > 0 {
+                        si -= 1
+                        let op_k = open_stack[si]
+                        if canon_bracket(cps[seq[op_k]]) == want {
+                            found = si.to_i64()
+                            break
+                        }
+                    }
+                    if found >= 0 {
+                        let fi = found.to_u64()
+                        let op_k = open_stack[fi]
+                        while open_stack.len() > fi {
+                            let _ = open_stack.pop() ?? 0
+                        }
+                        pairs.push(BidiPair { open: op_k, close: k })
+                    }
+                }
+            }
+        }
+        // sort pairs by opening position (insertion sort; tiny)
+        let np = pairs.len()
+        for i in 1..np {
+            let cur = pairs[i]
+            let j = i
+            while j > 0 && pairs[j - 1].open > cur.open {
+                pairs[j] = pairs[j - 1]
+                j -= 1
+            }
+            pairs[j] = cur
+        }
+        for pi in 0..np {
+            let po = pairs[pi].open
+            let pc = pairs[pi].close
+            let e: u8 = if elev[seq[po]] % 2 == 0 { BIDI_L } else { BIDI_R }
+            let o: u8 = if e == BIDI_L { BIDI_R } else { BIDI_L }
+            let has_e = false
+            let has_o = false
+            for k in po + 1..pc {
+                let idx = seq[k]
+                if orig[idx] != BIDI_NSM {
+                    let d = strong_dir(types[idx])
+                    if d == e { has_e = true }
+                    else if d == o { has_o = true }
+                }
+            }
+            let new_type: u8 = 0
+            let changed = false
+            if has_e {
+                new_type = e
+                changed = true
+            } else if has_o {
+                let before: u8 = sos
+                let bk = po
+                while bk > 0 {
+                    bk -= 1
+                    let d = strong_dir(types[seq[bk]])
+                    if d != 255u8 {
+                        before = d
+                        break
+                    }
+                }
+                if before == o { new_type = o } else { new_type = e }
+                changed = true
+            }
+            if changed {
+                types[seq[po]] = new_type
+                types[seq[pc]] = new_type
+                let k1 = po + 1
+                while k1 < slen && orig[seq[k1]] == BIDI_NSM {
+                    types[seq[k1]] = new_type
+                    k1 += 1
+                }
+                let k2 = pc + 1
+                while k2 < slen && orig[seq[k2]] == BIDI_NSM {
+                    types[seq[k2]] = new_type
+                    k2 += 1
+                }
+            }
+        }
+        // N1: NI sequences between equal directions take that direction.
+        let nk: u64 = 0
+        while nk < slen {
+            if is_ni(types[seq[nk]]) {
+                let nj = nk
+                while nj < slen && is_ni(types[seq[nj]]) { nj += 1 }
+                let before: u8 = if nk == 0 { sos } else { strong_dir(types[seq[nk - 1]]) }
+                let after: u8 = if nj >= slen { eos } else { strong_dir(types[seq[nj]]) }
+                if before == after && (before == BIDI_L || before == BIDI_R) {
+                    for m in nk..nj { types[seq[m]] = before }
+                }
+                nk = nj
+            } else {
+                nk += 1
+            }
+        }
+        // N2: remaining NI take the embedding direction.
+        let edir: u8 = if elev[seq[0]] % 2 == 0 { BIDI_L } else { BIDI_R }
+        for k in 0..slen {
+            let idx = seq[k]
+            if is_ni(types[idx]) { types[idx] = edir }
+        }
+        // I1/I2: implicit levels.
+        for k in 0..slen {
+            let idx = seq[k]
+            let lvl = levels[idx]
+            let t = types[idx]
+            if lvl % 2 == 0 {
+                if t == BIDI_R {
+                    levels[idx] = lvl + 1
+                } else if t == BIDI_EN || t == BIDI_AN {
+                    levels[idx] = lvl + 2
+                }
+            } else {
+                if t == BIDI_L || t == BIDI_EN || t == BIDI_AN {
+                    levels[idx] = lvl + 1
+                }
+            }
+        }
+    }
+
+    // L1: reset segment/paragraph separators and trailing whitespace/isolate
+    // formatting characters to the paragraph embedding level.
+    for i in 0..n {
+        if removed[i] { continue }
+        let ot = orig[i]
+        if ot == BIDI_S || ot == BIDI_B {
+            levels[i] = base_level
+            let j = i
+            while j > 0 {
+                j -= 1
+                if removed[j] { continue }
+                let ot2 = orig[j]
+                if ot2 == BIDI_WS || ot2 == BIDI_LRI || ot2 == BIDI_RLI || ot2 == BIDI_FSI || ot2 == BIDI_PDI {
+                    levels[j] = base_level
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let j: u64 = n
+    while j > 0 {
+        j -= 1
+        if removed[j] { continue }
+        let ot = orig[j]
+        if ot == BIDI_WS || ot == BIDI_LRI || ot == BIDI_RLI || ot == BIDI_FSI || ot == BIDI_PDI {
+            levels[j] = base_level
+        } else {
+            break
+        }
+    }
+
+    // L2: reverse contiguous runs from the highest level down to level 1.
+    let order: Vec<u64> = Vec.new()
+    for p in 0..na { order.push(active[p]) }
+    let maxlvl: u8 = 0
+    for p in 0..na {
+        let l = levels[active[p]]
+        if l > maxlvl { maxlvl = l }
+    }
+    let lvl: u8 = maxlvl
+    while lvl >= 1 {
+        let i: u64 = 0
+        let m = order.len()
+        while i < m {
+            if levels[order[i]] >= lvl {
+                let j2 = i
+                while j2 < m && levels[order[j2]] >= lvl { j2 += 1 }
+                let x = i
+                let y = j2 - 1
+                while x < y {
+                    let tmp = order[x]
+                    order[x] = order[y]
+                    order[y] = tmp
+                    x += 1
+                    y -= 1
+                }
+                i = j2
+            } else {
+                i += 1
+            }
+        }
+        lvl -= 1
+    }
+
+    let out_levels: Vec<u8> = Vec.new()
+    for i in 0..n {
+        if removed[i] { out_levels.push(255u8) } else { out_levels.push(levels[i]) }
+    }
+    BidiResult { levels: out_levels, order: order }
+}
+
+/// Resolved bidi embedding levels per Unicode scalar, logical order.
+/// Characters removed by UAX #9 rule X9 (explicit embeddings/overrides/PDF/BN)
+/// have level 255.
+pub fn bidi_levels(s: str, base_level: u8) -> Vec<u8> {
+    let r = bidi_analyze(s, base_level)
+    r.levels
+}
+
+/// Scalar indices (logical order) of `s` in left-to-right visual order under
+/// UAX #9 rules L1/L2; X9-removed characters are omitted.
+pub fn bidi_visual_order(s: str, base_level: u8) -> Vec<u64> {
+    let r = bidi_analyze(s, base_level)
+    r.order
+}
+
+/// Returns `s` reordered for display under UAX #9 rules L1/L2 with the given
+/// base level; X9-removed formatting characters are dropped. Characters are not
+/// mirrored; use `bidi_mirror` for that.
+pub fn bidi_reorder(s: str, base_level: u8) -> str {
+    let cps = codepoints(s)
+    let r = bidi_analyze(s, base_level)
+    let out = std.bytes.Bytes.new()
+    for i in 0..r.order.len() {
+        encode_codepoint(mut out, cps[r.order[i]])
+    }
+    out.to_str() ?? ""
+}

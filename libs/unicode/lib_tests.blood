@@ -26,3 +26,501 @@ test "character classes" {
     assert is_alphanumeric('9')
     assert !is_alphanumeric('-')
 }
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn split_on(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let n = s.len()
+    let i: u64 = 0
+    while i <= n {
+        if i == n || s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let pieces = split_on(s, 10u8)
+    for p in pieces {
+        if p.len() > 0 { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn parse_hex(s: str) -> u32 {
+    let v: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 65u8).to_u32() + 10u32
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8).to_u32() + 10u32
+        } else {
+            0u32
+        }
+        v = v * 16u32 + d
+    }
+    v
+}
+
+priv fn parse_dec(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 { v = v * 10u64 + (b - 48u8).to_u64() }
+    }
+    v
+}
+
+priv fn parse_cps(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let parts = split_on(s, 32u8)
+    for p in parts {
+        if p.len() > 0 { out.push(parse_hex(p)) }
+    }
+    out
+}
+
+priv fn cps_to_str(cps: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..cps.len {
+        encode_codepoint(mut out, cps[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn vec_u64_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn vec_u8_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn opt_str_eq(o: Option<str>, want: str) -> bool {
+    match o {
+        .Some(v) => v == want,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 / UTF-16
+// ---------------------------------------------------------------------------
+
+test "utf8 and utf16 helpers" {
+    let r = utf8_decode_at("aé😀", 0)
+    assert r == .Some((0x61u32, 1u64))
+    let r1 = utf8_decode_at("aé😀", 1)
+    assert r1 == .Some((0xE9u32, 2u64))
+    let r2 = utf8_decode_at("aé😀", 3)
+    assert r2 == .Some((0x1F600u32, 4u64))
+    assert utf8_decode_at("abc", 3) is .None
+    let cps = codepoints("aé😀")
+    assert cps.len() == 3
+    assert cps[0] == 0x61u32
+    assert cps[1] == 0xE9u32
+    assert cps[2] == 0x1F600u32
+    assert codepoint_len(0x41) == 1
+    assert codepoint_len(0xE9) == 2
+    assert codepoint_len(0x20AC) == 3
+    assert codepoint_len(0x1F600) == 4
+    assert char_index_to_byte("aé😀", 0) == 0
+    assert char_index_to_byte("aé😀", 1) == 1
+    assert char_index_to_byte("aé😀", 2) == 3
+    assert char_index_to_byte("aé😀", 3) == 7
+
+    let units = utf16_encode("a😀")
+    assert units.len() == 3
+    assert units[0] == 0x61u16
+    assert units[1] == 0xD83Du16
+    assert units[2] == 0xDE00u16
+    assert utf16_decode(units) == "a😀"
+    let arr: [u16; 3] = [0x61u16, 0xD83Du16, 0xDE00u16]
+    assert utf16_decode(arr) == "a😀"
+    let fffd = cps_to_str([0xFFFDu32])
+    let lone: [u16; 1] = [0xD83Du16]
+    assert utf16_decode(lone) == fffd
+    assert utf16_decode_strict(lone) is .None
+    assert utf16_decode_strict(arr) is .Some("a😀")
+    let low: [u16; 1] = [0xDE00u16]
+    assert utf16_decode(low) == fffd
+}
+
+// ---------------------------------------------------------------------------
+// Character classes / general categories
+// ---------------------------------------------------------------------------
+
+test "general categories and unicode character classes" {
+    assert unicode_version() == "15.1.0"
+    assert general_category('A') == .Lu
+    assert general_category('a') == .Ll
+    assert general_category('1') == .Nd
+    assert general_category(' ') == .Zs
+    assert general_category(0x0301) == .Mn
+    assert general_category(0x4E00) == .Lo
+    assert general_category(0x1F600) == .So
+    assert general_category(0x10FFFF) == .Cn
+    assert general_category(0x00AB) == .Pi
+    assert general_category(0x00BB) == .Pf
+    assert general_category_name(.Lu) == "Lu"
+    assert general_category_name(.Nd) == "Nd"
+
+    assert is_whitespace(0x3000)
+    assert is_whitespace(0x2003)
+    assert is_whitespace(0x85)
+    assert !is_whitespace(0x200B)
+    assert is_digit('7')
+    assert is_digit(0x0660)
+    assert is_digit(0x09E6)
+    assert !is_digit('a')
+    assert is_ascii_digit('7')
+    assert !is_ascii_digit(0x0660)
+    assert is_ascii_alpha('Z')
+    assert !is_ascii_alpha('é')
+    assert is_ascii_alphanumeric('9')
+    assert is_alphabetic('é')
+    assert is_alphabetic(0x03B1)
+    assert is_alphabetic(0x4E2D)
+    assert !is_alphabetic('1')
+    assert !is_alphabetic(0x0660)
+    assert is_alphanumeric('9')
+    assert is_alphanumeric(0x0660)
+    assert is_alphanumeric(0x2160)
+    assert !is_alphanumeric('-')
+    assert is_hex_digit('f')
+    assert is_hex_digit('A')
+    assert !is_hex_digit('g')
+    assert is_unicode_hex_digit(0xFF10)
+    assert !is_hex_digit(0xFF10)
+    assert is_lowercase('a')
+    assert is_uppercase('A')
+    assert is_cased('a')
+    assert is_cased(0x01C5)
+    assert is_case_ignorable(0x0301)
+    assert is_case_ignorable(0x0027)
+    assert !is_case_ignorable('a')
+    assert is_id_start('a')
+    assert is_id_start('$')
+    assert is_id_start('_')
+    assert is_id_start(0x03B1)
+    assert !is_id_start('1')
+    assert is_id_continue('1')
+    assert is_id_continue(0x200C)
+    assert is_id_continue(0x200D)
+    assert !is_unicode_id_start('$')
+    assert is_unicode_id_continue('_')
+    assert normalize_space(cps_to_str([0x61, 0x3000, 0x62])) == "a b"
+    assert normalize_space(cps_to_str([0x61, 0xA0, 0x62])) == "a b"
+    assert normalize_space(cps_to_str([0x61, 0x200B, 0x62])) == cps_to_str([0x61, 0x200B, 0x62])
+}
+
+// ---------------------------------------------------------------------------
+// Case mapping and folding
+// ---------------------------------------------------------------------------
+
+test "simple case mappings against UnicodeData vectors" {
+    let lines = split_lines(SIMPLE_CASE_VECTORS)
+    assert lines.len() > 2000
+    for line in lines {
+        let f = split_on(line, 59u8)
+        let cp = parse_hex(f[0])
+        assert to_upper_char(cp) == parse_hex(f[1])
+        assert to_lower_char(cp) == parse_hex(f[2])
+        assert to_title_char(cp) == parse_hex(f[3])
+    }
+}
+
+test "full case mappings against SpecialCasing vectors" {
+    let lines = split_lines(SPECIAL_CASING_VECTORS)
+    assert lines.len() > 90
+    for line in lines {
+        let f = split_on(line, 59u8)
+        let cp = parse_hex(f[0])
+        let s = cps_to_str([cp])
+        assert to_lower(s) == cps_to_str(parse_cps(f[1]))
+        assert to_title(s) == cps_to_str(parse_cps(f[2]))
+        assert to_upper(s) == cps_to_str(parse_cps(f[3]))
+    }
+    assert to_upper("straße") == "STRASSE"
+    assert to_upper("ß") == "SS"
+    assert to_title("ß") == "Ss"
+    assert to_lower(cps_to_str([0x130])) == cps_to_str([0x69, 0x307])
+    assert to_upper("ﬃ") == "FFI"
+    // Final_Sigma: ΟΔΟΣ -> οδος with final sigma U+03C2
+    assert to_lower(cps_to_str([0x39F, 0x394, 0x39F, 0x3A3])) == cps_to_str([0x3BF, 0x3B4, 0x3BF, 0x3C2])
+    assert to_lower(cps_to_str([0x3A3])) == cps_to_str([0x3C3])
+    assert to_lower(cps_to_str([0x391, 0x3A3, 0x20, 0x391])) == cps_to_str([0x3B1, 0x3C2, 0x20, 0x3B1])
+    assert to_lower(cps_to_str([0x391, 0x3A3])) == cps_to_str([0x3B1, 0x3C2])
+}
+
+test "case folding against CaseFolding vectors" {
+    let lines = split_lines(CASE_FOLD_VECTORS)
+    assert lines.len() > 1400
+    for line in lines {
+        let f = split_on(line, 59u8)
+        let cp = parse_hex(f[0])
+        let status = f[1]
+        let mapping = parse_cps(f[2])
+        let s = cps_to_str([cp])
+        if status == "C" || status == "F" {
+            assert case_fold(s) == cps_to_str(mapping)
+        }
+        if status == "C" || status == "S" {
+            assert case_fold_simple(s) == cps_to_str(mapping)
+            assert case_fold_char(cp) == mapping[0]
+        }
+    }
+    assert case_fold("Straße") == "strasse"
+    assert case_fold(cps_to_str([0x1E9E])) == "ss"
+    assert eq_fold("MASSE", "Maße")
+    assert !eq_fold("abc", "abd")
+}
+
+// ---------------------------------------------------------------------------
+// Normalization
+// ---------------------------------------------------------------------------
+
+test "normalization against NormalizationTest vectors" {
+    let lines = split_lines(NORM_VECTORS)
+    assert lines.len() > 2000
+    for line in lines {
+        let f = split_on(line, 59u8)
+        assert f.len() >= 5
+        let c1 = cps_to_str(parse_cps(f[0]))
+        let c2 = cps_to_str(parse_cps(f[1]))
+        let c3 = cps_to_str(parse_cps(f[2]))
+        let c4 = cps_to_str(parse_cps(f[3]))
+        let c5 = cps_to_str(parse_cps(f[4]))
+        assert nfc(c1) == c2
+        assert nfc(c2) == c2
+        assert nfc(c3) == c2
+        assert nfc(c4) == c4
+        assert nfc(c5) == c4
+        assert nfd(c1) == c3
+        assert nfd(c2) == c3
+        assert nfd(c3) == c3
+        assert nfd(c4) == c5
+        assert nfd(c5) == c5
+        assert nfkc(c1) == c4
+        assert nfkc(c2) == c4
+        assert nfkc(c3) == c4
+        assert nfkc(c4) == c4
+        assert nfkc(c5) == c4
+        assert nfkd(c1) == c5
+        assert nfkd(c2) == c5
+        assert nfkd(c3) == c5
+        assert nfkd(c4) == c5
+        assert nfkd(c5) == c5
+    }
+    assert nfc(cps_to_str([0x65, 0x301])) == "é"
+    assert nfd("é") == cps_to_str([0x65, 0x301])
+    assert nfd("가") == cps_to_str([0x1100, 0x1161])
+    assert nfc(cps_to_str([0x1100, 0x1161])) == "가"
+    assert nfkc("ﬁ") == "fi"
+    assert nfkd(cps_to_str([0x2460])) == "1"
+    assert nfc(cps_to_str([0x65, 0x301])) == "é"
+    assert normalize("é", .Nfc) == "é"
+    assert normalize("é", .Nfd) == cps_to_str([0x65, 0x301])
+    assert is_normalized("é", .Nfc)
+    assert !is_normalized("é", .Nfd)
+}
+
+// ---------------------------------------------------------------------------
+// Segmentation
+// ---------------------------------------------------------------------------
+
+priv fn break_test_vector(line: str) -> (str, Vec<u64>) {
+    let toks = split_on(line, 32u8)
+    let cps: Vec<u32> = Vec.new()
+    let breaks: Vec<u64> = Vec.new()
+    let byte_at: u64 = 0
+    for t in toks {
+        if t.len() == 0 { continue }
+        if t == "|" {
+            breaks.push(byte_at)
+        } else if t == "-" {
+            // no boundary
+        } else {
+            let cp = parse_hex(t)
+            cps.push(cp)
+            byte_at += codepoint_len(cp)
+        }
+    }
+    (cps_to_str(cps), breaks)
+}
+
+test "grapheme clusters against GraphemeBreakTest" {
+    let lines = split_lines(GRAPHEME_VECTORS)
+    assert lines.len() > 1100
+    for line in lines {
+        let (s, expected) = break_test_vector(line)
+        let got = grapheme_breaks(s)
+        assert vec_u64_eq(got, expected)
+        assert grapheme_count(s) == expected.len() - 1
+    }
+    let e_acute = cps_to_str([0x65, 0x301])
+    assert grapheme_count(e_acute) == 1
+    assert grapheme_count("a") == 1
+    assert grapheme_count("aé") == 2
+    let family = cps_to_str([0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467])
+    assert grapheme_count(family) == 1
+    let flag = cps_to_str([0x1F1F4, 0x1F1F2])
+    assert grapheme_count(flag) == 1
+    let flags3 = cps_to_str([0x1F1F4, 0x1F1F2, 0x1F1F4])
+    assert grapheme_count(flags3) == 2
+    let conjunct = cps_to_str([0x915, 0x94D, 0x937])
+    assert grapheme_count(conjunct) == 1
+    let gs = graphemes("aé😀")
+    assert gs.len() == 3
+    assert gs[0] == "a"
+    assert gs[2] == "😀"
+    assert next_grapheme("aé", 0) == 1
+    assert next_grapheme("aé", 1) == 3
+    assert next_grapheme("aé", 3) == 3
+    assert grapheme_count("") == 0
+}
+
+test "word boundaries against WordBreakTest" {
+    let lines = split_lines(WORD_VECTORS)
+    assert lines.len() > 1700
+    for line in lines {
+        let (s, expected) = break_test_vector(line)
+        let got = word_breaks(s)
+        assert vec_u64_eq(got, expected)
+        assert word_count(s) == expected.len() - 1
+    }
+    assert word_count("Hello, world!") == 5
+    assert word_count("can't") == 1
+    assert word_count("3.14") == 1
+    let ws = words("Hello, world!")
+    assert ws.len() == 5
+    assert ws[0] == "Hello"
+    assert ws[4] == "!"
+    assert word_count("") == 0
+}
+
+// ---------------------------------------------------------------------------
+// Bidi
+// ---------------------------------------------------------------------------
+
+test "bidi classes and mirroring" {
+    assert bidi_class('a') == BIDI_L
+    assert bidi_class(0x05D0) == BIDI_R
+    assert bidi_class(0x0627) == BIDI_AL
+    assert bidi_class('1') == BIDI_EN
+    assert bidi_class(0x0660) == BIDI_AN
+    assert bidi_class(0x0301) == BIDI_NSM
+    assert bidi_class(0x202B) == BIDI_RLE
+    assert bidi_class_name(BIDI_AN) == "AN"
+    assert bidi_class_name(BIDI_RLI) == "RLI"
+    assert bidi_mirror('(') == ')'
+    assert bidi_mirror(')') == '('
+    assert bidi_mirror('a') == 'a'
+    assert bidi_paragraph_level("hello") == 0
+    assert bidi_paragraph_level(cps_to_str([0x5D0])) == 1
+    assert bidi_paragraph_level(cps_to_str([0x2067, 0x5D0, 0x2069, 0x61])) == 0
+    assert bidi_reorder("abc", 0) == "abc"
+    assert bidi_reorder(cps_to_str([0x5D0, 0x5D1, 0x5D2]), 1) == cps_to_str([0x5D2, 0x5D1, 0x5D0])
+}
+
+test "bidi reordering against BidiCharacterTest vectors" {
+    let lines = split_lines(BIDI_VECTORS)
+    assert lines.len() > 500
+    for line in lines {
+        let f = split_on(line, 59u8)
+        assert f.len() == 5
+        let cps = parse_cps(f[0])
+        let s = cps_to_str(cps)
+        let dir = parse_dec(f[1])
+        let exp_para = parse_dec(f[2])
+        let base: u8 = if dir == 2 {
+            let p = bidi_paragraph_level(s)
+            assert p.to_u64() == exp_para
+            p
+        } else {
+            assert dir == exp_para
+            dir.to_u8()
+        }
+        let r = bidi_analyze(s, base)
+        let lv = split_on(f[3], 32u8)
+        assert r.levels.len() == cps.len()
+        let k: u64 = 0
+        for tok in lv {
+            if tok.len() == 0 { continue }
+            if tok == "x" {
+                assert r.levels[k] == 255u8
+            } else {
+                assert r.levels[k].to_u64() == parse_dec(tok)
+            }
+            k += 1
+        }
+        assert k == cps.len()
+        let ord_toks = split_on(f[4], 32u8)
+        let exp_order: Vec<u64> = Vec.new()
+        for tok in ord_toks {
+            if tok.len() > 0 { exp_order.push(parse_dec(tok)) }
+        }
+        assert vec_u64_eq(r.order, exp_order)
+        let vis = bidi_reorder(s, base)
+        let exp_vis = std.bytes.Bytes.new()
+        for i in 0..exp_order.len() {
+            encode_codepoint(mut exp_vis, cps[exp_order[i]])
+        }
+        assert vis == (exp_vis.to_str() ?? "")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IDNA
+// ---------------------------------------------------------------------------
+
+test "idna mapping and punycode against IdnaTestV2 vectors" {
+    let lines = split_lines(IDNA_VECTORS)
+    assert lines.len() > 100
+    for line in lines {
+        let f = split_on(line, 124u8)
+        assert f.len() == 3
+        let src = cps_to_str(parse_cps(f[0]))
+        let uni = cps_to_str(parse_cps(f[1]))
+        let asc = cps_to_str(parse_cps(f[2]))
+        assert opt_str_eq(idna_to_unicode(src), uni)
+        assert opt_str_eq(idna_to_ascii(src), asc)
+    }
+    assert opt_str_eq(punycode_encode("bücher"), "bcher-kva")
+    assert opt_str_eq(punycode_decode("bcher-kva"), "bücher")
+    assert opt_str_eq(idna_to_ascii("Bücher.DE"), "xn--bcher-kva.de")
+    assert opt_str_eq(idna_to_ascii("faß.de"), "xn--fa-hia.de")
+    assert opt_str_eq(idna_to_unicode("xn--bcher-kva.de"), "bücher.de")
+    assert opt_str_eq(idna_to_ascii("example.com."), "example.com.")
+    assert opt_str_eq(idna_to_ascii("☕"), "xn--53h")
+    assert opt_str_eq(idna_map("Bücher.DE"), "bücher.de")
+    let bad = cps_to_str([0x80])
+    assert idna_map(bad) is .None
+    assert idna_to_ascii(bad) is .None
+    assert punycode_decode("a!") is .None
+    assert idna_to_ascii("") is .None
+    assert idna_to_ascii(".example.com") is .None
+}
+
+
+
+

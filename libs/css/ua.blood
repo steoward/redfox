@@ -1,0 +1,41 @@
+namespace css
+
+/// Expanded user-agent stylesheet (HTML rendering defaults): block/inline/
+/// inline-block display classes, hidden attribute, heading sizes and weights,
+/// bold/italic/monospace semantic elements, link colour, list defaults and
+/// list indentation. UA block margins stay 0 (matching the spine layout/paint
+/// tests' documented geometry); author rules can add margins.
+const UA_CSS: str = r#"
+html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, pre, hr, figure, figcaption, main, header, footer, nav, section, article, aside, address, details, summary, form, fieldset, legend, table, thead, tbody, tfoot, tr, td, th, caption, dialog, hgroup, search, menu, dir, center { display: block; }
+head, style, script, title, meta, link, noscript, template, base, param, source, track, datalist, area { display: none; }
+span, a, strong, em, b, i, small, code, label, br, u, s, sub, sup, mark, abbr, cite, q, dfn, kbd, samp, var, time, big, tt, strike, del, ins, font, wbr, bdi, bdo, ruby, rt, rp { display: inline; }
+img, button, input, select, textarea, meter, progress, canvas, video, audio, iframe, object, embed, svg { display: inline-block; }
+[hidden] { display: none; }
+h1 { font-size: 2em; font-weight: bold; }
+h2 { font-size: 1.5em; font-weight: bold; }
+h3 { font-size: 1.17em; font-weight: bold; }
+h4 { font-weight: bold; }
+h5 { font-size: 0.83em; font-weight: bold; }
+h6 { font-size: 0.67em; font-weight: bold; }
+b, strong, th { font-weight: bold; }
+em, i, cite, dfn, var, address { font-style: italic; }
+code, pre, kbd, samp, tt { font-family: monospace; }
+pre { white-space: pre; }
+small { font-size: 0.83em; }
+big { font-size: 1.17em; }
+u, ins { text-decoration: underline; }
+s, strike, del { text-decoration: line-through; }
+a { color: #0000ee; text-decoration: underline; }
+ul, ol { padding-left: 40px; }
+ul { list-style-type: disc; }
+ol { list-style-type: decimal; }
+blockquote { padding-left: 40px; }
+figure { padding-left: 40px; }
+hr { border: 1px solid #808080; }
+"#
+
+/// The expanded user-agent stylesheet as a `StyleSheet` (parsed from the same
+/// rules `compute` applies at UA origin, lowest cascade priority).
+pub fn ua_stylesheet() -> StyleSheet {
+    parse(UA_CSS)
+}

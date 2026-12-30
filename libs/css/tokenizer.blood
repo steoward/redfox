@@ -1,0 +1,515 @@
+namespace css
+
+/// CSS Syntax 3 token kinds. `BadString`/`BadUrl` are parse errors that the
+/// parser drops; match operators are `IncludeMatch` (`~=`), `DashMatch` (`|=`),
+/// `PrefixMatch` (`^=`), `SuffixMatch` (`$=`), `SubstringMatch` (`*=`) and
+/// `Column` (`||`).
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Ident,
+    Function,
+    AtKeyword,
+    Hash,
+    String,
+    BadString,
+    Url,
+    BadUrl,
+    Delim,
+    Number,
+    Percentage,
+    Dimension,
+    Whitespace,
+    Cdo,
+    Cdc,
+    Colon,
+    Semicolon,
+    Comma,
+    LBracket,
+    RBracket,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    IncludeMatch,
+    DashMatch,
+    PrefixMatch,
+    SuffixMatch,
+    SubstringMatch,
+    Column,
+    Eof,
+}
+
+/// One CSS token with its decoded value (`text`), numeric payload (`number`,
+/// `unit`) and source byte span (`start`..`end`). For `Dimension` tokens `text`
+/// is the numeric part and `unit` the unit; for `Percentage` `unit` is `"%"`.
+/// For `Function` tokens `text` is the name without `(` and `end` includes `(`.
+@derive(Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub text: str,
+    pub number: f64,
+    pub unit: str,
+    pub hash_id: bool,
+    pub start: u64,
+    pub end: u64,
+}
+
+fn tok_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn tok_is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn tok_hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u32() + 10
+    } else {
+        (b - 'A').to_u32() + 10
+    }
+}
+
+fn tok_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\t'
+}
+
+fn tok_is_name_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80
+}
+
+fn tok_is_name(b: u8) -> bool {
+    tok_is_name_start(b) || tok_is_digit(b) || b == '-'
+}
+
+fn tok_valid_escape(s: str, i: u64) -> bool {
+    if i + 1 >= s.len() { return false }
+    s.byte(i) == '\\' && s.byte(i + 1) != '\n'
+}
+
+fn tok_starts_ident(s: str, i: u64) -> bool {
+    let n = s.len()
+    if i >= n { return false }
+    let b = s.byte(i)
+    if b == '-' {
+        if i + 1 >= n { return false }
+        let b1 = s.byte(i + 1)
+        return tok_is_name_start(b1) || b1 == '-' || tok_valid_escape(s, i + 1)
+    }
+    if tok_is_name_start(b) { return true }
+    tok_valid_escape(s, i)
+}
+
+fn tok_starts_number(s: str, i: u64) -> bool {
+    let n = s.len()
+    if i >= n { return false }
+    let b = s.byte(i)
+    if b == '+' || b == '-' {
+        if i + 1 < n && tok_is_digit(s.byte(i + 1)) { return true }
+        return i + 2 < n && s.byte(i + 1) == '.' && tok_is_digit(s.byte(i + 2))
+    }
+    if b == '.' {
+        return i + 1 < n && tok_is_digit(s.byte(i + 1))
+    }
+    tok_is_digit(b)
+}
+
+/// Preprocessing per CSS Syntax 3 §3.3: CRLF/CR/FF become LF and NUL becomes U+FFFD.
+fn tok_preprocess(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        let b = input.byte(i)
+        if b == '\r' {
+            out.push_byte('\n')
+            if i + 1 < n && input.byte(i + 1) == '\n' { i += 2 } else { i += 1 }
+        } else if b == 12 {
+            out.push_byte('\n')
+            i += 1
+        } else if b == 0 {
+            let _w = out.push_scalar(0xFFFD)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Consumes an escape (the backslash is at `at - 1`, `at` is the byte after it)
+/// and appends the decoded scalar to `out`. Returns the index after the escape.
+fn tok_push_escape(s: str, at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = s.len()
+    if at >= n {
+        let _w = out.push_scalar(0xFFFD)
+        return at
+    }
+    let b = s.byte(at)
+    if tok_is_hex(b) {
+        let i = at
+        let cp: u32 = 0
+        let count: u64 = 0
+        while i < n && count < 6 && tok_is_hex(s.byte(i)) {
+            cp = cp * 16 + tok_hex_val(s.byte(i))
+            i += 1
+            count += 1
+        }
+        if i < n && tok_is_ws(s.byte(i)) { i += 1 }
+        let scalar = if cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF { 0xFFFD } else { cp }
+        let _w = out.push_scalar(scalar)
+        return i
+    }
+    if b < 0x80 {
+        out.push_byte(b)
+        return at + 1
+    }
+    let len: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+    let i = at
+    let end = if at + len > n { n } else { at + len }
+    while i < end {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    i
+}
+
+fn tok_read_name(s: str, start: u64) -> (str, u64) {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if tok_is_name(b) {
+            out.push_byte(b)
+            i += 1
+        } else if tok_valid_escape(s, i) {
+            i = tok_push_escape(s, i + 1, mut out)
+        } else {
+            break
+        }
+    }
+    (out.to_str() ?? "", i)
+}
+
+fn tok_read_string(s: str, start: u64, quote: u8) -> (str, u64, bool) {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b == quote {
+            return (out.to_str() ?? "", i + 1, false)
+        }
+        if b == '\n' {
+            return (out.to_str() ?? "", i, true)
+        }
+        if b == '\\' {
+            if i + 1 >= n {
+                i += 1
+            } else if s.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i = tok_push_escape(s, i + 1, mut out)
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    (out.to_str() ?? "", i, false)
+}
+
+fn tok_bad_url_remnants(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b == ')' { return i + 1 }
+        if b == '\\' && i + 1 < n { i += 2 } else { i += 1 }
+    }
+    i
+}
+
+fn tok_read_url(s: str, start: u64) -> (str, u64, bool) {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i = start
+    while i < n && tok_is_ws(s.byte(i)) { i += 1 }
+    while i < n {
+        let b = s.byte(i)
+        if b == ')' {
+            return (out.to_str() ?? "", i + 1, false)
+        }
+        if tok_is_ws(b) {
+            while i < n && tok_is_ws(s.byte(i)) { i += 1 }
+            if i >= n { return (out.to_str() ?? "", i, false) }
+            if s.byte(i) == ')' { return (out.to_str() ?? "", i + 1, false) }
+            let j = tok_bad_url_remnants(s, i)
+            return (out.to_str() ?? "", j, true)
+        }
+        if b == '"' || b == '\'' || b == '(' || b < 0x20 || b == 0x7f {
+            let j = tok_bad_url_remnants(s, i)
+            return (out.to_str() ?? "", j, true)
+        }
+        if b == '\\' {
+            if tok_valid_escape(s, i) {
+                i = tok_push_escape(s, i + 1, mut out)
+            } else {
+                let j = tok_bad_url_remnants(s, i)
+                return (out.to_str() ?? "", j, true)
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    (out.to_str() ?? "", i, false)
+}
+
+fn tok_parse_f64(raw: str) -> f64 {
+    let n = raw.len()
+    let i: u64 = 0
+    let neg = false
+    if i < n && (raw.byte(i) == '+' || raw.byte(i) == '-') {
+        neg = raw.byte(i) == '-'
+        i += 1
+    }
+    let val: f64 = 0.0
+    while i < n && tok_is_digit(raw.byte(i)) {
+        val = val * 10.0 + (raw.byte(i) - '0').to_f64()
+        i += 1
+    }
+    if i < n && raw.byte(i) == '.' {
+        i += 1
+        let scale: f64 = 0.1
+        while i < n && tok_is_digit(raw.byte(i)) {
+            val = val + (raw.byte(i) - '0').to_f64() * scale
+            scale = scale * 0.1
+            i += 1
+        }
+    }
+    if i < n && (raw.byte(i) == 'e' || raw.byte(i) == 'E') {
+        i += 1
+        let eneg = false
+        if i < n && (raw.byte(i) == '+' || raw.byte(i) == '-') {
+            eneg = raw.byte(i) == '-'
+            i += 1
+        }
+        let exp: u64 = 0
+        while i < n && tok_is_digit(raw.byte(i)) {
+            exp = exp * 10 + (raw.byte(i) - '0').to_u64()
+            i += 1
+        }
+        let e: u64 = 0
+        while e < exp {
+            if eneg { val = val / 10.0 } else { val = val * 10.0 }
+            e += 1
+        }
+    }
+    if neg { -val } else { val }
+}
+
+fn tok_scan_number(s: str, start: u64) -> (f64, u64) {
+    let n = s.len()
+    let i = start
+    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+    while i < n && tok_is_digit(s.byte(i)) { i += 1 }
+    if i + 1 < n && s.byte(i) == '.' && tok_is_digit(s.byte(i + 1)) {
+        i += 1
+        while i < n && tok_is_digit(s.byte(i)) { i += 1 }
+    }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let j = i + 1
+        let k = if j < n && (s.byte(j) == '+' || s.byte(j) == '-') { j + 1 } else { j }
+        if k < n && tok_is_digit(s.byte(k)) {
+            i = k
+            while i < n && tok_is_digit(s.byte(i)) { i += 1 }
+        }
+    }
+    let value = tok_parse_f64(s[start..i])
+    (value, i)
+}
+
+fn tok_make(kind: TokenKind, text: str, start: u64, end: u64) -> Token {
+    Token { kind, text: text.clone(), number: 0.0, unit: "", hash_id: false, start, end }
+}
+
+fn tok_consume_ident_like(s: str, start: u64, mut out: Vec<Token>) -> u64 {
+    let n = s.len()
+    let (name, next) = tok_read_name(s, start)
+    let i = next
+    if i < n && s.byte(i) == '(' {
+        if unicode.to_lower_ascii(name) == "url" {
+            let j = i + 1
+            while j < n && tok_is_ws(s.byte(j)) { j += 1 }
+            if j < n && (s.byte(j) == '"' || s.byte(j) == '\'') {
+                out.push(Token { kind: TokenKind.Function, text: name, number: 0.0, unit: "", hash_id: false, start, end: i + 1 })
+                return i + 1
+            }
+            let (url, end, bad) = tok_read_url(s, i + 1)
+            let kind = if bad { TokenKind.BadUrl } else { TokenKind.Url }
+            out.push(Token { kind, text: url, number: 0.0, unit: "", hash_id: false, start, end })
+            return end
+        }
+        out.push(Token { kind: TokenKind.Function, text: name, number: 0.0, unit: "", hash_id: false, start, end: i + 1 })
+        return i + 1
+    }
+    out.push(Token { kind: TokenKind.Ident, text: name, number: 0.0, unit: "", hash_id: false, start, end: i })
+    i
+}
+
+fn tok_consume_numeric(s: str, start: u64, mut out: Vec<Token>) -> u64 {
+    let n = s.len()
+    let (value, next) = tok_scan_number(s, start)
+    let num_text = s[start..next].clone()
+    let i = next
+    if tok_starts_ident(s, i) {
+        let (unit, end) = tok_read_name(s, i)
+        out.push(Token { kind: TokenKind.Dimension, text: num_text, number: value, unit, hash_id: false, start, end })
+        return end
+    }
+    if i < n && s.byte(i) == '%' {
+        out.push(Token { kind: TokenKind.Percentage, text: num_text, number: value, unit: "%", hash_id: false, start, end: i + 1 })
+        return i + 1
+    }
+    out.push(Token { kind: TokenKind.Number, text: num_text, number: value, unit: "", hash_id: false, start, end: i })
+    i
+}
+
+/// Tokenizes CSS source text per CSS Syntax 3 (comments are dropped; whitespace
+/// runs coalesce into one `Whitespace` token; strings, escapes, `url()`, hashes,
+/// numbers/dimensions/percentages, functions, at-keywords and match operators
+/// are tokenized). Always ends with one `Eof` token.
+pub fn tokenize(input: str) -> Vec<Token> {
+    let s = tok_preprocess(input)
+    let n = s.len()
+    let out = Vec.new<Token>()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        let b = s.byte(i)
+        if tok_is_ws(b) {
+            while i < n && tok_is_ws(s.byte(i)) { i += 1 }
+            out.push(tok_make(TokenKind.Whitespace, " ", start, i))
+        } else if b == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            let end = s.find_from("*/", i + 2) ?? u64.MAX
+            if end == u64.MAX { i = n } else { i = end + 2 }
+        } else if b == '"' || b == '\'' {
+            let (text, next, bad) = tok_read_string(s, i + 1, b)
+            i = next
+            let kind = if bad { TokenKind.BadString } else { TokenKind.String }
+            out.push(tok_make(kind, text, start, i))
+        } else if b == '#' {
+            if i + 1 < n && (tok_is_name(s.byte(i + 1)) || tok_valid_escape(s, i + 1)) {
+                let is_id = tok_starts_ident(s, i + 1)
+                let (name, next) = tok_read_name(s, i + 1)
+                i = next
+                out.push(Token { kind: TokenKind.Hash, text: name, number: 0.0, unit: "", hash_id: is_id, start, end: i })
+            } else {
+                i += 1
+                out.push(tok_make(TokenKind.Delim, "#", start, i))
+            }
+        } else if b == '(' {
+            i += 1
+            out.push(tok_make(TokenKind.LParen, "(", start, i))
+        } else if b == ')' {
+            i += 1
+            out.push(tok_make(TokenKind.RParen, ")", start, i))
+        } else if b == '[' {
+            i += 1
+            out.push(tok_make(TokenKind.LBracket, "[", start, i))
+        } else if b == ']' {
+            i += 1
+            out.push(tok_make(TokenKind.RBracket, "]", start, i))
+        } else if b == '{' {
+            i += 1
+            out.push(tok_make(TokenKind.LBrace, "{", start, i))
+        } else if b == '}' {
+            i += 1
+            out.push(tok_make(TokenKind.RBrace, "}", start, i))
+        } else if b == ',' {
+            i += 1
+            out.push(tok_make(TokenKind.Comma, ",", start, i))
+        } else if b == ':' {
+            i += 1
+            out.push(tok_make(TokenKind.Colon, ":", start, i))
+        } else if b == ';' {
+            i += 1
+            out.push(tok_make(TokenKind.Semicolon, ";", start, i))
+        } else if b == '+' || b == '.' {
+            if tok_starts_number(s, i) {
+                i = tok_consume_numeric(s, start, mut out)
+            } else {
+                i += 1
+                out.push(tok_make(TokenKind.Delim, s[start..i].clone(), start, i))
+            }
+        } else if b == '-' {
+            if tok_starts_number(s, i) {
+                i = tok_consume_numeric(s, start, mut out)
+            } else if i + 2 < n && s.byte(i + 1) == '-' && s.byte(i + 2) == '>' {
+                i += 3
+                out.push(tok_make(TokenKind.Cdc, "-->", start, i))
+            } else if tok_starts_ident(s, i) {
+                i = tok_consume_ident_like(s, start, mut out)
+            } else {
+                i += 1
+                out.push(tok_make(TokenKind.Delim, "-", start, i))
+            }
+        } else if b == '<' {
+            if i + 3 < n && s.byte(i + 1) == '!' && s.byte(i + 2) == '-' && s.byte(i + 3) == '-' {
+                i += 4
+                out.push(tok_make(TokenKind.Cdo, "<!--", start, i))
+            } else {
+                i += 1
+                out.push(tok_make(TokenKind.Delim, "<", start, i))
+            }
+        } else if b == '@' {
+            if tok_starts_ident(s, i + 1) {
+                let (name, next) = tok_read_name(s, i + 1)
+                i = next
+                out.push(Token { kind: TokenKind.AtKeyword, text: name, number: 0.0, unit: "", hash_id: false, start, end: i })
+            } else {
+                i += 1
+                out.push(tok_make(TokenKind.Delim, "@", start, i))
+            }
+        } else if b == '\\' {
+            if tok_valid_escape(s, i) {
+                i = tok_consume_ident_like(s, start, mut out)
+            } else {
+                i += 1
+                out.push(tok_make(TokenKind.Delim, "\\", start, i))
+            }
+        } else if tok_is_digit(b) {
+            i = tok_consume_numeric(s, start, mut out)
+        } else if tok_is_name_start(b) {
+            i = tok_consume_ident_like(s, start, mut out)
+        } else if b == '~' && i + 1 < n && s.byte(i + 1) == '=' {
+            i += 2
+            out.push(tok_make(TokenKind.IncludeMatch, "~=", start, i))
+        } else if b == '|' && i + 1 < n && s.byte(i + 1) == '=' {
+            i += 2
+            out.push(tok_make(TokenKind.DashMatch, "|=", start, i))
+        } else if b == '|' && i + 1 < n && s.byte(i + 1) == '|' {
+            i += 2
+            out.push(tok_make(TokenKind.Column, "||", start, i))
+        } else if b == '^' && i + 1 < n && s.byte(i + 1) == '=' {
+            i += 2
+            out.push(tok_make(TokenKind.PrefixMatch, "^=", start, i))
+        } else if b == '$' && i + 1 < n && s.byte(i + 1) == '=' {
+            i += 2
+            out.push(tok_make(TokenKind.SuffixMatch, "$=", start, i))
+        } else if b == '*' && i + 1 < n && s.byte(i + 1) == '=' {
+            i += 2
+            out.push(tok_make(TokenKind.SubstringMatch, "*=", start, i))
+        } else {
+            i += 1
+            out.push(tok_make(TokenKind.Delim, s[start..i].clone(), start, i))
+        }
+    }
+    out.push(Token { kind: TokenKind.Eof, text: "", number: 0.0, unit: "", hash_id: false, start: n, end: n })
+    out
+}

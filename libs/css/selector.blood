@@ -1,0 +1,876 @@
+namespace css
+
+@derive(Copy, Eq, Show)
+pub enum Combinator {
+    Descendant,
+    Child,
+    Adjacent,
+    General,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AttrOp {
+    Exists,
+    Equals,
+    Includes,
+    DashMatch,
+    Prefix,
+    Suffix,
+    Substring,
+}
+
+@derive(Eq, Show)
+pub struct AttrSelector {
+    pub name: str,
+    pub op: AttrOp,
+    pub value: str,
+    pub case_insensitive: bool,
+}
+
+@derive(Eq, Show)
+pub enum PseudoClass {
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
+    NthChild { a: i64, b: i64 },
+    NthLastChild { a: i64, b: i64 },
+    NthOfType { a: i64, b: i64 },
+    NthLastOfType { a: i64, b: i64 },
+    Hover,
+    Focus,
+    Active,
+    Link,
+    Visited,
+    Checked,
+    Disabled,
+    Enabled,
+    Empty,
+    Root,
+    Not { selectors: Vec<ComplexSelector> },
+    Is { selectors: Vec<ComplexSelector> },
+    Where { selectors: Vec<ComplexSelector> },
+    Has { selectors: Vec<ComplexSelector> },
+    Unknown,
+}
+
+@derive(Eq, Show)
+pub struct CompoundSelector {
+    pub tag: str,
+    pub ids: Vec<str>,
+    pub classes: Vec<str>,
+    pub attrs: Vec<AttrSelector>,
+    pub pseudos: Vec<PseudoClass>,
+    pub pseudo_element: str,
+}
+
+@derive(Eq, Show)
+pub struct ComplexSelector {
+    pub compounds: Vec<CompoundSelector>,
+    pub combinators: Vec<Combinator>,
+}
+
+struct SelScan {
+    s: str,
+    i: u64,
+    n: u64,
+}
+
+fn sel_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\t' || b == '\r'
+}
+
+fn sel_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' || b >= 0x80
+}
+
+fn sel_ident_char(b: u8) -> bool {
+    sel_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+fn sel_skip_ws(mut sc: SelScan) -> bool {
+    let skipped = false
+    while sc.i < sc.n && sel_is_ws(sc.s.byte(sc.i)) {
+        sc.i += 1
+        skipped = true
+    }
+    skipped
+}
+
+fn sel_read_ident(mut sc: SelScan) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let start_i = sc.i
+    while sc.i < sc.n {
+        let b = sc.s.byte(sc.i)
+        if sel_ident_char(b) {
+            out.push_byte(b)
+            sc.i += 1
+        } else if b == '\\' && sc.i + 1 < sc.n {
+            sc.i = tok_push_escape(sc.s, sc.i + 1, mut out)
+        } else {
+            break
+        }
+    }
+    if sc.i == start_i { return .None }
+    .Some(out.to_str() ?? "")
+}
+
+fn sel_read_string(mut sc: SelScan) -> Option<str> {
+    if sc.i >= sc.n { return .None }
+    let q = sc.s.byte(sc.i)
+    if q != '"' && q != '\'' { return .None }
+    sc.i += 1
+    let out = std.bytes.Bytes.new()
+    while sc.i < sc.n {
+        let b = sc.s.byte(sc.i)
+        if b == q {
+            sc.i += 1
+            return .Some(out.to_str() ?? "")
+        }
+        if b == '\\' && sc.i + 1 < sc.n {
+            sc.i = tok_push_escape(sc.s, sc.i + 1, mut out)
+        } else {
+            out.push_byte(b)
+            sc.i += 1
+        }
+    }
+    .None
+}
+
+fn sel_read_balanced(mut sc: SelScan) -> Option<str> {
+    if sc.i >= sc.n || sc.s.byte(sc.i) != '(' { return .None }
+    sc.i += 1
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 1
+    let quote: u8 = 0
+    while sc.i < sc.n {
+        let b = sc.s.byte(sc.i)
+        if quote != 0 {
+            out.push_byte(b)
+            if b == '\\' && sc.i + 1 < sc.n {
+                out.push_byte(sc.s.byte(sc.i + 1))
+                sc.i += 2
+            } else {
+                if b == quote { quote = 0 }
+                sc.i += 1
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            out.push_byte(b)
+            sc.i += 1
+        } else if b == '(' {
+            depth += 1
+            out.push_byte(b)
+            sc.i += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 {
+                sc.i += 1
+                return .Some(out.to_str() ?? "")
+            }
+            out.push_byte(b)
+            sc.i += 1
+        } else {
+            out.push_byte(b)
+            sc.i += 1
+        }
+    }
+    .None
+}
+
+fn sel_parse_i64(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let n = t.len()
+    let i: u64 = 0
+    let neg = false
+    if t.byte(i) == '+' {
+        i += 1
+    } else if t.byte(i) == '-' {
+        neg = true
+        i += 1
+    }
+    if i >= n { return .None }
+    let val: i64 = 0
+    while i < n {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        val = val * 10 + (b - '0').to_i64()
+        i += 1
+    }
+    if neg { .Some(-val) } else { .Some(val) }
+}
+
+fn sel_parse_nth(arg: str) -> Option<(i64, i64)> {
+    let low = unicode.to_lower_ascii(arg.trim())
+    let clean = std.bytes.Bytes.new()
+    let n = low.len()
+    let i: u64 = 0
+    while i < n {
+        let b = low.byte(i)
+        if !tok_is_ws(b) { clean.push_byte(b) }
+        i += 1
+    }
+    let s = clean.to_str() ?? ""
+    if s == "odd" { return .Some((2, 1)) }
+    if s == "even" { return .Some((2, 0)) }
+    if s.is_empty() { return .None }
+    let npos = s.find("n") ?? u64.MAX
+    if npos == u64.MAX {
+        let .Some(b) = sel_parse_i64(s) else { return .None }
+        return .Some((0, b))
+    }
+    let a_part = s[0..npos]
+    let a: i64 = if a_part.is_empty() || a_part == "+" {
+        1
+    } else if a_part == "-" {
+        -1
+    } else {
+        let .Some(x) = sel_parse_i64(a_part) else { return .None }
+        x
+    }
+    let b_part = s[npos + 1..]
+    let b: i64 = if b_part.is_empty() {
+        0
+    } else {
+        let .Some(x) = sel_parse_i64(b_part) else { return .None }
+        x
+    }
+    .Some((a, b))
+}
+
+fn sel_make_pseudo(name: str, has_arg: bool, arg: str) -> PseudoClass {
+    if has_arg {
+        if name == "not" {
+            return PseudoClass.Not { selectors: parse_selector_list(arg) }
+        }
+        if name == "is" || name == "matches" || name == "any" || name == "-webkit-any" {
+            return PseudoClass.Is { selectors: parse_selector_list(arg) }
+        }
+        if name == "where" {
+            return PseudoClass.Where { selectors: parse_selector_list(arg) }
+        }
+        if name == "has" {
+            return PseudoClass.Has { selectors: parse_selector_list(arg) }
+        }
+        if name == "nth-child" {
+            if sel_parse_nth(arg) is .Some(ab) {
+                return PseudoClass.NthChild { a: ab.0, b: ab.1 }
+            }
+            return PseudoClass.Unknown
+        }
+        if name == "nth-last-child" {
+            if sel_parse_nth(arg) is .Some(ab) {
+                return PseudoClass.NthLastChild { a: ab.0, b: ab.1 }
+            }
+            return PseudoClass.Unknown
+        }
+        if name == "nth-of-type" {
+            if sel_parse_nth(arg) is .Some(ab) {
+                return PseudoClass.NthOfType { a: ab.0, b: ab.1 }
+            }
+            return PseudoClass.Unknown
+        }
+        if name == "nth-last-of-type" {
+            if sel_parse_nth(arg) is .Some(ab) {
+                return PseudoClass.NthLastOfType { a: ab.0, b: ab.1 }
+            }
+            return PseudoClass.Unknown
+        }
+        return PseudoClass.Unknown
+    }
+    match name {
+        "first-child" => PseudoClass.FirstChild,
+        "last-child" => PseudoClass.LastChild,
+        "only-child" => PseudoClass.OnlyChild,
+        "first-of-type" => PseudoClass.FirstOfType,
+        "last-of-type" => PseudoClass.LastOfType,
+        "only-of-type" => PseudoClass.OnlyOfType,
+        "hover" => PseudoClass.Hover,
+        "focus" | "focus-visible" | "focus-within" => PseudoClass.Focus,
+        "active" => PseudoClass.Active,
+        "link" | "any-link" => PseudoClass.Link,
+        "visited" => PseudoClass.Visited,
+        "checked" => PseudoClass.Checked,
+        "disabled" => PseudoClass.Disabled,
+        "enabled" => PseudoClass.Enabled,
+        "empty" => PseudoClass.Empty,
+        "root" => PseudoClass.Root,
+        _ => PseudoClass.Unknown,
+    }
+}
+
+fn sel_parse_attr(mut sc: SelScan) -> Option<AttrSelector> {
+    let _ = sel_skip_ws(mut sc)
+    let .Some(name_raw) = sel_read_ident(mut sc) else { return .None }
+    let name = unicode.to_lower_ascii(name_raw)
+    let _ = sel_skip_ws(mut sc)
+    if sc.i < sc.n && sc.s.byte(sc.i) == ']' {
+        sc.i += 1
+        return .Some(AttrSelector { name, op: AttrOp.Exists, value: "", case_insensitive: false })
+    }
+    if sc.i >= sc.n { return .None }
+    let b = sc.s.byte(sc.i)
+    let op: AttrOp = AttrOp.Exists
+    if b == '=' {
+        op = AttrOp.Equals
+        sc.i += 1
+    } else if b == '~' && sc.i + 1 < sc.n && sc.s.byte(sc.i + 1) == '=' {
+        op = AttrOp.Includes
+        sc.i += 2
+    } else if b == '|' && sc.i + 1 < sc.n && sc.s.byte(sc.i + 1) == '=' {
+        op = AttrOp.DashMatch
+        sc.i += 2
+    } else if b == '^' && sc.i + 1 < sc.n && sc.s.byte(sc.i + 1) == '=' {
+        op = AttrOp.Prefix
+        sc.i += 2
+    } else if b == '$' && sc.i + 1 < sc.n && sc.s.byte(sc.i + 1) == '=' {
+        op = AttrOp.Suffix
+        sc.i += 2
+    } else if b == '*' && sc.i + 1 < sc.n && sc.s.byte(sc.i + 1) == '=' {
+        op = AttrOp.Substring
+        sc.i += 2
+    } else {
+        return .None
+    }
+    let _ = sel_skip_ws(mut sc)
+    if sc.i >= sc.n { return .None }
+    let vb = sc.s.byte(sc.i)
+    let value = ""
+    if vb == '"' || vb == '\'' {
+        let .Some(v) = sel_read_string(mut sc) else { return .None }
+        value = v
+    } else {
+        let .Some(v) = sel_read_ident(mut sc) else { return .None }
+        value = v
+    }
+    let _ = sel_skip_ws(mut sc)
+    let case_insensitive = false
+    if sc.i < sc.n {
+        let fb = sc.s.byte(sc.i)
+        if (fb == 'i' || fb == 'I' || fb == 's' || fb == 'S') && sc.i + 1 < sc.n && (sel_is_ws(sc.s.byte(sc.i + 1)) || sc.s.byte(sc.i + 1) == ']') {
+            if fb == 'i' || fb == 'I' { case_insensitive = true }
+            sc.i += 1
+            let _ = sel_skip_ws(mut sc)
+        }
+    }
+    if sc.i < sc.n && sc.s.byte(sc.i) == ']' {
+        sc.i += 1
+        return .Some(AttrSelector { name, op, value, case_insensitive })
+    }
+    .None
+}
+
+fn sel_parse_compound(mut sc: SelScan) -> Option<CompoundSelector> {
+    let tag = ""
+    let ids = Vec.new<str>()
+    let classes = Vec.new<str>()
+    let attrs = Vec.new<AttrSelector>()
+    let pseudos = Vec.new<PseudoClass>()
+    let pseudo_element = ""
+    let any = false
+    if sc.i < sc.n {
+        let b = sc.s.byte(sc.i)
+        if b == '*' {
+            tag = "*"
+            sc.i += 1
+            any = true
+        } else if sel_ident_start(b) || b == '\\' {
+            let .Some(name) = sel_read_ident(mut sc) else { return .None }
+            tag = unicode.to_lower_ascii(name)
+            any = true
+        }
+    }
+    let keep = true
+    while keep && sc.i < sc.n {
+        let b = sc.s.byte(sc.i)
+        if b == '#' {
+            sc.i += 1
+            let .Some(name) = sel_read_ident(mut sc) else { return .None }
+            ids.push(name)
+            any = true
+        } else if b == '.' {
+            sc.i += 1
+            let .Some(name) = sel_read_ident(mut sc) else { return .None }
+            classes.push(name)
+            any = true
+        } else if b == '[' {
+            sc.i += 1
+            let .Some(a) = sel_parse_attr(mut sc) else { return .None }
+            attrs.push(a)
+            any = true
+        } else if b == ':' {
+            sc.i += 1
+            let double = sc.i < sc.n && sc.s.byte(sc.i) == ':'
+            if double { sc.i += 1 }
+            let .Some(pname_raw) = sel_read_ident(mut sc) else { return .None }
+            let pname = unicode.to_lower_ascii(pname_raw)
+            if double || pname == "before" || pname == "after" || pname == "first-line" || pname == "first-letter" {
+                if sc.i < sc.n && sc.s.byte(sc.i) == '(' {
+                    let _ = sel_read_balanced(mut sc)
+                }
+                if pseudo_element.is_empty() { pseudo_element = pname }
+                any = true
+            } else {
+                let has_arg = false
+                let arg = ""
+                if sc.i < sc.n && sc.s.byte(sc.i) == '(' {
+                    has_arg = true
+                    let .Some(a) = sel_read_balanced(mut sc) else { return .None }
+                    arg = a
+                }
+                pseudos.push(sel_make_pseudo(pname, has_arg, arg))
+                any = true
+            }
+        } else {
+            keep = false
+        }
+    }
+    if !any { return .None }
+    .Some(CompoundSelector { tag, ids, classes, attrs, pseudos, pseudo_element })
+}
+
+fn sel_parse_complex(text: str) -> Option<ComplexSelector> {
+    let s = text.trim()
+    if s.is_empty() { return .None }
+    let slen = s.len()
+    let sc = SelScan { s, i: 0, n: slen }
+    let compounds = Vec.new<CompoundSelector>()
+    let combinators = Vec.new<Combinator>()
+    let _ = sel_skip_ws(mut sc)
+    let done = false
+    while !done {
+        let .Some(comp) = sel_parse_compound(mut sc) else { return .None }
+        compounds.push(comp)
+        let had_ws = sel_skip_ws(mut sc)
+        if sc.i >= sc.n {
+            done = true
+        } else {
+            let b = sc.s.byte(sc.i)
+            let comb = if b == '>' {
+                sc.i += 1
+                let _ = sel_skip_ws(mut sc)
+                Combinator.Child
+            } else if b == '+' {
+                sc.i += 1
+                let _ = sel_skip_ws(mut sc)
+                Combinator.Adjacent
+            } else if b == '~' {
+                sc.i += 1
+                let _ = sel_skip_ws(mut sc)
+                Combinator.General
+            } else if had_ws {
+                Combinator.Descendant
+            } else {
+                return .None
+            }
+            combinators.push(comb)
+        }
+    }
+    if compounds.is_empty() { return .None }
+    .Some(ComplexSelector { compounds, combinators })
+}
+
+fn sel_split_commas(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = text.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let depth: u64 = 0
+    let quote: u8 = 0
+    while i < n {
+        let b = text.byte(i)
+        if quote != 0 {
+            if b == '\\' && i + 1 < n {
+                i += 2
+            } else {
+                if b == quote { quote = 0 }
+                i += 1
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            i += 1
+        } else if b == '[' || b == '(' {
+            depth += 1
+            i += 1
+        } else if b == ']' || b == ')' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+        } else if b == ',' && depth == 0 {
+            out.push(text[start..i].clone())
+            start = i + 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[start..n].clone())
+    out
+}
+
+/// Parses a comma-separated selector list. Invalid entries are skipped.
+pub fn parse_selector_list(text: str) -> Vec<ComplexSelector> {
+    let out = Vec.new<ComplexSelector>()
+    for part in sel_split_commas(text) {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        if sel_parse_complex(t) is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+fn sel_siblings_and_index(doc: dom.Document, node: u64) -> (Vec<u64>, u64) {
+    let sibs = Vec.new<u64>()
+    let parent = doc.parent_of(node) ?? u64.MAX
+    if parent == u64.MAX {
+        sibs.push(node)
+        return (sibs, 0)
+    }
+    let kids = doc.children_of(parent)
+    let idx: u64 = u64.MAX
+    for k in 0..kids.len() {
+        let c = kids[k]
+        if doc.is_element(c) {
+            if c == node { idx = sibs.len() }
+            sibs.push(c)
+        }
+    }
+    (sibs, idx)
+}
+
+fn sel_prev_element(doc: dom.Document, node: u64) -> Option<u64> {
+    let (sibs, idx) = sel_siblings_and_index(doc, node)
+    if idx == u64.MAX || idx == 0 { return .None }
+    .Some(sibs[idx - 1])
+}
+
+fn sel_same_type_index(doc: dom.Document, node: u64) -> (u64, u64) {
+    let (sibs, _idx) = sel_siblings_and_index(doc, node)
+    let tag = unicode.to_lower_ascii(doc.tag_name(node))
+    let index: u64 = 0
+    let total: u64 = 0
+    for sib in sibs {
+        if unicode.to_lower_ascii(doc.tag_name(sib)) == tag {
+            if sib == node { index = total }
+            total += 1
+        }
+    }
+    (index, total)
+}
+
+fn sel_nth_matches(a: i64, b: i64, index_1based: i64) -> bool {
+    if a == 0 { return index_1based == b }
+    let diff = index_1based - b
+    if diff % a != 0 { return false }
+    let k = diff / a
+    k >= 0
+}
+
+fn sel_is_link(doc: dom.Document, node: u64) -> bool {
+    let tag = unicode.to_lower_ascii(doc.tag_name(node))
+    if tag != "a" && tag != "area" { return false }
+    doc.attribute(node, "href").is_some()
+}
+
+fn sel_match_attr(a: AttrSelector, doc: dom.Document, node: u64) -> bool {
+    let attr = doc.attribute(node, a.name)
+    if attr is .None { return false }
+    if a.op == AttrOp.Exists { return true }
+    let actual = attr ?? ""
+    let actual_cmp = if a.case_insensitive { unicode.to_lower_ascii(actual) } else { actual.clone() }
+    let value_cmp = if a.case_insensitive { unicode.to_lower_ascii(a.value) } else { a.value.clone() }
+    if a.op == AttrOp.Equals { return actual_cmp == value_cmp }
+    if a.op == AttrOp.DashMatch {
+        if actual_cmp == value_cmp { return true }
+        let pref = css_concat(value_cmp, "-")
+        return actual_cmp.starts_with(pref)
+    }
+    if a.op == AttrOp.Prefix { return actual_cmp.starts_with(value_cmp) }
+    if a.op == AttrOp.Suffix { return actual_cmp.ends_with(value_cmp) }
+    if a.op == AttrOp.Substring { return actual_cmp.contains(value_cmp) }
+    if a.op == AttrOp.Includes {
+        if value_cmp.is_empty() { return false }
+        for part in actual_cmp.split(" ") {
+            if part.trim() == value_cmp { return true }
+        }
+        return false
+    }
+    false
+}
+
+fn sel_match_pseudo(p: PseudoClass, doc: dom.Document, node: u64, ctx: Context) -> bool {
+    match p {
+        .FirstChild => {
+            let (_sibs, idx) = sel_siblings_and_index(doc, node)
+            idx == 0
+        },
+        .LastChild => {
+            let (sibs, idx) = sel_siblings_and_index(doc, node)
+            idx != u64.MAX && idx + 1 == sibs.len()
+        },
+        .OnlyChild => {
+            let (sibs, idx) = sel_siblings_and_index(doc, node)
+            idx == 0 && sibs.len() == 1
+        },
+        .FirstOfType => {
+            let (idx, total) = sel_same_type_index(doc, node)
+            total > 0 && idx == 0
+        },
+        .LastOfType => {
+            let (idx, total) = sel_same_type_index(doc, node)
+            total > 0 && idx + 1 == total
+        },
+        .OnlyOfType => {
+            let (_idx, total) = sel_same_type_index(doc, node)
+            total == 1
+        },
+        .NthChild { a, b } => {
+            let (_sibs, idx) = sel_siblings_and_index(doc, node)
+            if idx == u64.MAX { return false }
+            sel_nth_matches(a, b, idx.to_i64() + 1)
+        },
+        .NthLastChild { a, b } => {
+            let (sibs, idx) = sel_siblings_and_index(doc, node)
+            if idx == u64.MAX || sibs.len() == 0 { return false }
+            let from_end = (sibs.len() - idx).to_i64()
+            sel_nth_matches(a, b, from_end)
+        },
+        .NthOfType { a, b } => {
+            let (idx, total) = sel_same_type_index(doc, node)
+            if total == 0 { return false }
+            sel_nth_matches(a, b, idx.to_i64() + 1)
+        },
+        .NthLastOfType { a, b } => {
+            let (idx, total) = sel_same_type_index(doc, node)
+            if total == 0 { return false }
+            let from_end = (total - idx).to_i64()
+            sel_nth_matches(a, b, from_end)
+        },
+        .Hover => ctx.hover,
+        .Focus => ctx.focus,
+        .Active => ctx.active,
+        .Link => sel_is_link(doc, node) && !ctx.visited,
+        .Visited => sel_is_link(doc, node) && ctx.visited,
+        .Checked => doc.attribute(node, "checked").is_some() || (unicode.to_lower_ascii(doc.tag_name(node)) == "option" && doc.attribute(node, "selected").is_some()),
+        .Disabled => doc.attribute(node, "disabled").is_some(),
+        .Enabled => {
+            let tag = unicode.to_lower_ascii(doc.tag_name(node))
+            let control = tag == "button" || tag == "input" || tag == "select" || tag == "textarea" || tag == "option" || tag == "optgroup" || tag == "fieldset"
+            control && doc.attribute(node, "disabled").is_none()
+        },
+        .Empty => {
+            let kids = doc.children_of(node)
+            for c in kids {
+                match doc.nodes[c].kind {
+                    dom.NodeKind.Element { .. } => return false,
+                    dom.NodeKind.Text { data } => {
+                        if data.len() > 0 { return false }
+                    },
+                    _ => {},
+                }
+            }
+            true
+        },
+        .Root => {
+            let par = doc.parent_of(node)
+            if par is .Some(pid) {
+                if doc.is_element(pid) { return false }
+            }
+            true
+        },
+        .Not { selectors } => {
+            for s in selectors {
+                if sel_match_complex(s, doc, node, ctx) { return false }
+            }
+            true
+        },
+        .Is { selectors } => {
+            for s in selectors {
+                if sel_match_complex(s, doc, node, ctx) { return true }
+            }
+            false
+        },
+        .Where { selectors } => {
+            for s in selectors {
+                if sel_match_complex(s, doc, node, ctx) { return true }
+            }
+            false
+        },
+        .Has { .. } => false,
+        .Unknown => false,
+    }
+}
+
+fn sel_match_compound_ex(c: CompoundSelector, doc: dom.Document, node: u64, ctx: Context, allow_pseudo: bool) -> bool {
+    if !doc.is_element(node) { return false }
+    if !allow_pseudo && !c.pseudo_element.is_empty() { return false }
+    if !c.tag.is_empty() && c.tag != "*" {
+        if unicode.to_lower_ascii(doc.tag_name(node)) != c.tag { return false }
+    }
+    if !c.ids.is_empty() {
+        let nid = doc.id(node)
+        for want in c.ids {
+            if nid != want { return false }
+        }
+    }
+    for cls in c.classes {
+        if !doc.has_class(node, cls) { return false }
+    }
+    for a in c.attrs {
+        if !sel_match_attr(a, doc, node) { return false }
+    }
+    for p in c.pseudos {
+        if !sel_match_pseudo(p, doc, node, ctx) { return false }
+    }
+    true
+}
+
+fn sel_match_compound(c: CompoundSelector, doc: dom.Document, node: u64, ctx: Context) -> bool {
+    sel_match_compound_ex(c, doc, node, ctx, false)
+}
+
+fn sel_match_at(sel: ComplexSelector, idx: u64, doc: dom.Document, node: u64, ctx: Context, pseudo_target: i64) -> bool {
+    let allow = pseudo_target >= 0 && idx == pseudo_target.to_u64()
+    if !sel_match_compound_ex(sel.compounds[idx], doc, node, ctx, allow) { return false }
+    if idx == 0 { return true }
+    let comb = sel.combinators[idx - 1]
+    if comb == Combinator.Child {
+        let .Some(p) = doc.parent_of(node) else { return false }
+        if !doc.is_element(p) { return false }
+        return sel_match_at(sel, idx - 1, doc, p, ctx, pseudo_target)
+    }
+    if comb == Combinator.Descendant {
+        let cur = node
+        let guard: u64 = 0
+        while guard < 1024 {
+            let .Some(p) = doc.parent_of(cur) else { return false }
+            if doc.is_element(p) && sel_match_at(sel, idx - 1, doc, p, ctx, pseudo_target) { return true }
+            cur = p
+            guard += 1
+        }
+        return false
+    }
+    if comb == Combinator.Adjacent {
+        let .Some(sib) = sel_prev_element(doc, node) else { return false }
+        return sel_match_at(sel, idx - 1, doc, sib, ctx, pseudo_target)
+    }
+    let (sibs, pos) = sel_siblings_and_index(doc, node)
+    if pos == u64.MAX { return false }
+    let k = pos
+    while k > 0 {
+        k -= 1
+        if sel_match_at(sel, idx - 1, doc, sibs[k], ctx, pseudo_target) { return true }
+    }
+    false
+}
+
+fn sel_match_complex(sel: ComplexSelector, doc: dom.Document, node: u64, ctx: Context) -> bool {
+    let count = sel.compounds.len()
+    if count == 0 { return false }
+    if !sel.compounds[count - 1].pseudo_element.is_empty() { return false }
+    sel_match_at(sel, count - 1, doc, node, ctx, -1)
+}
+
+/// Matches a complex selector against an element (default context: 800x600
+/// viewport, no interaction state). Selector lists match if any entry matches.
+pub fn matches(selector: str, doc: dom.Document, node: u64) -> bool {
+    matches_with_state(selector, doc, node, default_context())
+}
+
+/// Like `matches`, with explicit viewport / interaction state for `:hover`,
+/// `:focus`, `:active`, `:visited`.
+pub fn matches_with_state(selector: str, doc: dom.Document, node: u64, ctx: Context) -> bool {
+    let sels = parse_selector_list(selector)
+    for s in sels {
+        if sel_match_complex(s, doc, node, ctx) { return true }
+    }
+    false
+}
+
+/// Matches a selector whose subject is the given pseudo-element (`"before"` or
+/// `"after"`) originating from `node`. The pseudo-element part is ignored for
+/// the subject compound.
+pub fn matches_pseudo(selector: str, doc: dom.Document, node: u64, pseudo: str) -> bool {
+    let want = unicode.to_lower_ascii(pseudo.trim())
+    let ctx = default_context()
+    let sels = parse_selector_list(selector)
+    for s in sels {
+        let count = s.compounds.len()
+        if count == 0 { continue }
+        let last = count - 1
+        if s.compounds[last].pseudo_element != want { continue }
+        if sel_match_at(s, last, doc, node, ctx, last.to_i64()) { return true }
+    }
+    false
+}
+
+fn sel_spec_gt(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    a.2 > b.2
+}
+
+fn sel_specificity_complex(c: ComplexSelector) -> (u64, u64, u64) {
+    let a: u64 = 0
+    let b: u64 = 0
+    let cc: u64 = 0
+    for comp in c.compounds {
+        a += comp.ids.len()
+        b += comp.classes.len() + comp.attrs.len()
+        if !comp.tag.is_empty() && comp.tag != "*" { cc += 1 }
+        if !comp.pseudo_element.is_empty() { cc += 1 }
+        for p in comp.pseudos {
+            let extra = match p {
+                .Not { selectors } => sel_spec_list_max(selectors),
+                .Is { selectors } => sel_spec_list_max(selectors),
+                .Where { .. } => (0u64, 0u64, 0u64),
+                .Has { selectors } => sel_spec_list_max(selectors),
+                _ => (0u64, 1u64, 0u64),
+            }
+            a += extra.0
+            b += extra.1
+            cc += extra.2
+        }
+    }
+    (a, b, cc)
+}
+
+fn sel_spec_list_max(sels: Vec<ComplexSelector>) -> (u64, u64, u64) {
+    let best: (u64, u64, u64) = (0, 0, 0)
+    for s in sels {
+        let sp = sel_specificity_complex(s)
+        if sel_spec_gt(sp, best) { best = sp }
+    }
+    best
+}
+
+fn sel_specificity_fallback(selector: str) -> (u64, u64, u64) {
+    let s = unicode.to_lower_ascii(selector)
+    let ids: u64 = 0
+    let classes: u64 = 0
+    let tags: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '#' { ids += 1 }
+        if b == '.' { classes += 1 }
+    }
+    for part in s.split(" ") {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        let first = t.byte(0)
+        if first != '#' && first != '.' && first != '*' { tags += 1 }
+    }
+    (ids, classes, tags)
+}
+
+/// Selector specificity as `(ids, classes/attributes/pseudo-classes, types/
+/// pseudo-elements)`. For selector lists, returns the highest specificity.
+/// `:where()` contributes zero; `:not()`/`:is()`/`:has()` contribute their most
+/// specific argument.
+pub fn specificity(selector: str) -> (u64, u64, u64) {
+    let sels = parse_selector_list(selector)
+    if sels.is_empty() { return sel_specificity_fallback(selector) }
+    sel_spec_list_max(sels)
+}

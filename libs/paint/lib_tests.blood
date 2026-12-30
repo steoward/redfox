@@ -17,6 +17,45 @@ fn page() -> (dom.Document, css.StyleSheet) {
     (d, sheet)
 }
 
+fn fill_op(x: i64, y: i64, w: i64, h: i64, color: core.Color) -> PaintOp {
+    PaintOp.FillRect { rect: core.Rect.new(x, y, w, h), color }
+}
+
+fn stack_page() -> (dom.Document, css.StyleSheet, Vec<u64>) {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append_child(0, html)
+    let body = d.create_element("body")
+    d.append_child(html, body)
+    let ids = Vec.new<u64>()
+    let neg = d.create_element("div")
+    d.set_attribute(neg, "id", "neg")
+    d.set_attribute(neg, "style", "position: relative; z-index: -1")
+    d.append_child(body, neg)
+    ids.push(neg)
+    let normal = d.create_element("div")
+    d.set_attribute(normal, "id", "normal")
+    d.append_child(body, normal)
+    ids.push(normal)
+    let pos2 = d.create_element("div")
+    d.set_attribute(pos2, "id", "pos2")
+    d.set_attribute(pos2, "style", "position: relative; z-index: 2")
+    d.append_child(body, pos2)
+    ids.push(pos2)
+    let pos1 = d.create_element("div")
+    d.set_attribute(pos1, "id", "pos1")
+    d.set_attribute(pos1, "style", "position: relative; z-index: 1")
+    d.append_child(body, pos1)
+    ids.push(pos1)
+    let zero = d.create_element("div")
+    d.set_attribute(zero, "id", "zero")
+    d.set_attribute(zero, "style", "position: relative; z-index: 0")
+    d.append_child(body, zero)
+    ids.push(zero)
+    let sheet = css.parse("body { margin: 0; } div { width: 40px; height: 20px; } #neg { background: #ff0000; } #normal { margin-top: -20px; background: #00ff00; } #pos2 { margin-top: -20px; background: #ffff00; } #pos1 { margin-top: -20px; background: #0000ff; } #zero { margin-top: -20px; background: #ff00ff; }")
+    (d, sheet, ids)
+}
+
 test "records background border and text ops" {
     let (d, sheet) = page()
     let root = layout.build(d, sheet, 200, 120)
@@ -31,6 +70,7 @@ test "records background border and text ops" {
             .FillRect { .. } => fills += 1,
             .Border { .. } => borders += 1,
             .Text { .. } => texts += 1,
+            _ => {},
         }
     }
     assert fills == 1
@@ -51,4 +91,536 @@ test "rasterizes to bitmap pixels" {
     assert bmp.pixel(1, 1) == core.Color.rgb(0, 0, 0)
     assert bmp.pixel(150, 100) == core.Color.white()
     assert bmp.pixel(10, 10) == core.Color.white()
+}
+
+test "stacking order follows css 2.2 appendix e" {
+    let (d, sheet, ids) = stack_page()
+    let root = layout.build(d, sheet, 100, 100)
+    let list = record_document(d, root, 100, 100)
+    let desc = describe(list)
+    let i_neg = desc.find("fill #ff0000") ?? u64.MAX
+    let i_normal = desc.find("fill #00ff00") ?? u64.MAX
+    let i_zero = desc.find("fill #ff00ff") ?? u64.MAX
+    let i_pos1 = desc.find("fill #0000ff") ?? u64.MAX
+    let i_pos2 = desc.find("fill #ffff00") ?? u64.MAX
+    assert i_neg != u64.MAX
+    assert i_neg < i_normal
+    assert i_normal < i_zero
+    assert i_zero < i_pos1
+    assert i_pos1 < i_pos2
+    let bmp = gfx.Bitmap.new(100, 100, core.Color.white())
+    rasterize(list, mut bmp)
+    assert bmp.pixel(5, 5) == core.Color.rgb(255, 255, 0)
+    assert bmp.pixel(50, 50) == core.Color.white()
+    let hit = hit_test(list, 5, 5) ?? 0
+    assert hit == ids[2]
+}
+
+test "positioned z-index auto paints at phase six above normal flow" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append_child(0, html)
+    let body = d.create_element("body")
+    d.append_child(html, body)
+    let a = d.create_element("div")
+    d.set_attribute(a, "id", "a")
+    d.append_child(body, a)
+    let b = d.create_element("div")
+    d.set_attribute(b, "id", "b")
+    d.set_attribute(b, "style", "position: relative")
+    d.append_child(body, b)
+    let sheet = css.parse("body { margin: 0; } div { width: 30px; height: 10px; } #a { background: #00ff00; } #b { margin-top: -10px; background: #ff0000; }")
+    let root = layout.build(d, sheet, 50, 50)
+    let list = record_document(d, root, 50, 50)
+    let desc = describe(list)
+    let ia = desc.find("fill #00ff00") ?? u64.MAX
+    let ib = desc.find("fill #ff0000") ?? u64.MAX
+    assert ia < ib
+    let bmp = gfx.Bitmap.new(50, 50, core.Color.white())
+    rasterize(list, mut bmp)
+    assert bmp.pixel(5, 5) == core.Color.rgb(255, 0, 0)
+    assert (hit_test(list, 5, 5) ?? 0) == b
+}
+
+test "overflow hidden clips descendants" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append_child(0, html)
+    let body = d.create_element("body")
+    d.append_child(html, body)
+    let clip = d.create_element("div")
+    d.set_attribute(clip, "id", "clip")
+    d.set_attribute(clip, "style", "overflow: hidden")
+    d.append_child(body, clip)
+    let inner = d.create_element("div")
+    d.set_attribute(inner, "id", "inner")
+    d.append_child(clip, inner)
+    let sheet = css.parse("body { margin: 0; } #clip { width: 40px; height: 20px; background: #0000ff; } #inner { width: 60px; height: 40px; margin-left: 10px; margin-top: 10px; background: #ff0000; }")
+    let root = layout.build(d, sheet, 100, 100)
+    let list = record_document(d, root, 100, 100)
+    let desc = describe(list)
+    assert desc.contains("clip-push 0,0 40x20 r=0")
+    assert desc.contains("clip-pop")
+    let bmp = gfx.Bitmap.new(100, 100, core.Color.white())
+    rasterize(list, mut bmp)
+    assert bmp.pixel(5, 5) == core.Color.rgb(0, 0, 255)
+    assert bmp.pixel(15, 15) == core.Color.rgb(255, 0, 0)
+    assert bmp.pixel(39, 19) == core.Color.rgb(255, 0, 0)
+    assert bmp.pixel(45, 15) == core.Color.white()
+    assert bmp.pixel(15, 25) == core.Color.white()
+    assert (hit_test(list, 15, 15) ?? 0) == inner
+    assert (hit_test(list, 45, 15) ?? 0) != inner
+}
+
+test "scroll offsets move content" {
+    let green = core.Color.rgb(0, 200, 0)
+    let red = core.Color.rgb(255, 0, 0)
+    let ops = Vec.new<PaintOp>()
+    ops.push(fill_op(0, 20, 50, 10, green))
+    let list = DisplayList { width: 50, height: 50, ops }
+    let bmp = gfx.Bitmap.new(50, 50, core.Color.white())
+    apply_ops(mut bmp, list, 15)
+    assert bmp.pixel(5, 4) == core.Color.white()
+    assert bmp.pixel(5, 6) == green
+    assert bmp.pixel(5, 15) == core.Color.white()
+    let ops2 = Vec.new<PaintOp>()
+    ops2.push(fill_op(20, 0, 10, 10, red))
+    let list2 = DisplayList { width: 50, height: 50, ops: ops2 }
+    let bmp2 = gfx.Bitmap.new(50, 50, core.Color.white())
+    apply_ops_xy(mut bmp2, list2, 15, 0)
+    assert bmp2.pixel(6, 5) == red
+    assert bmp2.pixel(4, 5) == core.Color.white()
+    assert bmp2.pixel(16, 5) == core.Color.white()
+    let hit_ops = Vec.new<PaintOp>()
+    hit_ops.push(PaintOp.Hit { rect: core.Rect.new(0, 20, 50, 10), node: 7 })
+    let hit_list = DisplayList { width: 50, height: 50, ops: hit_ops }
+    assert hit_test(hit_list, 5, 6) is .None
+    assert hit_test_at(hit_list, 5, 6, 0, 15) is .Some(7)
+}
+
+test "rounded rect and rounded border" {
+    let blue = core.Color.rgb(0, 0, 255)
+    let red = core.Color.rgb(255, 0, 0)
+    let ops = Vec.new<PaintOp>()
+    ops.push(PaintOp.RoundedRect { rect: core.Rect.new(0, 0, 20, 20), radius: 8, color: blue })
+    let list = DisplayList { width: 20, height: 20, ops }
+    let bmp = gfx.Bitmap.new(20, 20, core.Color.white())
+    rasterize(list, mut bmp)
+    assert bmp.pixel(0, 0) == core.Color.white()
+    assert bmp.pixel(1, 1) == core.Color.white()
+    assert bmp.pixel(3, 3) == blue
+    assert bmp.pixel(10, 10) == blue
+    assert bmp.pixel(0, 10) == blue
+    assert bmp.pixel(19, 19) == core.Color.white()
+    let bops = Vec.new<PaintOp>()
+    bops.push(PaintOp.RoundedBorder { rect: core.Rect.new(0, 0, 20, 20), radius: 5, width: 2, color: red })
+    let blist = DisplayList { width: 20, height: 20, ops: bops }
+    let bmp2 = gfx.Bitmap.new(20, 20, core.Color.white())
+    rasterize(blist, mut bmp2)
+    assert bmp2.pixel(10, 0) == red
+    assert bmp2.pixel(10, 10) == core.Color.white()
+    assert bmp2.pixel(0, 0) == core.Color.white()
+    assert bmp2.pixel(1, 1) == red
+    assert bmp2.pixel(10, 19) == red
+}
+
+test "linear gradients interpolate from first to last color" {
+    let ops = Vec.new<PaintOp>()
+    ops.push(PaintOp.LinearGradient { rect: core.Rect.new(0, 0, 256, 1), radius: 0, from: core.Color.black(), to: core.Color.white(), horizontal: true })
+    let list = DisplayList { width: 256, height: 1, ops }
+    let bmp = gfx.Bitmap.new(256, 1, core.Color.white())
+    rasterize(list, mut bmp)
+    assert bmp.pixel(0, 0).r == 0
+    assert bmp.pixel(128, 0).r == 128
+    assert bmp.pixel(255, 0).r == 255
+    assert bmp.pixel(0, 0).a == 255
+    let vops = Vec.new<PaintOp>()
+    vops.push(PaintOp.LinearGradient { rect: core.Rect.new(0, 0, 1, 256), radius: 0, from: core.Color.black(), to: core.Color.white(), horizontal: false })
+    let vlist = DisplayList { width: 1, height: 256, ops: vops }
+    let vbmp = gfx.Bitmap.new(1, 256, core.Color.white())
+    rasterize(vlist, mut vbmp)
+    assert vbmp.pixel(0, 0).r == 0
+    assert vbmp.pixel(0, 128).r == 128
+    assert vbmp.pixel(0, 255).r == 255
+    let rops = Vec.new<PaintOp>()
+    rops.push(PaintOp.LinearGradient { rect: core.Rect.new(0, 0, 20, 20), radius: 8, from: core.Color.black(), to: core.Color.white(), horizontal: false })
+    let rlist = DisplayList { width: 20, height: 20, ops: rops }
+    let rbmp = gfx.Bitmap.new(20, 20, core.Color.white())
+    rasterize(rlist, mut rbmp)
+    assert rbmp.pixel(0, 0) == core.Color.white()
+    let mid = rbmp.pixel(10, 10).r
+    assert mid >= 120 && mid <= 135
+}
+
+test "box shadow draws offset spread and blur" {
+    let ops = Vec.new<PaintOp>()
+    ops.push(PaintOp.BoxShadow { rect: core.Rect.new(10, 10, 20, 20), radius: 0, offset_x: 5, offset_y: 5, blur: 0, spread: 0, color: core.Color.rgba(0, 0, 0, 128) })
+    let list = DisplayList { width: 50, height: 50, ops }
+    let bmp = gfx.Bitmap.new(50, 50, core.Color.white())
+    rasterize(list, mut bmp)
+    assert bmp.pixel(16, 16) == core.Color.rgb(127, 127, 127)
+    assert bmp.pixel(14, 14) == core.Color.white()
+    assert bmp.pixel(34, 34) == core.Color.rgb(127, 127, 127)
+    assert bmp.pixel(35, 35) == core.Color.white()
+    let bops = Vec.new<PaintOp>()
+    bops.push(PaintOp.BoxShadow { rect: core.Rect.new(10, 10, 10, 10), radius: 0, offset_x: 0, offset_y: 0, blur: 4, spread: 0, color: core.Color.black() })
+    let blist = DisplayList { width: 40, height: 30, ops: bops }
+    let bbmp = gfx.Bitmap.new(40, 30, core.Color.white())
+    rasterize(blist, mut bbmp)
+    assert bbmp.pixel(10, 10) == core.Color.black()
+    assert bbmp.pixel(20, 15) != core.Color.white()
+    assert bbmp.pixel(30, 15) == core.Color.white()
+    let sops = Vec.new<PaintOp>()
+    sops.push(PaintOp.BoxShadow { rect: core.Rect.new(10, 10, 10, 10), radius: 0, offset_x: 0, offset_y: 0, blur: 0, spread: 5, color: core.Color.rgb(255, 0, 0) })
+    let slist = DisplayList { width: 30, height: 30, ops: sops }
+    let sbmp = gfx.Bitmap.new(30, 30, core.Color.white())
+    rasterize(slist, mut sbmp)
+    assert sbmp.pixel(6, 6) == core.Color.rgb(255, 0, 0)
+    assert sbmp.pixel(4, 4) == core.Color.white()
+}
+
+test "outline draws outside border edge with offset" {
+    let red = core.Color.rgb(255, 0, 0)
+    let ops = Vec.new<PaintOp>()
+    ops.push(PaintOp.Outline { rect: core.Rect.new(10, 10, 20, 20), width: 2, offset: 1, color: red })
+    let list = DisplayList { width: 40, height: 40, ops }
+    let bmp = gfx.Bitmap.new(40, 40, core.Color.white())
+    rasterize(list, mut bmp)
+    assert bmp.pixel(8, 15) == red
+    assert bmp.pixel(15, 8) == red
+    assert bmp.pixel(10, 10) == core.Color.white()
+    assert bmp.pixel(6, 6) == core.Color.white()
+    let zops = Vec.new<PaintOp>()
+    zops.push(PaintOp.Outline { rect: core.Rect.new(10, 10, 20, 20), width: 2, offset: 0, color: red })
+    let zlist = DisplayList { width: 40, height: 40, ops: zops }
+    let zbmp = gfx.Bitmap.new(40, 40, core.Color.white())
+    rasterize(zlist, mut zbmp)
+    assert zbmp.pixel(9, 15) == red
+    assert zbmp.pixel(10, 15) == core.Color.white()
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append_child(0, html)
+    let body = d.create_element("body")
+    d.append_child(html, body)
+    let box = d.create_element("div")
+    d.set_attribute(box, "id", "box")
+    d.set_attribute(box, "style", "outline: 2px solid #ff0000; outline-offset: 1px")
+    d.append_child(body, box)
+    let sheet = css.parse("body { margin: 0; } #box { width: 20px; height: 20px; margin-left: 4px; margin-top: 4px; background: #ffffff; }")
+    let root = layout.build(d, sheet, 40, 40)
+    let rlist = record_document(d, root, 40, 40)
+    let desc = describe(rlist)
+    assert desc.contains("outline #ff0000 w=2 off=1 4,4 20x20")
+    let rbmp = gfx.Bitmap.new(40, 40, core.Color.white())
+    rasterize(rlist, mut rbmp)
+    assert rbmp.pixel(1, 10) == core.Color.rgb(255, 0, 0)
+    assert rbmp.pixel(0, 10) == core.Color.white()
+    assert rbmp.pixel(10, 10) == core.Color.rgb(255, 255, 255)
+}
+
+test "transforms translate scale and rotate" {
+    let red = core.Color.rgb(255, 0, 0)
+    let blue = core.Color.rgb(0, 0, 255)
+    assert Transform.translate(10, 5).apply(3, 4) == (13, 9)
+    assert Transform.scale(2.0, 2.0).apply(3, 4) == (6, 8)
+    assert Transform.rotate(90.0).apply(10, 0) == (0, 10)
+    assert Transform.identity().is_identity()
+    assert !Transform.translate(1, 0).is_identity()
+    let tops = Vec.new<PaintOp>()
+    tops.push(PaintOp.PushTransform { transform: Transform.translate(10, 5) })
+    tops.push(fill_op(0, 0, 10, 10, red))
+    tops.push(PaintOp.PopTransform)
+    let tlist = DisplayList { width: 40, height: 40, ops: tops }
+    let tbmp = gfx.Bitmap.new(40, 40, core.Color.white())
+    rasterize(tlist, mut tbmp)
+    assert tbmp.pixel(12, 7) == red
+    assert tbmp.pixel(2, 2) == core.Color.white()
+    assert tbmp.pixel(20, 20) == core.Color.white()
+    let sops = Vec.new<PaintOp>()
+    sops.push(PaintOp.PushTransform { transform: Transform.scale(2.0, 2.0) })
+    sops.push(fill_op(0, 0, 5, 5, red))
+    sops.push(PaintOp.PopTransform)
+    let slist = DisplayList { width: 20, height: 20, ops: sops }
+    let sbmp = gfx.Bitmap.new(20, 20, core.Color.white())
+    rasterize(slist, mut sbmp)
+    assert sbmp.pixel(9, 9) == red
+    assert sbmp.pixel(10, 10) == core.Color.white()
+    let rops = Vec.new<PaintOp>()
+    let rt = Transform.translate(20, 0).multiply(Transform.rotate(90.0))
+    rops.push(PaintOp.PushTransform { transform: rt })
+    rops.push(fill_op(0, 0, 10, 4, blue))
+    rops.push(PaintOp.PopTransform)
+    let rlist = DisplayList { width: 40, height: 20, ops: rops }
+    let rbmp = gfx.Bitmap.new(40, 20, core.Color.white())
+    rasterize(rlist, mut rbmp)
+    assert rbmp.pixel(18, 5) == blue
+    assert rbmp.pixel(19, 9) == blue
+    assert rbmp.pixel(5, 5) == core.Color.white()
+    assert rbmp.pixel(17, 11) == core.Color.white()
+    assert rbmp.pixel(15, 5) == core.Color.white()
+}
+
+test "opacity composites a group over the backdrop" {
+    let ops = Vec.new<PaintOp>()
+    ops.push(PaintOp.PushOpacity { alpha: 128 })
+    ops.push(fill_op(0, 0, 10, 10, core.Color.rgb(255, 0, 0)))
+    ops.push(fill_op(0, 0, 10, 10, core.Color.rgb(0, 0, 255)))
+    ops.push(PaintOp.PopOpacity)
+    let list = DisplayList { width: 20, height: 20, ops }
+    let bmp = gfx.Bitmap.new(20, 20, core.Color.white())
+    rasterize(list, mut bmp)
+    assert bmp.pixel(5, 5) == core.Color.rgb(127, 127, 255)
+    assert bmp.pixel(15, 15) == core.Color.white()
+    let zops = Vec.new<PaintOp>()
+    zops.push(PaintOp.PushOpacity { alpha: 0 })
+    zops.push(fill_op(0, 0, 10, 10, core.Color.rgb(255, 0, 0)))
+    zops.push(PaintOp.PopOpacity)
+    let zlist = DisplayList { width: 20, height: 20, ops: zops }
+    let zbmp = gfx.Bitmap.new(20, 20, core.Color.white())
+    rasterize(zlist, mut zbmp)
+    assert zbmp.pixel(5, 5) == core.Color.white()
+}
+
+test "images blit scale and honor alpha" {
+    let red = core.Color.rgb(255, 0, 0)
+    let green = core.Color.rgb(0, 255, 0)
+    let blue = core.Color.rgb(0, 0, 255)
+    let src = gfx.Bitmap.new(2, 2, core.Color.white())
+    src.set_pixel(0, 0, red)
+    src.set_pixel(1, 0, green)
+    src.set_pixel(0, 1, blue)
+    let ops = Vec.new<PaintOp>()
+    ops.push(PaintOp.Image { rect: core.Rect.new(10, 10, 2, 2), bitmap: src.clone() })
+    let list = DisplayList { width: 20, height: 20, ops }
+    let bmp = gfx.Bitmap.new(20, 20, core.Color.white())
+    rasterize(list, mut bmp)
+    assert bmp.pixel(10, 10) == red
+    assert bmp.pixel(11, 10) == green
+    assert bmp.pixel(10, 11) == blue
+    assert bmp.pixel(11, 11) == core.Color.white()
+    assert bmp.pixel(9, 9) == core.Color.white()
+    let sops = Vec.new<PaintOp>()
+    sops.push(PaintOp.Image { rect: core.Rect.new(0, 0, 4, 4), bitmap: src.clone() })
+    let slist = DisplayList { width: 8, height: 8, ops: sops }
+    let sbmp = gfx.Bitmap.new(8, 8, core.Color.white())
+    rasterize(slist, mut sbmp)
+    assert sbmp.pixel(0, 0) == red
+    assert sbmp.pixel(1, 1) == red
+    assert sbmp.pixel(2, 0) == green
+    assert sbmp.pixel(0, 2) == blue
+    assert sbmp.pixel(2, 2) == core.Color.white()
+    let half = gfx.Bitmap.new(1, 1, core.Color.rgba(255, 0, 0, 128))
+    let aops = Vec.new<PaintOp>()
+    aops.push(PaintOp.Image { rect: core.Rect.new(0, 0, 1, 1), bitmap: half })
+    let alist = DisplayList { width: 2, height: 2, ops: aops }
+    let abmp = gfx.Bitmap.new(2, 2, core.Color.white())
+    rasterize(alist, mut abmp)
+    assert abmp.pixel(0, 0) == core.Color.rgb(255, 127, 127)
+    let clear = gfx.Bitmap.new(1, 1, core.Color.transparent())
+    let cops = Vec.new<PaintOp>()
+    cops.push(PaintOp.Image { rect: core.Rect.new(0, 0, 1, 1), bitmap: clear })
+    let clist = DisplayList { width: 2, height: 2, ops: cops }
+    let cbmp = gfx.Bitmap.new(2, 2, core.Color.white())
+    rasterize(clist, mut cbmp)
+    assert cbmp.pixel(0, 0) == core.Color.white()
+}
+
+test "record_document resolves img assets into image ops" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append_child(0, html)
+    let body = d.create_element("body")
+    d.append_child(html, body)
+    let img = d.create_element("img")
+    d.set_attribute(img, "id", "pic")
+    d.set_attribute(img, "src", "tiny.png")
+    d.append_child(body, img)
+    let sheet = css.parse("body { margin: 0; } #pic { width: 2px; height: 2px; }")
+    let root = layout.build(d, sheet, 10, 10)
+    let src = gfx.Bitmap.new(2, 2, core.Color.white())
+    src.set_pixel(0, 0, core.Color.rgb(255, 0, 0))
+    src.set_pixel(1, 0, core.Color.rgb(0, 255, 0))
+    src.set_pixel(0, 1, core.Color.rgb(0, 0, 255))
+    let assets = ImageAssets.new()
+    assets.add("tiny.png", src)
+    assert assets.len() == 1
+    assert assets.get("tiny.png") is .Some(_)
+    assert assets.get("missing.png") is .None
+    let list = record_document_with_assets(d, root, 10, 10, assets)
+    assert describe(list).contains("image 0,0 2x2 src=2x2")
+    let bmp = gfx.Bitmap.new(10, 10, core.Color.white())
+    rasterize(list, mut bmp)
+    assert bmp.pixel(0, 0) == core.Color.rgb(255, 0, 0)
+    assert bmp.pixel(1, 0) == core.Color.rgb(0, 255, 0)
+    assert bmp.pixel(0, 1) == core.Color.rgb(0, 0, 255)
+}
+
+test "text clips and scales through the generic path" {
+    let black = core.Color.black()
+    let ops = Vec.new<PaintOp>()
+    ops.push(PaintOp.Text { x: 0, y: 0, text: "L", color: black, font_size: 7 })
+    let list = DisplayList { width: 10, height: 10, ops }
+    let bmp = gfx.Bitmap.new(10, 10, core.Color.white())
+    rasterize(list, mut bmp)
+    assert bmp.pixel(0, 0) == black
+    assert bmp.pixel(1, 0) == core.Color.white()
+    assert bmp.pixel(0, 6) == black
+    assert bmp.pixel(4, 6) == black
+    let cops = Vec.new<PaintOp>()
+    cops.push(PaintOp.PushClip { rect: core.Rect.new(0, 0, 3, 7), radius: 0 })
+    cops.push(PaintOp.Text { x: 0, y: 0, text: "L", color: black, font_size: 7 })
+    cops.push(PaintOp.PopClip)
+    let clist = DisplayList { width: 10, height: 10, ops: cops }
+    let cbmp = gfx.Bitmap.new(10, 10, core.Color.white())
+    rasterize(clist, mut cbmp)
+    assert cbmp.pixel(2, 6) == black
+    assert cbmp.pixel(3, 6) == core.Color.white()
+    assert cbmp.pixel(4, 6) == core.Color.white()
+    let sops = Vec.new<PaintOp>()
+    sops.push(PaintOp.PushTransform { transform: Transform.scale(2.0, 2.0) })
+    sops.push(PaintOp.Text { x: 0, y: 0, text: "L", color: black, font_size: 7 })
+    sops.push(PaintOp.PopTransform)
+    let slist = DisplayList { width: 16, height: 16, ops: sops }
+    let sbmp = gfx.Bitmap.new(16, 16, core.Color.white())
+    rasterize(slist, mut sbmp)
+    assert sbmp.pixel(0, 0) == black
+    assert sbmp.pixel(8, 12) == black
+    assert sbmp.pixel(11, 12) == core.Color.white()
+}
+
+test "parses paint-only inline style declarations" {
+    let ps = parse_paint_style("position: relative; z-index: 3; opacity: 0.5; overflow: hidden; transform: translate(10px, 5px) scale(2); border-radius: 6px; box-shadow: 4px 4px 2px 1px #112233; outline: 2px solid #ff0000; outline-offset: 1px; background: linear-gradient(to right, #000000, #ffffff)")
+    assert ps.z_index == 3
+    assert ps.positioned
+    assert ps.stacking_context
+    assert ps.opacity == 128
+    assert ps.overflow_hidden
+    assert ps.transform == Transform.translate(10, 5).multiply(Transform.scale(2.0, 2.0))
+    assert ps.has_transform
+    assert ps.border_radius == 6
+    match ps.shadow {
+        .Some(sh) => {
+            assert sh.offset_x == 4
+            assert sh.offset_y == 4
+            assert sh.blur == 2
+            assert sh.spread == 1
+            assert sh.color == core.Color.rgb(17, 34, 51)
+        },
+        .None => assert false,
+    }
+    match ps.outline {
+        .Some(o) => {
+            assert o.width == 2
+            assert o.offset == 1
+            assert o.color == core.Color.rgb(255, 0, 0)
+        },
+        .None => assert false,
+    }
+    match ps.gradient {
+        .Some(g) => {
+            assert g.horizontal
+            assert g.from == core.Color.black()
+            assert g.to == core.Color.white()
+        },
+        .None => assert false,
+    }
+    let defaults = parse_paint_style("color: red")
+    assert defaults.z_index == 0
+    assert defaults.opacity == 255
+    assert !defaults.stacking_context
+    assert !defaults.positioned
+    let none = parse_paint_style("transform: none; box-shadow: none; outline: none; background: none")
+    assert none.transform.is_identity()
+    assert !none.has_transform
+    assert none.shadow is .None
+    assert none.outline is .None
+    assert none.gradient is .None
+    let vg = parse_paint_style("background-image: linear-gradient(#ff0000, #0000ff)")
+    match vg.gradient {
+        .Some(g) => {
+            assert !g.horizontal
+            assert g.from == core.Color.rgb(255, 0, 0)
+            assert g.to == core.Color.rgb(0, 0, 255)
+        },
+        .None => assert false,
+    }
+    let left = parse_paint_style("background: linear-gradient(to left, #000000, #ffffff)")
+    match left.gradient {
+        .Some(g) => {
+            assert g.horizontal
+            assert g.from == core.Color.white()
+            assert g.to == core.Color.black()
+        },
+        .None => assert false,
+    }
+}
+
+test "inline styles drive record_document ops" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append_child(0, html)
+    let body = d.create_element("body")
+    d.append_child(html, body)
+    let box = d.create_element("div")
+    d.set_attribute(box, "id", "box")
+    d.set_attribute(box, "style", "border-radius: 4px; box-shadow: 4px 4px 0px 0px #000000; opacity: 0.5; transform: translate(10px, 5px)")
+    d.append_child(body, box)
+    let sheet = css.parse("body { margin: 0; } #box { width: 20px; height: 20px; background: #112233; border: 1px solid #ffffff; }")
+    let root = layout.build(d, sheet, 40, 40)
+    let list = record_document(d, root, 40, 40)
+    let desc = describe(list)
+    let i_shadow = desc.find("shadow #000000 off=4,4 blur=0 spread=0 r=4") ?? u64.MAX
+    let i_round = desc.find("round-fill #112233 r=4") ?? u64.MAX
+    let i_border = desc.find("round-border #ffffff r=4 w=1") ?? u64.MAX
+    let i_push_t = desc.find("transform-push a=256 b=0 c=0 d=256 e=2560 f=1280") ?? u64.MAX
+    let i_push_o = desc.find("opacity-push 128") ?? u64.MAX
+    let i_pop_o = desc.find("opacity-pop") ?? u64.MAX
+    let i_pop_t = desc.find("transform-pop") ?? u64.MAX
+    assert i_push_t != u64.MAX
+    assert i_push_t < i_push_o
+    assert i_push_o < i_shadow
+    assert i_shadow < i_round
+    assert i_round < i_border
+    assert i_border < i_pop_o
+    assert i_pop_o < i_pop_t
+}
+
+test "style overrides and describe snapshot for new ops" {
+    let ov = StyleOverrides.new()
+    let st = PaintStyle.new()
+    st.set_z(4)
+    st.set_opacity(200)
+    st.set_overflow_hidden(true)
+    st.set_border_radius(3)
+    assert st.z_index == 4
+    assert st.stacking_context
+    assert st.opacity == 200
+    assert st.overflow_hidden
+    assert st.border_radius == 3
+    ov.set(3, st)
+    assert ov.has(3)
+    assert ov.len() == 1
+    let got = ov.get(3)
+    assert got.z_index == 4
+    let missing = ov.get(9)
+    assert missing.z_index == 0
+    let ops = Vec.new<PaintOp>()
+    ops.push(PaintOp.PushTransform { transform: Transform.translate(1, 2) })
+    ops.push(PaintOp.PushClip { rect: core.Rect.new(0, 0, 10, 10), radius: 2 })
+    ops.push(PaintOp.RoundedRect { rect: core.Rect.new(0, 0, 10, 10), radius: 2, color: core.Color.rgb(17, 34, 51) })
+    ops.push(PaintOp.RoundedBorder { rect: core.Rect.new(0, 0, 10, 10), radius: 2, width: 1, color: core.Color.rgb(0, 0, 0) })
+    ops.push(PaintOp.LinearGradient { rect: core.Rect.new(0, 0, 10, 10), radius: 0, from: core.Color.black(), to: core.Color.white(), horizontal: true })
+    ops.push(PaintOp.BoxShadow { rect: core.Rect.new(0, 0, 10, 10), radius: 2, offset_x: 1, offset_y: 2, blur: 3, spread: 4, color: core.Color.rgba(0, 0, 0, 128) })
+    ops.push(PaintOp.Outline { rect: core.Rect.new(0, 0, 10, 10), width: 2, offset: 1, color: core.Color.rgb(255, 0, 0) })
+    let src = gfx.Bitmap.new(1, 1, core.Color.white())
+    ops.push(PaintOp.Image { rect: core.Rect.new(0, 0, 2, 2), bitmap: src })
+    ops.push(PaintOp.Hit { rect: core.Rect.new(0, 0, 10, 10), node: 5 })
+    ops.push(PaintOp.PopClip)
+    ops.push(PaintOp.PopTransform)
+    ops.push(PaintOp.PushOpacity { alpha: 128 })
+    ops.push(PaintOp.PopOpacity)
+    let list = DisplayList { width: 20, height: 20, ops }
+    assert op_count(list) == 13
+    let expected = "canvas 20x20\ntransform-push a=256 b=0 c=0 d=256 e=256 f=512\nclip-push 0,0 10x10 r=2\nround-fill #112233 r=2 0,0 10x10\nround-border #000000 r=2 w=1 0,0 10x10\ngradient #000000->#ffffff h r=0 0,0 10x10\nshadow #000000 off=1,2 blur=3 spread=4 r=2 0,0 10x10\noutline #ff0000 w=2 off=1 0,0 10x10\nimage 0,0 2x2 src=1x1\nhit #5 0,0 10x10\nclip-pop\ntransform-pop\nopacity-push 128\nopacity-pop\n"
+    assert describe(list) == expected
 }

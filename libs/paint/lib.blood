@@ -2,11 +2,28 @@ namespace paint
 
 /// Painting commands recorded from a layout tree and replayed by the rasterizer or
 /// sent to the compositor. Coordinates are page pixels.
+///
+/// The first three variants are the Wave-1 contract; the rest extend the list
+/// additively (CSS 2.2 Appendix E stacking order, CSS Backgrounds & Borders 3,
+/// CSS Images 3 gradients, CSS Transforms 2, CSS Overflow 3 clipping).
 @derive(Eq, Show)
 pub enum PaintOp {
     FillRect { rect: core.Rect, color: core.Color },
     Border { rect: core.Rect, width: i64, color: core.Color },
     Text { x: i64, y: i64, text: str, color: core.Color, font_size: i64 },
+    RoundedRect { rect: core.Rect, radius: i64, color: core.Color },
+    RoundedBorder { rect: core.Rect, radius: i64, width: i64, color: core.Color },
+    LinearGradient { rect: core.Rect, radius: i64, from: core.Color, to: core.Color, horizontal: bool },
+    BoxShadow { rect: core.Rect, radius: i64, offset_x: i64, offset_y: i64, blur: i64, spread: i64, color: core.Color },
+    Image { rect: core.Rect, bitmap: gfx.Bitmap },
+    Outline { rect: core.Rect, width: i64, offset: i64, color: core.Color },
+    PushClip { rect: core.Rect, radius: i64 },
+    PopClip,
+    PushTransform { transform: Transform },
+    PopTransform,
+    PushOpacity { alpha: u8 },
+    PopOpacity,
+    Hit { rect: core.Rect, node: u64 },
 }
 
 @derive(Eq, Show)
@@ -14,6 +31,74 @@ pub struct DisplayList {
     pub width: u64,
     pub height: u64,
     pub ops: Vec<PaintOp>,
+}
+
+/// 2D affine transform in 8.8 fixed point (256 = 1.0):
+/// `x' = (a*x + c*y + e) / 256`, `y' = (b*x + d*y + f) / 256`.
+/// Fixed point keeps `PaintOp` `Eq`/`Show`-derivable.
+@derive(Copy, Eq, Show)
+pub struct Transform {
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    pub d: i64,
+    pub e: i64,
+    pub f: i64,
+}
+
+/// CSS `box-shadow` outer shadow parameters (CSS Backgrounds & Borders 3).
+@derive(Copy, Eq, Show)
+pub struct BoxShadow {
+    pub offset_x: i64,
+    pub offset_y: i64,
+    pub blur: i64,
+    pub spread: i64,
+    pub color: core.Color,
+}
+
+/// CSS `outline` with `outline-offset` (CSS UI 4 basic).
+@derive(Copy, Eq, Show)
+pub struct Outline {
+    pub width: i64,
+    pub offset: i64,
+    pub color: core.Color,
+}
+
+/// Basic two-stop linear gradient (CSS Images 3).
+@derive(Copy, Eq, Show)
+pub struct LinearGradient {
+    pub from: core.Color,
+    pub to: core.Color,
+    pub horizontal: bool,
+}
+
+/// Paint-only properties that `css.ComputedStyle` does not carry yet. Parsed from
+/// inline `style="..."` attributes by `parse_paint_style`, or supplied directly via
+/// `StyleOverrides` by callers that compute styles themselves.
+pub struct PaintStyle {
+    pub z_index: i64,
+    pub positioned: bool,
+    pub stacking_context: bool,
+    pub opacity: u8,
+    pub overflow_hidden: bool,
+    pub transform: Transform,
+    pub has_transform: bool,
+    pub border_radius: i64,
+    pub shadow: Option<BoxShadow>,
+    pub outline: Option<Outline>,
+    pub gradient: Option<LinearGradient>,
+    pub image: Option<gfx.Bitmap>,
+}
+
+/// Per-DOM-node paint style overrides keyed by `layout.LayoutBox.node`.
+pub struct StyleOverrides {
+    pub entries: Vec<(u64, PaintStyle)>,
+}
+
+/// Decoded image bitmaps keyed by URL, used by `record_document_with_assets` for
+/// `<img src>` elements. Image decoding itself belongs to the `image`/`imagedecoder` seams.
+pub struct ImageAssets {
+    pub items: Vec<(str, gfx.Bitmap)>,
 }
 
 const DIGITS: str = "0123456789abcdef"
@@ -29,46 +114,1541 @@ pub fn color_hex(c: core.Color) -> str {
     "#${hex2(c.r)}${hex2(c.g)}${hex2(c.b)}"
 }
 
-/// Walks the layout tree in paint order: background, border, then text and children.
+// ---------------------------------------------------------------------------
+// Transform
+// ---------------------------------------------------------------------------
+
+pub fn Transform.identity() -> Transform {
+    Transform { a: 256, b: 0, c: 0, d: 256, e: 0, f: 0 }
+}
+
+pub fn Transform.translate(tx: i64, ty: i64) -> Transform {
+    Transform { a: 256, b: 0, c: 0, d: 256, e: tx * 256, f: ty * 256 }
+}
+
+pub fn Transform.scale(sx: f64, sy: f64) -> Transform {
+    Transform { a: (sx * 256.0).round().to_i64(), b: 0, c: 0, d: (sy * 256.0).round().to_i64(), e: 0, f: 0 }
+}
+
+/// Rotation in degrees; positive angles rotate clockwise on screen (CSS `rotate()`).
+pub fn Transform.rotate(deg: f64) -> Transform {
+    let rad = deg * 0.017453292519943295
+    let s = rad.sin()
+    let c = rad.cos()
+    let si = (s * 256.0).round().to_i64()
+    let co = (c * 256.0).round().to_i64()
+    Transform { a: co, b: si, c: -si, d: co, e: 0, f: 0 }
+}
+
+pub fn Transform.is_identity(t: Transform) -> bool {
+    t.a == 256 && t.b == 0 && t.c == 0 && t.d == 256 && t.e == 0 && t.f == 0
+}
+
+/// Matrix product `m * n`: applies `n` first, then `m`.
+pub fn Transform.multiply(m: Transform, n: Transform) -> Transform {
+    Transform {
+        a: (m.a * n.a + m.c * n.b) / 256,
+        b: (m.b * n.a + m.d * n.b) / 256,
+        c: (m.a * n.c + m.c * n.d) / 256,
+        d: (m.b * n.c + m.d * n.d) / 256,
+        e: (m.a * n.e + m.c * n.f) / 256 + m.e,
+        f: (m.b * n.e + m.d * n.f) / 256 + m.f,
+    }
+}
+
+/// Applies the transform to an integer point (fixed-point rounded toward zero).
+pub fn Transform.apply(t: Transform, x: i64, y: i64) -> (i64, i64) {
+    let px = (t.a * x + t.c * y + t.e) / 256
+    let py = (t.b * x + t.d * y + t.f) / 256
+    (px, py)
+}
+
+// ---------------------------------------------------------------------------
+// PaintStyle
+// ---------------------------------------------------------------------------
+
+pub fn PaintStyle.new() -> PaintStyle {
+    PaintStyle {
+        z_index: 0,
+        positioned: false,
+        stacking_context: false,
+        opacity: 255,
+        overflow_hidden: false,
+        transform: Transform.identity(),
+        has_transform: false,
+        border_radius: 0,
+        shadow: .None,
+        outline: .None,
+        gradient: .None,
+        image: .None,
+    }
+}
+
+pub fn PaintStyle.set_z(mut s: PaintStyle, z: i64) {
+    s.z_index = z
+    s.stacking_context = true
+}
+
+pub fn PaintStyle.set_positioned(mut s: PaintStyle, positioned: bool) {
+    s.positioned = positioned
+}
+
+pub fn PaintStyle.set_opacity(mut s: PaintStyle, alpha: u8) {
+    s.opacity = alpha
+    if alpha < 255 { s.stacking_context = true }
+}
+
+pub fn PaintStyle.set_overflow_hidden(mut s: PaintStyle, hidden: bool) {
+    s.overflow_hidden = hidden
+}
+
+pub fn PaintStyle.set_transform(mut s: PaintStyle, t: Transform) {
+    s.transform = t
+    s.has_transform = true
+    if !t.is_identity() { s.stacking_context = true }
+}
+
+pub fn PaintStyle.set_border_radius(mut s: PaintStyle, radius: i64) {
+    s.border_radius = radius
+}
+
+pub fn PaintStyle.set_shadow(mut s: PaintStyle, shadow: BoxShadow) {
+    s.shadow = .Some(shadow)
+}
+
+pub fn PaintStyle.set_outline(mut s: PaintStyle, outline: Outline) {
+    s.outline = .Some(outline)
+}
+
+pub fn PaintStyle.set_gradient(mut s: PaintStyle, gradient: LinearGradient) {
+    s.gradient = .Some(gradient)
+}
+
+pub fn PaintStyle.set_image(mut s: PaintStyle, bitmap: gfx.Bitmap) {
+    s.image = .Some(bitmap.clone())
+}
+
+pub fn PaintStyle.has_image(s: PaintStyle) -> bool {
+    match s.image {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn StyleOverrides.new() -> StyleOverrides {
+    StyleOverrides { entries: [] }
+}
+
+pub fn StyleOverrides.set(mut s: StyleOverrides, node: u64, style: PaintStyle) {
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if s.entries[i].0 == node {
+            s.entries[i] = (node, style.clone())
+            return
+        }
+        i += 1
+    }
+    s.entries.push((node, style.clone()))
+}
+
+pub fn StyleOverrides.get(s: StyleOverrides, node: u64) -> PaintStyle {
+    for e in s.entries {
+        if e.0 == node {
+            return e.1.clone()
+        }
+    }
+    PaintStyle.new()
+}
+
+pub fn StyleOverrides.has(s: StyleOverrides, node: u64) -> bool {
+    for e in s.entries {
+        if e.0 == node { return true }
+    }
+    false
+}
+
+pub fn StyleOverrides.len(s: StyleOverrides) -> u64 {
+    s.entries.len()
+}
+
+pub fn ImageAssets.new() -> ImageAssets {
+    ImageAssets { items: [] }
+}
+
+pub fn ImageAssets.add(mut a: ImageAssets, key: str, bitmap: gfx.Bitmap) {
+    let i: u64 = 0
+    while i < a.items.len() {
+        if a.items[i].0 == key {
+            a.items[i] = (key.clone(), bitmap.clone())
+            return
+        }
+        i += 1
+    }
+    a.items.push((key.clone(), bitmap.clone()))
+}
+
+pub fn ImageAssets.get(a: ImageAssets, key: str) -> Option<gfx.Bitmap> {
+    for item in a.items {
+        if item.0 == key {
+            return .Some(item.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn ImageAssets.len(a: ImageAssets) -> u64 {
+    a.items.len()
+}
+
+// ---------------------------------------------------------------------------
+// Inline style parsing for paint-only properties
+// ---------------------------------------------------------------------------
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn parse_px_like(v: str, fallback: i64) -> i64 {
+    let s = v.trim()
+    if s.is_empty() { return fallback }
+    if s == "0" { return 0 }
+    if s.ends_with("px") {
+        let inner = s[0..s.len() - 2].trim()
+        return std.num.parse_i64(inner) ?? fallback
+    }
+    std.num.parse_i64(s) ?? fallback
+}
+
+fn parse_angle_deg(v: str) -> f64 {
+    let s = ascii_lower(v.trim())
+    if s.ends_with("deg") {
+        return std.num.parse_f64(s[0..s.len() - 3].trim()) ?? 0.0
+    }
+    if s.ends_with("rad") {
+        let r = std.num.parse_f64(s[0..s.len() - 3].trim()) ?? 0.0
+        return r * 57.29577951308232
+    }
+    if s.ends_with("turn") {
+        let t = std.num.parse_f64(s[0..s.len() - 4].trim()) ?? 0.0
+        return t * 360.0
+    }
+    std.num.parse_f64(s) ?? 0.0
+}
+
+fn replace_commas(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ',' { out.push_byte(' ') } else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn split_ws_top_level(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '(' {
+            depth += 1
+            cur.push_byte(b)
+        } else if b == ')' {
+            if depth > 0 { depth -= 1 }
+            cur.push_byte(b)
+        } else if (b == ' ' || b == '\t' || b == '\n' || b == '\r') && depth == 0 {
+            if cur.len() > 0 {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1
+    }
+    if cur.len() > 0 {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+fn split_top_level(s: str, sep: u8) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth > 0 { depth -= 1 }
+        } else if b == sep && depth == 0 {
+            out.push(s[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..s.len()].trim().clone())
+    out
+}
+
+fn parse_transform_value(value: str) -> Transform {
+    let v = ascii_lower(value.trim())
+    if v.is_empty() || v == "none" { return Transform.identity() }
+    let m = Transform.identity()
+    let n = v.len()
+    let i: u64 = 0
+    while i < n {
+        let open = v.find_from("(", i) ?? u64.MAX
+        if open == u64.MAX { break }
+        let name = v[i..open].trim()
+        let close = v.find_from(")", open + 1) ?? u64.MAX
+        if close == u64.MAX { break }
+        let args_raw = v[open + 1..close].trim()
+        let parts = split_ws_top_level(replace_commas(args_raw))
+        let fn_t = Transform.identity()
+        if name == "translate" {
+            let tx = if parts.len() >= 1 { parse_px_like(parts[0], 0) } else { 0 }
+            let ty = if parts.len() >= 2 { parse_px_like(parts[1], 0) } else { 0 }
+            fn_t = Transform.translate(tx, ty)
+        } else if name == "translatex" {
+            let tx = if parts.len() >= 1 { parse_px_like(parts[0], 0) } else { 0 }
+            fn_t = Transform.translate(tx, 0)
+        } else if name == "translatey" {
+            let ty = if parts.len() >= 1 { parse_px_like(parts[0], 0) } else { 0 }
+            fn_t = Transform.translate(0, ty)
+        } else if name == "scale" {
+            let sx = if parts.len() >= 1 { std.num.parse_f64(parts[0].trim()) ?? 1.0 } else { 1.0 }
+            let sy = if parts.len() >= 2 { std.num.parse_f64(parts[1].trim()) ?? sx } else { sx }
+            fn_t = Transform.scale(sx, sy)
+        } else if name == "scalex" {
+            let sx = if parts.len() >= 1 { std.num.parse_f64(parts[0].trim()) ?? 1.0 } else { 1.0 }
+            fn_t = Transform.scale(sx, 1.0)
+        } else if name == "scaley" {
+            let sy = if parts.len() >= 1 { std.num.parse_f64(parts[0].trim()) ?? 1.0 } else { 1.0 }
+            fn_t = Transform.scale(1.0, sy)
+        } else if name == "rotate" {
+            let deg = if parts.len() >= 1 { parse_angle_deg(parts[0]) } else { 0.0 }
+            fn_t = Transform.rotate(deg)
+        }
+        m = m.multiply(fn_t)
+        i = close + 1
+    }
+    m
+}
+
+fn parse_box_shadow(value: str) -> Option<BoxShadow> {
+    let v = ascii_lower(value.trim())
+    if v.is_empty() || v == "none" { return .None }
+    let parts = split_ws_top_level(value.trim())
+    let nums = Vec.new<i64>()
+    let color: Option<core.Color> = .None
+    for p in parts {
+        let t = p.trim()
+        if t.is_empty() || ascii_lower(t) == "inset" { continue }
+        match css.parse_color(t) {
+            .Some(c) => { color = .Some(c) },
+            .None => {
+                let n = parse_px_like(t, 999999999)
+                if n != 999999999 { nums.push(n) }
+            },
+        }
+    }
+    if nums.len() < 2 { return .None }
+    let ox = nums[0]
+    let oy = nums[1]
+    let blur = if nums.len() >= 3 { nums[2] } else { 0 }
+    let spread = if nums.len() >= 4 { nums[3] } else { 0 }
+    let c = match color {
+        .Some(v) => v,
+        .None => core.Color.black(),
+    }
+    .Some(BoxShadow { offset_x: ox, offset_y: oy, blur, spread, color: c })
+}
+
+fn parse_linear_gradient(value: str) -> Option<LinearGradient> {
+    let lower = ascii_lower(value.trim())
+    let open = lower.find("linear-gradient(") ?? u64.MAX
+    if open == u64.MAX { return .None }
+    let start = open + 16
+    let depth: i64 = 1
+    let i = start
+    let end = lower.len()
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 {
+                end = i
+                break
+            }
+        }
+        i += 1
+    }
+    if end <= start { return .None }
+    let trimmed = value.trim()
+    let inner = trimmed[start..end].trim()
+    let args = split_top_level(inner, ',')
+    let cols = Vec.new<core.Color>()
+    let horizontal = false
+    let reversed = false
+    let idx: u64 = 0
+    while idx < args.len() {
+        let a = args[idx].trim()
+        if a.is_empty() { idx += 1; continue }
+        if cols.is_empty() && idx == 0 {
+            let al = ascii_lower(a)
+            if al.starts_with("to ") {
+                if al.contains("right") { horizontal = true }
+                if al.contains("left") { horizontal = true; reversed = true }
+                if al.contains("top") { reversed = true }
+                idx += 1
+                continue
+            }
+            if al.ends_with("deg") {
+                let deg = parse_angle_deg(al)
+                if deg > 45.0 && deg < 135.0 { horizontal = true }
+                else if deg > 225.0 && deg < 315.0 { horizontal = true; reversed = true }
+                else if deg >= 135.0 && deg <= 225.0 { reversed = false }
+                else { reversed = true }
+                idx += 1
+                continue
+            }
+        }
+        match css.parse_color(a) {
+            .Some(c) => cols.push(c),
+            .None => {},
+        }
+        idx += 1
+    }
+    if cols.len() < 2 { return .None }
+    let from = cols[0]
+    let to = cols[cols.len() - 1]
+    if reversed {
+        let tmp = from
+        from = to
+        to = tmp
+    }
+    .Some(LinearGradient { from, to, horizontal })
+}
+
+/// Parses the paint-only declarations from an inline `style="..."` attribute
+/// (`z-index`, `position`, `opacity`, `overflow`, `transform`, `border-radius`,
+/// `box-shadow`, `outline`, `outline-offset`, `background`/`background-image`
+/// `linear-gradient(...)`). Other declarations are ignored; `css` owns those.
+pub fn parse_paint_style(inline: str) -> PaintStyle {
+    let st = PaintStyle.new()
+    let outline_offset: i64 = 0
+    let outline_width: i64 = 0
+    let outline_color = core.Color.black()
+    let outline_set = false
+    for part in inline.split(";") {
+        let item = part.trim()
+        if item.is_empty() { continue }
+        let colon = item.find(":") ?? u64.MAX
+        if colon == u64.MAX { continue }
+        let name = ascii_lower(item[0..colon].trim())
+        let raw = item[colon + 1..].trim()
+        let val = ascii_lower(raw)
+        if name == "z-index" {
+            if val != "auto" {
+                let z = std.num.parse_i64(val) ?? 0
+                st.z_index = z
+                st.stacking_context = true
+            }
+        } else if name == "position" {
+            if val == "relative" || val == "absolute" || val == "fixed" || val == "sticky" {
+                st.positioned = true
+            } else if val == "static" {
+                st.positioned = false
+            }
+        } else if name == "opacity" {
+            let f = if val.ends_with("%") {
+                (std.num.parse_f64(val[0..val.len() - 1].trim()) ?? 100.0) / 100.0
+            } else {
+                std.num.parse_f64(val) ?? 1.0
+            }
+            let clamped = if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
+            let alpha = (clamped * 255.0).round().to_u8()
+            st.opacity = alpha
+            if alpha < 255 { st.stacking_context = true }
+        } else if name == "overflow" || name == "overflow-x" || name == "overflow-y" {
+            if val == "hidden" || val == "scroll" || val == "auto" || val == "clip" {
+                st.overflow_hidden = true
+            } else if val == "visible" {
+                st.overflow_hidden = false
+            }
+        } else if name == "transform" {
+            let t = parse_transform_value(raw)
+            st.transform = t
+            st.has_transform = !t.is_identity()
+            if !t.is_identity() { st.stacking_context = true }
+        } else if name == "border-radius" {
+            let first = split_ws_top_level(val)
+            if first.len() >= 1 {
+                st.border_radius = parse_px_like(first[0], 0)
+            }
+        } else if name == "box-shadow" {
+            match parse_box_shadow(raw) {
+                .Some(sh) => { st.shadow = .Some(sh) },
+                .None => { st.shadow = .None },
+            }
+        } else if name == "outline" {
+            if val == "none" || val == "0" {
+                outline_set = false
+                outline_width = 0
+            } else {
+                let tokens = split_ws_top_level(raw)
+                let w: i64 = 0
+                let col = outline_color
+                let saw_style = false
+                for tok in tokens {
+                    let t = ascii_lower(tok.trim())
+                    if t.is_empty() { continue }
+                    if t == "thin" {
+                        w = 1
+                    } else if t == "medium" {
+                        w = 3
+                    } else if t == "thick" {
+                        w = 5
+                    } else if t == "solid" || t == "dashed" || t == "dotted" || t == "double" {
+                        saw_style = true
+                    } else {
+                        match css.parse_color(t) {
+                            .Some(c) => { col = c },
+                            .None => {
+                                let n = parse_px_like(t, 999999999)
+                                if n != 999999999 { w = n }
+                            },
+                        }
+                    }
+                }
+                if w == 0 && saw_style { w = 3 }
+                outline_width = w
+                outline_color = col
+                outline_set = true
+            }
+        } else if name == "outline-offset" {
+            outline_offset = parse_px_like(val, 0)
+        } else if name == "background" || name == "background-image" {
+            if val == "none" {
+                st.gradient = .None
+            } else if val.contains("linear-gradient(") {
+                match parse_linear_gradient(raw) {
+                    .Some(g) => { st.gradient = .Some(g) },
+                    .None => {},
+                }
+            }
+        }
+    }
+    if outline_set && outline_width > 0 {
+        st.outline = .Some(Outline { width: outline_width, offset: outline_offset, color: outline_color })
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Recording
+// ---------------------------------------------------------------------------
+
+struct PNode {
+    node: u64,
+    rect: core.Rect,
+    content: core.Rect,
+    is_text: bool,
+    text: str,
+    bg: core.Color,
+    border_width: i64,
+    border_color: core.Color,
+    color: core.Color,
+    font_size: i64,
+    pstyle: PaintStyle,
+    children: Vec<u64>,
+    order: u64,
+}
+
+@derive(Copy, Eq, Show)
+struct ClipSpec {
+    rect: core.Rect,
+    radius: i64,
+}
+
+struct Pending {
+    idx: u64,
+    clips: Vec<ClipSpec>,
+}
+
+struct ContextPlan {
+    neg: Vec<Pending>,
+    zero: Vec<Pending>,
+    pos: Vec<Pending>,
+    blocks: Vec<(u64, Vec<ClipSpec>)>,
+    content: Vec<(u64, Vec<ClipSpec>)>,
+    outlines: Vec<(u64, Vec<ClipSpec>)>,
+}
+
+fn ContextPlan.new() -> ContextPlan {
+    ContextPlan { neg: [], zero: [], pos: [], blocks: [], content: [], outlines: [] }
+}
+
+fn flatten_box(b: layout.LayoutBox, styles: StyleOverrides, mut arena: Vec<PNode>, mut counter: Vec<u64>) -> u64 {
+    let idx = arena.len()
+    let ps = styles.get(b.node)
+    if ps.z_index != 0 { ps.stacking_context = true }
+    if ps.opacity < 255 { ps.stacking_context = true }
+    if ps.has_transform && !ps.transform.is_identity() { ps.stacking_context = true }
+    let is_text = b.kind == layout.BoxKind.Text
+    let content = layout.content_rect(b)
+    arena.push(PNode {
+        node: b.node,
+        rect: b.rect,
+        content,
+        is_text,
+        text: if is_text { b.text.clone() } else { "" },
+        bg: b.style.background,
+        border_width: b.style.border_width,
+        border_color: b.style.border_color,
+        color: b.style.color,
+        font_size: b.style.font_size,
+        pstyle: ps,
+        children: [],
+        order: counter[0],
+    })
+    counter[0] += 1
+    let kids = Vec.new<u64>()
+    for c in b.children {
+        let ci = flatten_box(c, styles, mut arena, mut counter)
+        kids.push(ci)
+    }
+    arena[idx].children = kids
+    idx
+}
+
+fn clip_for_box(arena: Vec<PNode>, idx: u64) -> Option<ClipSpec> {
+    if arena[idx].pstyle.overflow_hidden {
+        let rect = arena[idx].rect
+        let bw = arena[idx].border_width
+        let w = rect.width - 2 * bw
+        let h = rect.height - 2 * bw
+        let clip = if w > 0 && h > 0 { core.Rect.new(rect.x + bw, rect.y + bw, w, h) } else { rect }
+        return .Some(ClipSpec { rect: clip, radius: arena[idx].pstyle.border_radius })
+    }
+    .None
+}
+
+fn append_clip(clips: Vec<ClipSpec>, extra: Option<ClipSpec>) -> Vec<ClipSpec> {
+    let out = Vec.new<ClipSpec>()
+    for c in clips {
+        out.push(c)
+    }
+    match extra {
+        .Some(spec) => out.push(spec),
+        .None => {},
+    }
+    out
+}
+
+fn collect_walk(arena: Vec<PNode>, idx: u64, clips: Vec<ClipSpec>, mut plan: ContextPlan) {
+    if arena[idx].is_text {
+        plan.content.push((idx, clips.clone()))
+        return
+    }
+    if arena[idx].pstyle.stacking_context {
+        let z = arena[idx].pstyle.z_index
+        let p = Pending { idx, clips: clips.clone() }
+        if z < 0 {
+            plan.neg.push(p)
+        } else if z > 0 {
+            plan.pos.push(p)
+        } else {
+            plan.zero.push(p)
+        }
+        return
+    }
+    if arena[idx].pstyle.positioned {
+        plan.zero.push(Pending { idx, clips: clips.clone() })
+        let child_clips = append_clip(clips, clip_for_box(arena, idx))
+        for c in arena[idx].children {
+            collect_hoisted(arena, c, child_clips.clone(), mut plan)
+        }
+        return
+    }
+    plan.blocks.push((idx, clips.clone()))
+    match arena[idx].pstyle.outline {
+        .Some(_) => plan.outlines.push((idx, clips.clone())),
+        .None => {},
+    }
+    let child_clips = append_clip(clips, clip_for_box(arena, idx))
+    let has_img = arena[idx].pstyle.has_image()
+    if has_img {
+        plan.content.push((idx, child_clips.clone()))
+    }
+    for c in arena[idx].children {
+        collect_walk(arena, c, child_clips.clone(), mut plan)
+    }
+}
+
+/// Walks inside a positioned z-index:auto pseudo-context and hoists only real
+/// stacking contexts / positioned descendants to the parent stacking context.
+fn collect_hoisted(arena: Vec<PNode>, idx: u64, clips: Vec<ClipSpec>, mut plan: ContextPlan) {
+    if arena[idx].is_text { return }
+    if arena[idx].pstyle.stacking_context {
+        let z = arena[idx].pstyle.z_index
+        let p = Pending { idx, clips: clips.clone() }
+        if z < 0 {
+            plan.neg.push(p)
+        } else if z > 0 {
+            plan.pos.push(p)
+        } else {
+            plan.zero.push(p)
+        }
+        return
+    }
+    let child_clips = append_clip(clips, clip_for_box(arena, idx))
+    if arena[idx].pstyle.positioned {
+        plan.zero.push(Pending { idx, clips: clips.clone() })
+        for c in arena[idx].children {
+            collect_hoisted(arena, c, child_clips.clone(), mut plan)
+        }
+        return
+    }
+    for c in arena[idx].children {
+        collect_hoisted(arena, c, child_clips.clone(), mut plan)
+    }
+}
+
+fn collect_pseudo_walk(arena: Vec<PNode>, idx: u64, clips: Vec<ClipSpec>, mut plan: ContextPlan) {
+    if arena[idx].is_text {
+        plan.content.push((idx, clips.clone()))
+        return
+    }
+    if arena[idx].pstyle.stacking_context || arena[idx].pstyle.positioned { return }
+    plan.blocks.push((idx, clips.clone()))
+    match arena[idx].pstyle.outline {
+        .Some(_) => plan.outlines.push((idx, clips.clone())),
+        .None => {},
+    }
+    let child_clips = append_clip(clips, clip_for_box(arena, idx))
+    let has_img = arena[idx].pstyle.has_image()
+    if has_img {
+        plan.content.push((idx, child_clips.clone()))
+    }
+    for c in arena[idx].children {
+        collect_pseudo_walk(arena, c, child_clips.clone(), mut plan)
+    }
+}
+
+fn sort_pending_z(mut list: Vec<Pending>, arena: Vec<PNode>) {
+    let j: u64 = 1
+    while j < list.len() {
+        let key = list[j].clone()
+        let key_z = arena[key.idx].pstyle.z_index
+        let pos = j
+        while pos > 0 {
+            let prev_z = arena[list[pos - 1].idx].pstyle.z_index
+            if prev_z <= key_z { break }
+            list[pos] = list[pos - 1].clone()
+            pos -= 1
+        }
+        list[pos] = key
+        j += 1
+    }
+}
+
+fn push_clips(clips: Vec<ClipSpec>, mut ops: Vec<PaintOp>) {
+    for c in clips {
+        ops.push(PaintOp.PushClip { rect: c.rect, radius: c.radius })
+    }
+}
+
+fn pop_clips(clips: Vec<ClipSpec>, mut ops: Vec<PaintOp>) {
+    for _c in clips {
+        ops.push(PaintOp.PopClip)
+    }
+}
+
+fn paint_self(arena: Vec<PNode>, idx: u64, mut ops: Vec<PaintOp>) {
+    let rect = arena[idx].rect
+    let radius = arena[idx].pstyle.border_radius
+    match arena[idx].pstyle.shadow {
+        .Some(sh) => ops.push(PaintOp.BoxShadow { rect, radius, offset_x: sh.offset_x, offset_y: sh.offset_y, blur: sh.blur, spread: sh.spread, color: sh.color }),
+        .None => {},
+    }
+    let bg = arena[idx].bg
+    if bg.a > 0 {
+        if radius > 0 {
+            ops.push(PaintOp.RoundedRect { rect, radius, color: bg })
+        } else {
+            ops.push(PaintOp.FillRect { rect, color: bg })
+        }
+    }
+    match arena[idx].pstyle.gradient {
+        .Some(g) => ops.push(PaintOp.LinearGradient { rect, radius, from: g.from, to: g.to, horizontal: g.horizontal }),
+        .None => {},
+    }
+    let bw = arena[idx].border_width
+    if bw > 0 {
+        if radius > 0 {
+            ops.push(PaintOp.RoundedBorder { rect, radius, width: bw, color: arena[idx].border_color })
+        } else {
+            ops.push(PaintOp.Border { rect, width: bw, color: arena[idx].border_color })
+        }
+    }
+}
+
+fn emit_hit(arena: Vec<PNode>, idx: u64, mut ops: Vec<PaintOp>) {
+    let node = arena[idx].node
+    if node != 0 {
+        ops.push(PaintOp.Hit { rect: arena[idx].rect, node })
+    }
+}
+
+fn emit_blocks(arena: Vec<PNode>, blocks: Vec<(u64, Vec<ClipSpec>)>, mut ops: Vec<PaintOp>) {
+    for item in blocks {
+        push_clips(item.1, mut ops)
+        paint_self(arena, item.0, mut ops)
+        emit_hit(arena, item.0, mut ops)
+        pop_clips(item.1, mut ops)
+    }
+}
+
+fn emit_content(arena: Vec<PNode>, content: Vec<(u64, Vec<ClipSpec>)>, mut ops: Vec<PaintOp>) {
+    for item in content {
+        let idx = item.0
+        push_clips(item.1, mut ops)
+        if arena[idx].is_text {
+            let text = arena[idx].text.clone()
+            if !text.is_empty() {
+                emit_hit(arena, idx, mut ops)
+                ops.push(PaintOp.Text { x: arena[idx].rect.x, y: arena[idx].rect.y, text, color: arena[idx].color, font_size: arena[idx].font_size })
+            }
+        } else {
+            let img_opt = arena[idx].pstyle.image.clone()
+            match img_opt {
+                .Some(bmp) => {
+                    let r = arena[idx].content
+                    let rect = if r.is_empty() { arena[idx].rect } else { r }
+                    emit_hit(arena, idx, mut ops)
+                    ops.push(PaintOp.Image { rect, bitmap: bmp })
+                },
+                .None => {},
+            }
+        }
+        pop_clips(item.1, mut ops)
+    }
+}
+
+fn emit_outlines(arena: Vec<PNode>, outlines: Vec<(u64, Vec<ClipSpec>)>, mut ops: Vec<PaintOp>) {
+    for item in outlines {
+        let idx = item.0
+        match arena[idx].pstyle.outline {
+            .Some(o) => {
+                if o.width > 0 {
+                    push_clips(item.1, mut ops)
+                    ops.push(PaintOp.Outline { rect: arena[idx].rect, width: o.width, offset: o.offset, color: o.color })
+                    pop_clips(item.1, mut ops)
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+fn emit_pending_list(arena: Vec<PNode>, list: Vec<Pending>, mut ops: Vec<PaintOp>) {
+    for p in list {
+        push_clips(p.clips, mut ops)
+        if arena[p.idx].pstyle.stacking_context {
+            emit_context(arena, p.idx, mut ops)
+        } else {
+            emit_pseudo(arena, p.idx, mut ops)
+        }
+        pop_clips(p.clips, mut ops)
+    }
+}
+
+/// Paints one stacking context in CSS 2.2 Appendix E order:
+/// 1 background/borders, 2 negative z children, 3 in-flow block backgrounds,
+/// 4 floats (n/a), 5/7 inline content and replaced content, 6 zero/positioned,
+/// 7 positive z children, 8/10 outlines.
+fn emit_context(arena: Vec<PNode>, idx: u64, mut ops: Vec<PaintOp>) {
+    let has_t = arena[idx].pstyle.has_transform && !arena[idx].pstyle.transform.is_identity()
+    if has_t {
+        ops.push(PaintOp.PushTransform { transform: arena[idx].pstyle.transform })
+    }
+    let alpha = arena[idx].pstyle.opacity
+    if alpha < 255 {
+        ops.push(PaintOp.PushOpacity { alpha })
+    }
+    paint_self(arena, idx, mut ops)
+    emit_hit(arena, idx, mut ops)
+    let has_clip = arena[idx].pstyle.overflow_hidden
+    if has_clip {
+        let spec = match clip_for_box(arena, idx) {
+            .Some(s) => s,
+            .None => ClipSpec { rect: arena[idx].rect, radius: 0 },
+        }
+        ops.push(PaintOp.PushClip { rect: spec.rect, radius: spec.radius })
+    }
+    let plan = ContextPlan.new()
+    for c in arena[idx].children {
+        collect_walk(arena, c, [], mut plan)
+    }
+    sort_pending_z(mut plan.neg, arena)
+    emit_pending_list(arena, plan.neg, mut ops)
+    emit_blocks(arena, plan.blocks, mut ops)
+    emit_content(arena, plan.content, mut ops)
+    emit_pending_list(arena, plan.zero, mut ops)
+    sort_pending_z(mut plan.pos, arena)
+    emit_pending_list(arena, plan.pos, mut ops)
+    emit_outlines(arena, plan.outlines, mut ops)
+    if has_clip {
+        ops.push(PaintOp.PopClip)
+    }
+    match arena[idx].pstyle.outline {
+        .Some(o) => {
+            if o.width > 0 {
+                ops.push(PaintOp.Outline { rect: arena[idx].rect, width: o.width, offset: o.offset, color: o.color })
+            }
+        },
+        .None => {},
+    }
+    if alpha < 255 {
+        ops.push(PaintOp.PopOpacity)
+    }
+    if has_t {
+        ops.push(PaintOp.PopTransform)
+    }
+}
+
+/// Positioned descendant with z-index:auto: painted atomically at phase 6, but its
+/// stacking-context descendants were already hoisted to the parent stacking context.
+fn emit_pseudo(arena: Vec<PNode>, idx: u64, mut ops: Vec<PaintOp>) {
+    paint_self(arena, idx, mut ops)
+    emit_hit(arena, idx, mut ops)
+    let has_clip = arena[idx].pstyle.overflow_hidden
+    if has_clip {
+        let spec = match clip_for_box(arena, idx) {
+            .Some(s) => s,
+            .None => ClipSpec { rect: arena[idx].rect, radius: 0 },
+        }
+        ops.push(PaintOp.PushClip { rect: spec.rect, radius: spec.radius })
+    }
+    let plan = ContextPlan.new()
+    for c in arena[idx].children {
+        collect_pseudo_walk(arena, c, [], mut plan)
+    }
+    emit_blocks(arena, plan.blocks, mut ops)
+    emit_content(arena, plan.content, mut ops)
+    emit_outlines(arena, plan.outlines, mut ops)
+    if has_clip {
+        ops.push(PaintOp.PopClip)
+    }
+    match arena[idx].pstyle.outline {
+        .Some(o) => {
+            if o.width > 0 {
+                ops.push(PaintOp.Outline { rect: arena[idx].rect, width: o.width, offset: o.offset, color: o.color })
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Walks the layout tree in CSS 2.2 Appendix E paint order and records a display list.
 pub fn record(root: layout.LayoutBox, viewport_width: u64, viewport_height: u64) -> DisplayList {
+    record_with_styles(root, StyleOverrides.new(), viewport_width, viewport_height)
+}
+
+/// Records a display list using paint-only style overrides keyed by DOM node id.
+pub fn record_with_styles(root: layout.LayoutBox, styles: StyleOverrides, viewport_width: u64, viewport_height: u64) -> DisplayList {
+    let arena = Vec.new<PNode>()
+    let counter = Vec.new<u64>()
+    counter.push(0)
+    let root_idx = flatten_box(root, styles, mut arena, mut counter)
     let ops = Vec.new<PaintOp>()
-    let canvas_bg = root.style.background
-    if canvas_bg.a == 0 {
+    let canvas_bg = arena[root_idx].bg
+    let chosen_bg = canvas_bg
+    if chosen_bg.a == 0 {
         let found = false
-        for c in root.children {
-            if !found && c.style.background.a > 0 {
-                canvas_bg = c.style.background
+        for c in arena[root_idx].children {
+            if !found && arena[c].bg.a > 0 && !arena[c].is_text {
+                chosen_bg = arena[c].bg
                 found = true
             }
         }
     }
-    if canvas_bg.a > 0 {
-        ops.push(PaintOp.FillRect { rect: core.Rect.new(0, 0, viewport_width.to_i64(), viewport_height.to_i64()), color: canvas_bg })
+    if chosen_bg.a > 0 {
+        ops.push(PaintOp.FillRect { rect: core.Rect.new(0, 0, viewport_width.to_i64(), viewport_height.to_i64()), color: chosen_bg })
     }
-    record_box(root, mut ops)
+    emit_context(arena, root_idx, mut ops)
     DisplayList { width: viewport_width, height: viewport_height, ops }
 }
 
-fn record_box(b: layout.LayoutBox, mut ops: Vec<PaintOp>) {
-    if b.style.background.a > 0 && b.kind != layout.BoxKind.Text {
-        ops.push(PaintOp.FillRect { rect: b.rect, color: b.style.background })
-    }
-    if b.style.border_width > 0 {
-        ops.push(PaintOp.Border { rect: b.rect, width: b.style.border_width, color: b.style.border_color })
-    }
-    if b.kind == layout.BoxKind.Text {
-        if !b.text.is_empty() {
-            ops.push(PaintOp.Text { x: b.rect.x, y: b.rect.y, text: b.text.clone(), color: b.style.color, font_size: b.style.font_size })
+/// Builds per-node paint overrides from inline `style` attributes and `<img src>`
+/// lookups in `assets`.
+pub fn document_styles(doc: dom.Document, assets: ImageAssets) -> StyleOverrides {
+    let ov = StyleOverrides.new()
+    let n = doc.nodes.len()
+    let i: u64 = 0
+    while i < n {
+        if doc.is_element(i) {
+            let inline = doc.attribute(i, "style") ?? ""
+            let ps = parse_paint_style(inline)
+            let has = !inline.trim().is_empty()
+            if doc.tag_name(i) == "img" {
+                let src = doc.attribute(i, "src") ?? ""
+                if !src.is_empty() {
+                    match assets.get(src) {
+                        .Some(bmp) => {
+                            ps.image = .Some(bmp)
+                            has = true
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            if has {
+                ov.set(i, ps)
+            }
         }
-        return
+        i += 1
     }
-    for c in b.children {
-        record_box(c, mut ops)
-    }
+    ov
+}
+
+/// Records a display list for a laid-out document, reading paint properties from
+/// inline styles on `doc` nodes.
+pub fn record_document(doc: dom.Document, root: layout.LayoutBox, viewport_width: u64, viewport_height: u64) -> DisplayList {
+    record_document_with_assets(doc, root, viewport_width, viewport_height, ImageAssets.new())
+}
+
+/// Like `record_document`, with decoded images for `<img src>` elements.
+pub fn record_document_with_assets(doc: dom.Document, root: layout.LayoutBox, viewport_width: u64, viewport_height: u64, assets: ImageAssets) -> DisplayList {
+    let styles = document_styles(doc, assets)
+    record_with_styles(root, styles, viewport_width, viewport_height)
 }
 
 pub fn op_count(list: DisplayList) -> u64 {
     list.ops.len()
+}
+
+// ---------------------------------------------------------------------------
+// Rasterization
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct Mat2D {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+}
+
+@derive(Eq, Show)
+struct ActiveClip {
+    rect: core.Rect,
+    radius: i64,
+    transform: Transform,
+}
+
+struct OpacityFrame {
+    alpha: u8,
+    snapshot: gfx.Bitmap,
+}
+
+struct RenderState {
+    transform: Transform,
+    transform_stack: Vec<Transform>,
+    clips: Vec<ActiveClip>,
+    opacity_stack: Vec<OpacityFrame>,
+    scroll_x: i64,
+    scroll_y: i64,
+}
+
+fn transform_mat(t: Transform) -> Mat2D {
+    Mat2D {
+        a: t.a.to_f64() / 256.0,
+        b: t.b.to_f64() / 256.0,
+        c: t.c.to_f64() / 256.0,
+        d: t.d.to_f64() / 256.0,
+        e: t.e.to_f64() / 256.0,
+        f: t.f.to_f64() / 256.0,
+    }
+}
+
+fn map_point(m: Mat2D, x: f64, y: f64) -> (f64, f64) {
+    (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+fn map_inverse(m: Mat2D, px: f64, py: f64) -> (f64, f64) {
+    let det = m.a * m.d - m.b * m.c
+    if det > -0.000001 && det < 0.000001 {
+        return (1000000000.0, 1000000000.0)
+    }
+    let dx = px - m.e
+    let dy = py - m.f
+    let lx = (m.d * dx - m.c * dy) / det
+    let ly = (-m.b * dx + m.a * dy) / det
+    (lx, ly)
+}
+
+fn absf(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn clamp01(t: f64) -> f64 {
+    if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+}
+
+fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
+    let v = a.to_f64() + (b.to_f64() - a.to_f64()) * t
+    let r = v.round()
+    if r < 0.0 { 0 } else if r > 255.0 { 255 } else { r.to_u8() }
+}
+
+fn lerp_color(a: core.Color, b: core.Color, t: f64) -> core.Color {
+    let tt = clamp01(t)
+    core.Color {
+        r: lerp_u8(a.r, b.r, tt),
+        g: lerp_u8(a.g, b.g, tt),
+        b: lerp_u8(a.b, b.b, tt),
+        a: lerp_u8(a.a, b.a, tt),
+    }
+}
+
+fn inflate_rect(rect: core.Rect, d: i64) -> core.Rect {
+    core.Rect.new(rect.x - d, rect.y - d, rect.width + 2 * d, rect.height + 2 * d)
+}
+
+/// Point-in-shape test on continuous coordinates `[x, x+w) x [y, y+h)` with rounded
+/// corners of radius `radius` clamped to half the smaller side.
+fn shade_rounded(lx: f64, ly: f64, rect: core.Rect, radius: i64) -> bool {
+    let x = rect.x.to_f64()
+    let y = rect.y.to_f64()
+    let w = rect.width.to_f64()
+    let h = rect.height.to_f64()
+    if w <= 0.0 || h <= 0.0 { return false }
+    if lx < x || ly < y || lx >= x + w || ly >= y + h { return false }
+    let r = radius.to_f64()
+    if r <= 0.0 { return true }
+    let rmax = if w < h { w / 2.0 } else { h / 2.0 }
+    let rr = if r > rmax { rmax } else { r }
+    let cx = if lx < x + rr { x + rr } else if lx > x + w - rr { x + w - rr } else { lx }
+    let cy = if ly < y + rr { y + rr } else if ly > y + h - rr { y + h - rr } else { ly }
+    let dx = lx - cx
+    let dy = ly - cy
+    dx * dx + dy * dy <= rr * rr
+}
+
+fn shade_rect(lx: f64, ly: f64, rect: core.Rect) -> bool {
+    if rect.width <= 0 || rect.height <= 0 { return false }
+    let x = rect.x.to_f64()
+    let y = rect.y.to_f64()
+    lx >= x && lx < x + rect.width.to_f64() && ly >= y && ly < y + rect.height.to_f64()
+}
+
+fn shade_border(lx: f64, ly: f64, rect: core.Rect, width: i64) -> bool {
+    if width <= 0 || !shade_rect(lx, ly, rect) { return false }
+    let w = if width > rect.width / 2 { rect.width / 2 } else { width }
+    if w <= 0 { return true }
+    let iw = rect.width - 2 * w
+    let ih = rect.height - 2 * w
+    if iw > 0 && ih > 0 {
+        let inner = core.Rect.new(rect.x + w, rect.y + w, iw, ih)
+        if shade_rect(lx, ly, inner) { return false }
+    }
+    true
+}
+
+fn shade_rounded_border(lx: f64, ly: f64, rect: core.Rect, radius: i64, width: i64) -> bool {
+    if width <= 0 || !shade_rounded(lx, ly, rect, radius) { return false }
+    let w = if width > rect.width / 2 { rect.width / 2 } else { width }
+    let iw = rect.width - 2 * w
+    let ih = rect.height - 2 * w
+    if iw <= 0 || ih <= 0 { return true }
+    let ir = if radius - w > 0 { radius - w } else { 0 }
+    let inner = core.Rect.new(rect.x + w, rect.y + w, iw, ih)
+    !shade_rounded(lx, ly, inner, ir)
+}
+
+fn sd_rounded_rect(lx: f64, ly: f64, rect: core.Rect, radius: i64) -> f64 {
+    let cx = rect.x.to_f64() + rect.width.to_f64() / 2.0
+    let cy = rect.y.to_f64() + rect.height.to_f64() / 2.0
+    let hw = rect.width.to_f64() / 2.0
+    let hh = rect.height.to_f64() / 2.0
+    let r = radius.to_f64()
+    let rmax = if hw < hh { hw } else { hh }
+    let rr = if r < 0.0 { 0.0 } else if r > rmax { rmax } else { r }
+    let qx = absf(lx - cx) - (hw - rr)
+    let qy = absf(ly - cy) - (hh - rr)
+    let ax = if qx > 0.0 { qx } else { 0.0 }
+    let ay = if qy > 0.0 { qy } else { 0.0 }
+    let outside = (ax * ax + ay * ay).sqrt()
+    let mx = if qx > qy { qx } else { qy }
+    let inside = if mx < 0.0 { mx } else { 0.0 }
+    outside + inside - rr
+}
+
+fn shade_gradient(lx: f64, ly: f64, rect: core.Rect, radius: i64, from: core.Color, to: core.Color, horizontal: bool) -> core.Color {
+    if rect.width <= 0 || rect.height <= 0 { return core.Color.transparent() }
+    if !shade_rounded(lx, ly, rect, radius) { return core.Color.transparent() }
+    let t = if horizontal {
+        (lx - rect.x.to_f64()) / rect.width.to_f64()
+    } else {
+        (ly - rect.y.to_f64()) / rect.height.to_f64()
+    }
+    lerp_color(from, to, t)
+}
+
+fn shade_shadow(lx: f64, ly: f64, rect: core.Rect, radius: i64, ox: i64, oy: i64, blur: i64, spread: i64, color: core.Color) -> core.Color {
+    let sw = rect.width + 2 * spread
+    let sh = rect.height + 2 * spread
+    if sw <= 0 || sh <= 0 { return core.Color.transparent() }
+    let sr = core.Rect.new(rect.x + ox - spread, rect.y + oy - spread, sw, sh)
+    let rr = if radius + spread > 0 { radius + spread } else { 0 }
+    if blur <= 0 {
+        if shade_rounded(lx, ly, sr, rr) { return color }
+        return core.Color.transparent()
+    }
+    let d = sd_rounded_rect(lx, ly, sr, rr)
+    let cov = if d <= 0.0 {
+        1.0
+    } else if d >= blur.to_f64() {
+        0.0
+    } else {
+        1.0 - d / blur.to_f64()
+    }
+    if cov <= 0.0 { return core.Color.transparent() }
+    let a = (color.a.to_f64() * cov).round()
+    let aa = if a < 0.0 { 0 } else if a > 255.0 { 255 } else { a.to_u8() }
+    core.Color { r: color.r, g: color.g, b: color.b, a: aa }
+}
+
+fn shade_outline(lx: f64, ly: f64, rect: core.Rect, width: i64, offset: i64) -> bool {
+    if width <= 0 { return false }
+    let outer = inflate_rect(rect, offset + width)
+    if outer.width <= 0 || outer.height <= 0 { return false }
+    if !shade_rect(lx, ly, outer) { return false }
+    let inner = inflate_rect(rect, offset)
+    if inner.width > 0 && inner.height > 0 && shade_rect(lx, ly, inner) { return false }
+    true
+}
+
+fn shade_text(lx: f64, ly: f64, x: i64, y: i64, text: str, color: core.Color, font_size: i64) -> core.Color {
+    let scale = gfx.text_scale(font_size)
+    if scale < 1 { return core.Color.transparent() }
+    let gx = lx.floor().to_i64()
+    let gy = ly.floor().to_i64()
+    let rel_y = gy - y
+    if rel_y < 0 || rel_y >= 7 * scale { return core.Color.transparent() }
+    let row = (rel_y / scale).to_u64()
+    let rel_x = gx - x
+    if rel_x < 0 { return core.Color.transparent() }
+    let pen: i64 = 0
+    for ch in text.chars() {
+        let adv = 6 * scale
+        if rel_x >= pen && rel_x < pen + 5 * scale {
+            let col_i = (rel_x - pen) / scale
+            let code: u8 = if ch < 128 { ch.to_u8() } else { '?' }
+            let bits = gfx.glyph(code)[row]
+            let shift: u8 = (4 - col_i).to_u8()
+            if ((bits >> shift) & 1) != 0 {
+                return color
+            }
+            return core.Color.transparent()
+        }
+        pen += adv
+    }
+    core.Color.transparent()
+}
+
+fn shade_image(lx: f64, ly: f64, rect: core.Rect, src: gfx.Bitmap) -> core.Color {
+    if rect.width <= 0 || rect.height <= 0 { return core.Color.transparent() }
+    if src.width == 0 || src.height == 0 { return core.Color.transparent() }
+    if !shade_rect(lx, ly, rect) { return core.Color.transparent() }
+    let u = (lx - rect.x.to_f64()) / rect.width.to_f64()
+    let v = (ly - rect.y.to_f64()) / rect.height.to_f64()
+    let sx = (u * src.width.to_f64()).floor().to_i64()
+    let sy = (v * src.height.to_f64()).floor().to_i64()
+    if sx < 0 { sx = 0 }
+    if sy < 0 { sy = 0 }
+    let max_x = src.width.to_i64() - 1
+    let max_y = src.height.to_i64() - 1
+    if sx > max_x { sx = max_x }
+    if sy > max_y { sy = max_y }
+    src.pixel(sx, sy)
+}
+
+@derive(Copy, Eq, Show)
+enum Shape {
+    Fill,
+    Border { width: i64 },
+    Rounded { radius: i64 },
+    RoundedBorder { radius: i64, width: i64 },
+    Gradient { radius: i64, from: core.Color, to: core.Color, horizontal: bool },
+    Shadow { radius: i64, offset_x: i64, offset_y: i64, blur: i64, spread: i64 },
+    Outline { width: i64, offset: i64 },
+}
+
+fn shape_color(shape: Shape, lx: f64, ly: f64, rect: core.Rect, base: core.Color) -> core.Color {
+    match shape {
+        .Fill => {
+            if shade_rect(lx, ly, rect) { base } else { core.Color.transparent() }
+        },
+        .Border { width } => {
+            if shade_border(lx, ly, rect, width) { base } else { core.Color.transparent() }
+        },
+        .Rounded { radius } => {
+            if shade_rounded(lx, ly, rect, radius) { base } else { core.Color.transparent() }
+        },
+        .RoundedBorder { radius, width } => {
+            if shade_rounded_border(lx, ly, rect, radius, width) { base } else { core.Color.transparent() }
+        },
+        .Gradient { radius, from, to, horizontal } => shade_gradient(lx, ly, rect, radius, from, to, horizontal),
+        .Shadow { radius, offset_x, offset_y, blur, spread } => shade_shadow(lx, ly, rect, radius, offset_x, offset_y, blur, spread, base),
+        .Outline { width, offset } => {
+            if shade_outline(lx, ly, rect, width, offset) { base } else { core.Color.transparent() }
+        },
+    }
+}
+
+fn bbox_device(bbox: core.Rect, m: Mat2D, sx: i64, sy: i64, w: i64, h: i64) -> (i64, i64, i64, i64) {
+    if bbox.width <= 0 || bbox.height <= 0 { return (0, 0, 0, 0) }
+    let x0 = bbox.x.to_f64()
+    let y0 = bbox.y.to_f64()
+    let x1 = (bbox.x + bbox.width).to_f64()
+    let y1 = (bbox.y + bbox.height).to_f64()
+    let (ax, ay) = map_point(m, x0, y0)
+    let (bx, by) = map_point(m, x1, y0)
+    let (cx, cy) = map_point(m, x0, y1)
+    let (dx, dy) = map_point(m, x1, y1)
+    let min_x = min_f64(min_f64(ax, bx), min_f64(cx, dx)) - sx.to_f64()
+    let max_x = max_f64(max_f64(ax, bx), max_f64(cx, dx)) - sx.to_f64()
+    let min_y = min_f64(min_f64(ay, by), min_f64(cy, dy)) - sy.to_f64()
+    let max_y = max_f64(max_f64(ay, by), max_f64(cy, dy)) - sy.to_f64()
+    let ix0 = min_x.floor().to_i64() - 1
+    let iy0 = min_y.floor().to_i64() - 1
+    let ix1 = max_x.ceil().to_i64() + 1
+    let iy1 = max_y.ceil().to_i64() + 1
+    if ix0 < 0 { ix0 = 0 }
+    if iy0 < 0 { iy0 = 0 }
+    if ix1 > w { ix1 = w }
+    if iy1 > h { iy1 = h }
+    if ix1 <= ix0 || iy1 <= iy0 { return (0, 0, 0, 0) }
+    (ix0, iy0, ix1, iy1)
+}
+
+fn local_at(st: RenderState, m: Mat2D, dx: i64, dy: i64) -> Option<(f64, f64)> {
+    let px = dx.to_f64() + 0.5 + st.scroll_x.to_f64()
+    let py = dy.to_f64() + 0.5 + st.scroll_y.to_f64()
+    for c in st.clips {
+        let cm = transform_mat(c.transform)
+        let (cx, cy) = map_inverse(cm, px, py)
+        if !shade_rounded(cx, cy, c.rect, c.radius) {
+            return .None
+        }
+    }
+    let (lx, ly) = map_inverse(m, px, py)
+    .Some((lx, ly))
+}
+
+fn draw_shape(mut target: gfx.Bitmap, st: RenderState, bbox: core.Rect, rect: core.Rect, shape: Shape, color: core.Color) {
+    let m = transform_mat(st.transform)
+    let (x0, y0, x1, y1) = bbox_device(bbox, m, st.scroll_x, st.scroll_y, target.width.to_i64(), target.height.to_i64())
+    let dy = y0
+    while dy < y1 {
+        let dx = x0
+        while dx < x1 {
+            match local_at(st, m, dx, dy) {
+                .Some((lx, ly)) => {
+                    let c = shape_color(shape, lx, ly, rect, color)
+                    if c.a > 0 {
+                        target.set_pixel(dx, dy, c)
+                    }
+                },
+                .None => {},
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+}
+
+fn draw_fill_rect(mut target: gfx.Bitmap, st: RenderState, rect: core.Rect, color: core.Color) {
+    if color.a == 0 || rect.is_empty() { return }
+    if st.transform.is_identity() && st.clips.is_empty() {
+        target.fill_rect(rect.offset(-st.scroll_x, -st.scroll_y), color)
+        return
+    }
+    draw_shape(mut target, st, rect, rect, Shape.Fill, color)
+}
+
+fn draw_border(mut target: gfx.Bitmap, st: RenderState, rect: core.Rect, width: i64, color: core.Color) {
+    if color.a == 0 || width <= 0 || rect.is_empty() { return }
+    if st.transform.is_identity() && st.clips.is_empty() {
+        target.stroke_rect(rect.offset(-st.scroll_x, -st.scroll_y), width, color)
+        return
+    }
+    draw_shape(mut target, st, rect, rect, Shape.Border { width }, color)
+}
+
+fn draw_rounded(mut target: gfx.Bitmap, st: RenderState, rect: core.Rect, radius: i64, color: core.Color) {
+    if color.a == 0 || rect.is_empty() { return }
+    draw_shape(mut target, st, rect, rect, Shape.Rounded { radius }, color)
+}
+
+fn draw_rounded_border(mut target: gfx.Bitmap, st: RenderState, rect: core.Rect, radius: i64, width: i64, color: core.Color) {
+    if color.a == 0 || width <= 0 || rect.is_empty() { return }
+    draw_shape(mut target, st, rect, rect, Shape.RoundedBorder { radius, width }, color)
+}
+
+fn draw_gradient(mut target: gfx.Bitmap, st: RenderState, rect: core.Rect, radius: i64, from: core.Color, to: core.Color, horizontal: bool) {
+    if rect.is_empty() { return }
+    if from.a == 0 && to.a == 0 { return }
+    draw_shape(mut target, st, rect, rect, Shape.Gradient { radius, from, to, horizontal }, from)
+}
+
+fn draw_shadow(mut target: gfx.Bitmap, st: RenderState, rect: core.Rect, radius: i64, offset_x: i64, offset_y: i64, blur: i64, spread: i64, color: core.Color) {
+    if color.a == 0 || rect.is_empty() { return }
+    let grow = max_i64(spread, 0) + max_i64(blur, 0)
+    let bbox = core.Rect.new(rect.x + offset_x - grow, rect.y + offset_y - grow, rect.width + 2 * grow, rect.height + 2 * grow)
+    draw_shape(mut target, st, bbox, rect, Shape.Shadow { radius, offset_x, offset_y, blur, spread }, color)
+}
+
+fn draw_outline(mut target: gfx.Bitmap, st: RenderState, rect: core.Rect, width: i64, offset: i64, color: core.Color) {
+    if color.a == 0 || width <= 0 { return }
+    let bbox = inflate_rect(rect, offset + width)
+    draw_shape(mut target, st, bbox, rect, Shape.Outline { width, offset }, color)
+}
+
+fn draw_text_generic(mut target: gfx.Bitmap, st: RenderState, x: i64, y: i64, text: str, color: core.Color, font_size: i64) {
+    if color.a == 0 || text.is_empty() { return }
+    let scale = gfx.text_scale(font_size)
+    let tw = gfx.text_width(text, font_size)
+    let th = 7 * scale
+    if tw <= 0 || th <= 0 { return }
+    let bbox = core.Rect.new(x, y, tw, th)
+    let m = transform_mat(st.transform)
+    let (x0, y0, x1, y1) = bbox_device(bbox, m, st.scroll_x, st.scroll_y, target.width.to_i64(), target.height.to_i64())
+    let dy = y0
+    while dy < y1 {
+        let dx = x0
+        while dx < x1 {
+            match local_at(st, m, dx, dy) {
+                .Some((lx, ly)) => {
+                    let c = shade_text(lx, ly, x, y, text, color, font_size)
+                    if c.a > 0 {
+                        target.set_pixel(dx, dy, c)
+                    }
+                },
+                .None => {},
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+}
+
+fn draw_text_op(mut target: gfx.Bitmap, st: RenderState, x: i64, y: i64, text: str, color: core.Color, font_size: i64) {
+    if text.is_empty() || color.a == 0 { return }
+    if st.transform.is_identity() && st.clips.is_empty() {
+        gfx.draw_text(mut target, x - st.scroll_x, y - st.scroll_y, text, color, font_size)
+        return
+    }
+    draw_text_generic(mut target, st, x, y, text, color, font_size)
+}
+
+fn draw_image(mut target: gfx.Bitmap, st: RenderState, rect: core.Rect, src: gfx.Bitmap) {
+    if rect.is_empty() || src.width == 0 || src.height == 0 { return }
+    if st.transform.is_identity() && st.clips.is_empty() && rect.width == src.width.to_i64() && rect.height == src.height.to_i64() {
+        target.blit(src, rect.x - st.scroll_x, rect.y - st.scroll_y)
+        return
+    }
+    let m = transform_mat(st.transform)
+    let (x0, y0, x1, y1) = bbox_device(rect, m, st.scroll_x, st.scroll_y, target.width.to_i64(), target.height.to_i64())
+    let dy = y0
+    while dy < y1 {
+        let dx = x0
+        while dx < x1 {
+            match local_at(st, m, dx, dy) {
+                .Some((lx, ly)) => {
+                    let c = shade_image(lx, ly, rect, src)
+                    if c.a > 0 {
+                        target.set_pixel(dx, dy, c)
+                    }
+                },
+                .None => {},
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+}
+
+fn pop_opacity(mut target: gfx.Bitmap, mut st: RenderState) {
+    let popped = st.opacity_stack.try_pop()
+    match popped {
+        .Some(frame) => {
+            if frame.alpha >= 255 { return }
+            let w = target.width.to_i64()
+            let h = target.height.to_i64()
+            let dy: i64 = 0
+            while dy < h {
+                let dx: i64 = 0
+                while dx < w {
+                    let dst = target.pixel(dx, dy)
+                    if frame.alpha == 0 {
+                        target.set_pixel(dx, dy, frame.snapshot.pixel(dx, dy))
+                    } else {
+                        let base = frame.snapshot.pixel(dx, dy)
+                        let a = frame.alpha.to_i64()
+                        let inv = 255 - a
+                        let r = ((dst.r.to_i64() * a + base.r.to_i64() * inv + 127) / 255).to_u8()
+                        let g = ((dst.g.to_i64() * a + base.g.to_i64() * inv + 127) / 255).to_u8()
+                        let b = ((dst.b.to_i64() * a + base.b.to_i64() * inv + 127) / 255).to_u8()
+                        target.set_pixel(dx, dy, core.Color { r, g, b, a: 255 })
+                    }
+                    dx += 1
+                }
+                dy += 1
+            }
+        },
+        .None => {},
+    }
 }
 
 /// Rasterizes the display list onto a white canvas (or the supplied bitmap).
@@ -79,14 +1659,108 @@ pub fn rasterize(list: DisplayList, mut bitmap: gfx.Bitmap) {
 
 /// Rasterizes a single layer with a vertical scroll offset.
 pub fn apply_ops(mut bitmap: gfx.Bitmap, list: DisplayList, scroll_y: i64) {
+    apply_ops_xy(mut bitmap, list, 0, scroll_y)
+}
+
+/// Rasterizes a single layer with horizontal and vertical scroll offsets.
+pub fn apply_ops_xy(mut target: gfx.Bitmap, list: DisplayList, scroll_x: i64, scroll_y: i64) {
+    let st = RenderState {
+        transform: Transform.identity(),
+        transform_stack: [],
+        clips: [],
+        opacity_stack: [],
+        scroll_x,
+        scroll_y,
+    }
     for op in list.ops {
         match op {
-            .FillRect { rect, color } => bitmap.fill_rect(rect.offset(0, -scroll_y), color),
-            .Border { rect, width, color } => bitmap.stroke_rect(rect.offset(0, -scroll_y), width, color),
-            .Text { x, y, text, color, font_size } => gfx.draw_text(mut bitmap, x, y - scroll_y, text, color, font_size),
+            .FillRect { rect, color } => draw_fill_rect(mut target, st, rect, color),
+            .Border { rect, width, color } => draw_border(mut target, st, rect, width, color),
+            .Text { x, y, text, color, font_size } => draw_text_op(mut target, st, x, y, text, color, font_size),
+            .RoundedRect { rect, radius, color } => draw_rounded(mut target, st, rect, radius, color),
+            .RoundedBorder { rect, radius, width, color } => draw_rounded_border(mut target, st, rect, radius, width, color),
+            .LinearGradient { rect, radius, from, to, horizontal } => draw_gradient(mut target, st, rect, radius, from, to, horizontal),
+            .BoxShadow { rect, radius, offset_x, offset_y, blur, spread, color } => draw_shadow(mut target, st, rect, radius, offset_x, offset_y, blur, spread, color),
+            .Image { rect, bitmap } => draw_image(mut target, st, rect, bitmap),
+            .Outline { rect, width, offset, color } => draw_outline(mut target, st, rect, width, offset, color),
+            .PushClip { rect, radius } => {
+                st.clips.push(ActiveClip { rect, radius, transform: st.transform })
+            },
+            .PopClip => {
+                if st.clips.try_pop() is .Some(_) {}
+            },
+            .PushTransform { transform } => {
+                st.transform_stack.push(st.transform)
+                st.transform = st.transform.multiply(transform)
+            },
+            .PopTransform => {
+                if st.transform_stack.try_pop() is .Some(t) { st.transform = t }
+            },
+            .PushOpacity { alpha } => {
+                st.opacity_stack.push(OpacityFrame { alpha, snapshot: target.clone() })
+            },
+            .PopOpacity => pop_opacity(mut target, mut st),
+            .Hit { .. } => {},
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Hit testing
+// ---------------------------------------------------------------------------
+
+/// Returns the topmost DOM node painted at page coordinates `(x, y)`.
+pub fn hit_test(list: DisplayList, x: i64, y: i64) -> Option<u64> {
+    hit_test_at(list, x, y, 0, 0)
+}
+
+/// Like `hit_test`, with the display list scrolled by `(scroll_x, scroll_y)`.
+pub fn hit_test_at(list: DisplayList, x: i64, y: i64, scroll_x: i64, scroll_y: i64) -> Option<u64> {
+    let px = x.to_f64() + 0.5 + scroll_x.to_f64()
+    let py = y.to_f64() + 0.5 + scroll_y.to_f64()
+    let cur = Transform.identity()
+    let tstack = Vec.new<Transform>()
+    let clips = Vec.new<ActiveClip>()
+    let best: Option<u64> = .None
+    for op in list.ops {
+        match op {
+            .PushTransform { transform } => {
+                tstack.push(cur)
+                cur = cur.multiply(transform)
+            },
+            .PopTransform => {
+                if tstack.try_pop() is .Some(t) { cur = t }
+            },
+            .PushClip { rect, radius } => {
+                clips.push(ActiveClip { rect, radius, transform: cur })
+            },
+            .PopClip => {
+                if clips.try_pop() is .Some(_) {}
+            },
+            .Hit { rect, node } => {
+                let m = transform_mat(cur)
+                let (lx, ly) = map_inverse(m, px, py)
+                let ok = true
+                for c in clips {
+                    let cm = transform_mat(c.transform)
+                    let (cx, cy) = map_inverse(cm, px, py)
+                    if !shade_rounded(cx, cy, c.rect, c.radius) {
+                        ok = false
+                    }
+                }
+                if ok && shade_rect(lx, ly, rect) {
+                    best = .Some(node)
+                }
+            },
+            _ => {},
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Description
+// ---------------------------------------------------------------------------
 
 /// Human-readable display list used by `redfox dump`.
 pub fn describe(list: DisplayList) -> str {
@@ -97,6 +1771,22 @@ pub fn describe(list: DisplayList) -> str {
             .FillRect { rect, color } => out.push_str("fill ${color_hex(color)} ${rect.x},${rect.y} ${rect.width}x${rect.height}\n"),
             .Border { rect, width, color } => out.push_str("border ${color_hex(color)} w=${width} ${rect.x},${rect.y} ${rect.width}x${rect.height}\n"),
             .Text { x, y, text, color, font_size } => out.push_str("text \"$text\" ${color_hex(color)} ${font_size}px at ${x},${y}\n"),
+            .RoundedRect { rect, radius, color } => out.push_str("round-fill ${color_hex(color)} r=${radius} ${rect.x},${rect.y} ${rect.width}x${rect.height}\n"),
+            .RoundedBorder { rect, radius, width, color } => out.push_str("round-border ${color_hex(color)} r=${radius} w=${width} ${rect.x},${rect.y} ${rect.width}x${rect.height}\n"),
+            .LinearGradient { rect, radius, from, to, horizontal } => {
+                let dir = if horizontal { "h" } else { "v" }
+                out.push_str("gradient ${color_hex(from)}->${color_hex(to)} $dir r=${radius} ${rect.x},${rect.y} ${rect.width}x${rect.height}\n")
+            },
+            .BoxShadow { rect, radius, offset_x, offset_y, blur, spread, color } => out.push_str("shadow ${color_hex(color)} off=${offset_x},${offset_y} blur=${blur} spread=${spread} r=${radius} ${rect.x},${rect.y} ${rect.width}x${rect.height}\n"),
+            .Image { rect, bitmap } => out.push_str("image ${rect.x},${rect.y} ${rect.width}x${rect.height} src=${bitmap.width}x${bitmap.height}\n"),
+            .Outline { rect, width, offset, color } => out.push_str("outline ${color_hex(color)} w=${width} off=${offset} ${rect.x},${rect.y} ${rect.width}x${rect.height}\n"),
+            .PushClip { rect, radius } => out.push_str("clip-push ${rect.x},${rect.y} ${rect.width}x${rect.height} r=${radius}\n"),
+            .PopClip => out.push_str("clip-pop\n"),
+            .PushTransform { transform } => out.push_str("transform-push a=${transform.a} b=${transform.b} c=${transform.c} d=${transform.d} e=${transform.e} f=${transform.f}\n"),
+            .PopTransform => out.push_str("transform-pop\n"),
+            .PushOpacity { alpha } => out.push_str("opacity-push ${alpha}\n"),
+            .PopOpacity => out.push_str("opacity-pop\n"),
+            .Hit { rect, node } => out.push_str("hit #${node} ${rect.x},${rect.y} ${rect.width}x${rect.height}\n"),
         }
     }
     out.to_str() ?? ""

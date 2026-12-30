@@ -52,3 +52,246 @@ test "closing the last tab clears the active page" {
         assert !b.back()?
     }
 }
+
+test "url bar normalization covers schemes hosts paths and searches" {
+    assert normalize_url("") == "about:blank"
+    assert normalize_url("   ") == "about:blank"
+    assert normalize_url("https://example.com") == "https://example.com/"
+    assert normalize_url("  https://example.com/a?b=1#c  ") == "https://example.com/a?b=1#c"
+    assert normalize_url("HTTP://Example.COM:80/a") == "http://example.com/a"
+    assert normalize_url("example.com") == "https://example.com/"
+    assert normalize_url("example.com/path?q=1") == "https://example.com/path?q=1"
+    assert normalize_url("localhost:8000") == "https://localhost:8000/"
+    assert normalize_url("hello world") == "https://duckduckgo.com/?q=hello+world"
+    assert normalize_url("blood & rust") == "https://duckduckgo.com/?q=blood+%26+rust"
+    assert normalize_url("C:\\Users\\MOBPC\\redfox\\tests\\pages\\hello.html") == "file:///C:/Users/MOBPC/redfox/tests/pages/hello.html"
+    assert normalize_url("about:version") == "about:version"
+    assert normalize_url("data:text/html,<p>x</p>") == "data:text/html,<p>x</p>"
+    assert normalize_url("http://example.com:99999/") == "http://example.com:99999/"
+    assert looks_like_host("example.com")
+    assert looks_like_host("localhost")
+    assert !looks_like_host("hello world")
+    assert !looks_like_host("about:blank")
+}
+
+test "omnibox query history bookmarks and inline completion" {
+    provide { std.sys.Host } {
+        let direct = omnibox_query("example.com")
+        assert direct.len() >= 1
+        assert direct[0].url == "https://example.com/"
+        assert direct[0].kind == SuggestionKind.Direct
+        let search = omnibox_query("hello world")
+        assert search.len() == 1
+        assert search[0].url == "https://duckduckgo.com/?q=hello+world"
+        assert search[0].kind == SuggestionKind.Search
+        let about = omnibox_query("about:hist")
+        assert about.len() >= 1
+        assert about[0].url == "about:history"
+        assert about[0].kind == SuggestionKind.About
+        let exact = omnibox_query("about:settings")
+        assert exact[0].url == "about:settings"
+        let empty = omnibox_query("   ")
+        assert empty.is_empty()
+
+        let b = Browser.new(200, 100)
+        let id = b.open_tab("data:text/html,<title>Example Page</title><p>example</p>")?
+        assert id == 1
+        b.add_bookmark("https://example.com/", "Example Domain")
+        let ranked = b.omnibox("example")
+        assert ranked.len() >= 2
+        assert ranked[0].kind == SuggestionKind.Bookmark
+        assert ranked[0].url == "https://example.com/"
+        let saw_history = false
+        for s in ranked {
+            if s.kind == SuggestionKind.History { saw_history = true }
+        }
+        assert saw_history
+        assert b.autocomplete("exam") == "https://example.com/"
+        assert b.autocomplete("") == ""
+        assert b.autocomplete("zzz") == ""
+    }
+}
+
+test "about pages render history bookmarks downloads settings version" {
+    provide { std.sys.Host } {
+        let b = Browser.new(320, 200)
+        assert b.navigate_or_error("about:history")
+        assert b.active_url() == "about:history"
+        assert b.active_title() == "History"
+        assert b.active_page is .Some(_)
+        assert b.navigate_or_error("about:bookmarks")
+        assert b.active_title() == "Bookmarks"
+        assert about_html(b, "bookmarks").contains("No bookmarks yet.")
+        assert b.navigate_or_error("about:downloads")
+        assert b.active_title() == "Downloads"
+        assert about_html(b, "downloads").contains("No downloads yet.")
+        assert b.navigate_or_error("about:settings")
+        assert b.active_title() == "Settings"
+        assert about_html(b, "settings").contains("DuckDuckGo")
+        assert b.navigate_or_error("about:version")
+        assert b.active_title() == "About Redfox"
+        assert about_html(b, "version").contains(core.version())
+        assert about_html(b, "nope").contains("Unknown about page.")
+        assert b.navigate_or_error("about:nope")
+        assert b.active_title() == "about:nope"
+        assert open_history() == "about:history"
+        assert open_bookmarks() == "about:bookmarks"
+        assert open_downloads() == "about:downloads"
+        assert open_settings() == "about:settings"
+        assert about_page_name("about:history?x=1#y") == "history"
+        assert about_page_name("about:") == "blank"
+        assert escape_html("<a href=\"x\">&'") == "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+    }
+}
+
+test "error page and blank page" {
+    provide { std.sys.Host } {
+        let b = Browser.new(200, 100)
+        assert b.navigate_or_error("about:blank")
+        assert b.active_title() == "about:blank"
+        assert !b.navigate_or_error("not a url")
+        assert b.active_url() == "not a url"
+        assert b.active_title() == "Cannot load page"
+        assert !b.last_error.is_empty()
+        if b.active_page is .Some(p) {
+            assert html.document_title(p.document) == "Cannot load page"
+        }
+        let frame = b.render_active()
+        assert frame.width == 200
+        assert frame.height == 100
+        assert frame.pixel(1, 1) == core.Color.white()
+        assert !b.navigate_or_error("http://example.com:99999/")
+        assert b.active_title() == "Cannot load page"
+        assert b.history_log.len() == 3
+    }
+}
+
+test "back forward reload and error pages in history" {
+    provide { std.sys.Host } {
+        let b = Browser.new(200, 100)
+        let red = "data:text/html,<style>body{background:%23aa0000}</style><h1>One</h1>"
+        let blue = "data:text/html,<style>body{background:%230000aa}</style><h1>Two</h1>"
+        assert b.navigate_or_error(red)
+        assert b.navigate_or_error(blue)
+        assert b.render_active().pixel(150, 80) == core.Color.rgb(0, 0, 170)
+        assert b.back_or_error()
+        assert b.active_url() == red
+        assert b.render_active().pixel(150, 80) == core.Color.rgb(170, 0, 0)
+        assert b.forward_or_error()
+        assert b.active_url() == blue
+        assert b.reload_or_error()
+        assert b.active_url() == blue
+        let t = b.active_tab() ?? Tab { id: 0, url: "", title: "", history: [], history_index: 0 }
+        assert t.history.len() == 2
+        assert t.history_index == 1
+        assert !b.navigate_or_error("not a url")
+        assert b.active_title() == "Cannot load page"
+        assert b.back_or_error()
+        assert b.active_url() == blue
+        assert b.render_active().pixel(150, 80) == core.Color.rgb(0, 0, 170)
+        assert b.forward_or_error()
+        assert b.active_url() == "not a url"
+        assert b.active_title() == "Cannot load page"
+        let b2 = Browser.new(100, 80)
+        assert !b2.back_or_error()
+        assert !b2.forward_or_error()
+        assert !b2.reload_or_error()
+    }
+}
+
+test "resize re-lays out the active page at the new viewport" {
+    provide { std.sys.Host } {
+        let b = Browser.new(200, 100)
+        let id = b.open_tab("data:text/html,<style>body{background:%2300aa00}</style><p>hello resize</p>")?
+        assert id == 1
+        assert b.render_active().width == 200
+        b.resize(320, 240)
+        let frame = b.render_active()
+        assert frame.width == 320
+        assert frame.height == 240
+        assert frame.pixel(300, 220) == core.Color.rgb(0, 170, 0)
+        if b.active_page is .Some(p) {
+            assert p.width == 320
+            assert p.height == 240
+            assert p.root.rect.width == 320
+            assert p.root.rect.height == 240
+        }
+        assert b.width == 320
+        assert b.height == 240
+        let b2 = Browser.new(100, 80)
+        b2.resize(64, 48)
+        let blank = b2.render_active()
+        assert blank.width == 64
+        assert blank.height == 48
+        assert blank.pixel(10, 10) == core.Color.white()
+    }
+}
+
+test "find in page basic matches and cycling" {
+    provide { std.sys.Host } {
+        let b = Browser.new(400, 200)
+        let id = b.open_tab("data:text/html,<p>alpha beta gamma</p><p>beta delta</p>")?
+        assert id == 1
+        let matches = b.find_all("beta")
+        assert matches.len() == 2
+        let first = b.find_in_page("beta") ?? core.Rect.new(-1, -1, 0, 0)
+        assert first.x >= 0
+        assert first.width == 4 * gfx.char_advance(16)
+        assert first.height == 16
+        assert b.find_all("BETA").len() == 2
+        assert b.find_in_page("zzz") is .None
+        assert b.find_in_page("") is .None
+        let f = FindState.new()
+        if b.active_page is .Some(p) {
+            f.update(p, "beta")
+        }
+        assert f.count() == 2
+        assert f.current == 0
+        let r0 = f.current_rect() ?? core.Rect.new(-1, -1, 0, 0)
+        assert r0 == matches[0]
+        f.next()
+        let r1 = f.current_rect() ?? core.Rect.new(-1, -1, 0, 0)
+        assert r1 == matches[1]
+        assert r1.y > r0.y
+        f.next()
+        assert f.current == 0
+        f.prev()
+        assert f.current == 1
+        f.clear()
+        assert f.count() == 0
+        assert f.current_rect() is .None
+        let b2 = Browser.new(100, 80)
+        assert b2.find_all("x").is_empty()
+        assert b2.find_in_page("x") is .None
+    }
+}
+
+test "bookmarks downloads history log and session restore" {
+    provide { std.sys.Host } {
+        let b = Browser.new(200, 100)
+        assert b.navigate_or_error("data:text/html,<title>One</title><p>one</p>")
+        assert b.navigate_or_error("data:text/html,<title>Two</title><p>two</p>")
+        assert b.history_count() == 2
+        assert b.history_log[0].title == "One"
+        assert b.history_log[1].title == "Two"
+        b.add_bookmark("https://example.com/", "Example")
+        b.add_bookmark("https://example.com/", "Example again")
+        assert b.bookmark_count() == 1
+        assert b.is_bookmarked("https://example.com/")
+        assert about_html(b, "bookmarks").contains("https://example.com/")
+        assert about_html(b, "history").contains("Two")
+        assert b.remove_bookmark("https://example.com/")
+        assert !b.is_bookmarked("https://example.com/")
+        assert !b.remove_bookmark("https://example.com/")
+        b.record_download("https://example.com/file.bin", "out/file.bin")
+        assert b.download_count() == 1
+        assert about_html(b, "downloads").contains("file.bin")
+        let snap = session_snapshot(b)
+        assert snap.len() == 1
+        let restored = restore_session(mut b, ["data:text/html,<title>Restored</title><p>r</p>", "about:settings"])
+        assert restored == 2
+        assert b.tab_count() == 3
+        assert b.active_url() == "about:settings"
+        assert b.active_title() == "Settings"
+    }
+}

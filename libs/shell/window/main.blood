@@ -1,0 +1,333 @@
+namespace shell.window
+
+// Native Redfox window on Blood `pkg/ui`: tab strip with the active tab title, toolbar
+// (back / forward / reload), editable URL bar (Enter navigates), omnibox suggestion line,
+// basic find-in-page bar and the page bitmap uploaded from `shell.Browser.render_active()`.
+// The window title follows the active tab title; resizing re-lays out and re-renders the page.
+
+const TAB_H: f32 = 34.0
+const TOOL_H: f32 = 42.0
+const STATUS_H: f32 = 22.0
+const FIND_H: f32 = 36.0
+const WIN_W: f32 = 960.0
+const WIN_H: f32 = 640.0
+
+enum Msg {
+    Back
+    Forward
+    Reload
+    Submit
+    Home
+    UrlChanged { text: str }
+    OpenHistory
+    OpenBookmarks
+    OpenDownloads
+    OpenSettings
+    FindOpen
+    FindClose
+    FindChanged { text: str }
+    FindNext
+    FindPrev
+    Quit
+}
+
+struct WindowState {
+    browser: shell.Browser
+    url_text: str
+    title: str
+    find: shell.FindState
+    find_text: str
+    show_find: bool
+    suggestions: Vec<shell.Suggestion>
+    image: ui.ImageId
+    page_w: u64
+    page_h: u64
+    pending_action: u64
+    pending_url: str
+    smoke_frames: u64
+}
+
+fn content_size(vw: f32, vh: f32, show_find: bool) -> (u64, u64) {
+    let chrome = TAB_H + TOOL_H + STATUS_H + (if show_find { FIND_H } else { 0.0 })
+    let w = if vw < 64.0 { 64.0 } else { vw }
+    let h = vh - chrome
+    let hh = if h < 64.0 { 64.0 } else { h }
+    (w.to_i64().to_u64(), hh.to_i64().to_u64())
+}
+
+fn title_for(s: WindowState) -> str {
+    let t = s.browser.active_title()
+    if t.is_empty() { "Redfox" } else { t }
+}
+
+fn draw(s: WindowState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root_style = v.style(ui.Style { bg: .Some(t.bg) })
+    let bar_style = v.style(ui.Style { bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border) })
+    let text_style = v.style(ui.Style { color: .Some(t.text) })
+    let muted_style = v.style(ui.Style { color: .Some(t.muted) })
+    let tab_label = "● ${s.title}"
+    let suggest_label = if s.suggestions.is_empty() { s.url_text.clone() } else { "→ ${s.suggestions[0].url}" }
+    let find_count = s.find.count()
+    let find_label = if find_count == 0 { "0/0" } else { "${s.find.current + 1}/${find_count}" }
+    let show_find = s.show_find
+    let url_text = s.url_text.clone()
+    let find_text = s.find_text.clone()
+    let pw = s.page_w.to_f32()
+    let ph = s.page_h.to_f32()
+    let img = s.image
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_style }) { mut v =>
+        v.row("tabstrip", ui.Box { w: .Fill, h: .Fixed { pt: TAB_H }, gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 2.0), style: bar_style }) { mut v =>
+            v.text_box("tab", tab_label, .Hug, .Hug, text_style)
+            v.spacer("grow", .Fill, .Hug)
+            v.button("history", "History", .OpenHistory)
+            v.button("bookmarks", "Bookmarks", .OpenBookmarks)
+            v.button("downloads", "Downloads", .OpenDownloads)
+            v.button("settings", "Settings", .OpenSettings)
+        }
+        v.row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: TOOL_H }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0), style: bar_style }) { mut v =>
+            v.button("back", "Back", .Back)
+            v.button("forward", "Forward", .Forward)
+            v.button("reload", "Reload", .Reload)
+            v.field("urlbar", "Address", url_text, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 } }, |move text| .UrlChanged { text: move text })
+            v.button("find", "Find", .FindOpen)
+        }
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Submit)
+        v.row("status", ui.Box { w: .Fill, h: .Fixed { pt: STATUS_H }, pad: ui.Insets.xy(10.0, 2.0), align: .Center, style: bar_style }) { mut v =>
+            v.text("status_text", suggest_label, muted_style)
+        }
+        if show_find {
+            v.row("findbar", ui.Box { w: .Fill, h: .Fixed { pt: FIND_H }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 3.0), style: bar_style }) { mut v =>
+                v.text("findlabel", "Find:", text_style)
+                v.field("findfield", "Find in page", find_text, ui.FieldSpec { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 28.0 } }, |move text| .FindChanged { text: move text })
+                v.text("findcount", find_label, muted_style)
+                v.button("findnext", "Next", .FindNext)
+                v.button("findprev", "Prev", .FindPrev)
+                v.button("findclose", "Close", .FindClose)
+            }
+        }
+        v.stack("content", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.image("page", ui.Size { w: pw, h: ph }, img)
+        })
+    }
+}
+
+fn on(mut s: WindowState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .UrlChanged { text } => {
+            s.url_text = move text
+            s.suggestions = s.browser.omnibox(s.url_text)
+        },
+        .Submit => { s.pending_action = 1 },
+        .Back => { s.pending_action = 2 },
+        .Forward => { s.pending_action = 3 },
+        .Reload => { s.pending_action = 4 },
+        .Home => {
+            s.url_text = "about:blank"
+            s.pending_action = 1
+        },
+        .OpenHistory => {
+            s.pending_url = "about:history"
+            s.pending_action = 5
+        },
+        .OpenBookmarks => {
+            s.pending_url = "about:bookmarks"
+            s.pending_action = 5
+        },
+        .OpenDownloads => {
+            s.pending_url = "about:downloads"
+            s.pending_action = 5
+        },
+        .OpenSettings => {
+            s.pending_url = "about:settings"
+            s.pending_action = 5
+        },
+        .FindOpen => { s.show_find = true },
+        .FindClose => {
+            s.show_find = false
+            s.find_text = ""
+            s.find.clear()
+        },
+        .FindChanged { text } => {
+            s.find_text = move text
+            let rects = s.browser.find_all(s.find_text)
+            s.find.query = s.find_text.clone()
+            s.find.matches = rects
+            s.find.current = 0
+        },
+        .FindNext => { s.find.next() },
+        .FindPrev => { s.find.prev() },
+        .Quit => { cmds.quit() },
+    }
+    move cmds
+}
+
+/// Re-renders the active page through the compositor and uploads the RGBA frame to the
+/// window's image slot. Also syncs the window title with the active tab title.
+fn sync_page(mut s: WindowState, mut sh: ui.Window) needs { ui.WindowHost } {
+    let bmp = s.browser.render_active()
+    if bmp.width == 0 || bmp.height == 0 { return }
+    let img = sh.replace_image(s.image, bmp.pixels.view_of(), bmp.width, bmp.height)
+    if !img.is_none() { s.image = img }
+    s.page_w = bmp.width
+    s.page_h = bmp.height
+    s.title = title_for(s)
+    let _ = sh.set_title(s.title)
+}
+
+/// Applies a navigation requested by the UI (`on` cannot call `needs` functions, so the
+/// pending action is executed here on the window loop thread).
+fn apply_pending(mut s: WindowState, mut sh: ui.Window) -> bool needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    let action = s.pending_action
+    s.pending_action = 0
+    if action == 0 { return false }
+    if action == 1 {
+        let target = shell.normalize_url(s.url_text)
+        let _ok = s.browser.navigate_or_error(target)
+    } else if action == 2 {
+        let _moved = s.browser.back_or_error()
+    } else if action == 3 {
+        let _moved = s.browser.forward_or_error()
+    } else if action == 4 {
+        let _ok = s.browser.reload_or_error()
+    } else if action == 5 {
+        let target = s.pending_url.clone()
+        let _ok = s.browser.navigate_or_error(target)
+    }
+    let active = s.browser.active_url()
+    s.url_text = if active.is_empty() { "about:blank" } else { active }
+    s.suggestions = s.browser.omnibox(s.url_text)
+    if s.show_find {
+        let rects = s.browser.find_all(s.find_text)
+        s.find.query = s.find_text.clone()
+        s.find.matches = rects
+        s.find.current = 0
+    }
+    sync_page(mut s, mut sh)
+    true
+}
+
+fn resize_if_needed(mut s: WindowState, mut sh: ui.Window, mut w: ui.Scene<Msg>) -> bool needs { ui.WindowHost } {
+    let vp = w.vp()
+    let (cw, ch) = content_size(vp.w, vp.h, s.show_find)
+    if cw == s.page_w && ch == s.page_h { return false }
+    s.browser.resize(cw, ch)
+    sync_page(mut s, mut sh)
+    w.invalidate()
+    true
+}
+
+fn initial_state(content_w: u64, content_h: u64) -> WindowState {
+    let state = WindowState {
+        browser: shell.Browser.new(content_w, content_h),
+        url_text: "about:blank",
+        title: "Redfox",
+        find: shell.FindState.new(),
+        find_text: "",
+        show_find: false,
+        suggestions: [],
+        image: ui.ImageId.none(),
+        page_w: content_w,
+        page_h: content_h,
+        pending_action: 0,
+        pending_url: "",
+        smoke_frames: 0,
+    }
+    state
+}
+
+fn smoke_args() -> (bool, str, str, str, u64) needs { std.sys.Env } {
+    let args = std.os.args()
+    let smoke = false
+    let out_path = ""
+    let url = "about:version"
+    let find = ""
+    let frames: u64 = 30
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--smoke" && i + 1 < args.len() {
+            smoke = true
+            out_path = args[i + 1].clone()
+            if i + 2 < args.len() { url = args[i + 2].clone() }
+            if i + 3 < args.len() { find = args[i + 3].clone() }
+            if i + 4 < args.len() { frames = std.num.parse_u64(args[i + 4]) ?? 30 }
+        }
+        i += 1
+    }
+    (smoke, out_path, url, find, frames)
+}
+
+fn run_window() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost } {
+    let (cw, ch) = content_size(WIN_W, WIN_H, false)
+    let state = initial_state(cw, ch)
+    let _ = state.browser.navigate_or_error("about:blank")
+    let first = state.browser.render_active()
+    let sh = ui.Window.open(WIN_W, WIN_H, "Redfox", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let img = sh.upload_image(first.pixels.view_of(), first.width, first.height)
+    state.image = img
+    state.page_w = first.width
+    state.page_h = first.height
+    state.title = title_for(state)
+    let _ = sh.set_title(state.title)
+
+    let (smoke, smoke_path, smoke_url, smoke_find, smoke_frames) = smoke_args()
+    if smoke {
+        state.url_text = smoke_url.clone()
+        state.pending_action = 1
+        let _ = apply_pending(mut state, mut sh)
+    }
+
+    let w = ui.Scene.open<Msg>(256, WIN_W, WIN_H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText {}
+    let open = true
+    while open {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+        let n = sh.poll_window(16u64, mut into, mut w, text)
+        let i: u64 = 0
+        while i < n {
+            if !sh.route_event_with(into[i], mut w, mut state, draw, on) {
+                open = false
+                break
+            }
+            i += 1
+        }
+        if !open { break }
+        let changed = apply_pending(mut state, mut sh)
+        let resized = resize_if_needed(mut state, mut sh, mut w)
+        if changed || resized { w.invalidate() }
+        let kind = w.step_host_text_with(state, mut sh, sh.host_text(), draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
+        }
+        if smoke {
+            state.smoke_frames += 1
+            if !smoke_find.is_empty() && state.smoke_frames == 8 {
+                state.show_find = true
+                state.find_text = smoke_find.clone()
+                let rects = state.browser.find_all(state.find_text)
+                state.find.query = state.find_text.clone()
+                state.find.matches = rects
+                state.find.current = 0
+                w.invalidate()
+            }
+            if state.smoke_frames >= smoke_frames { break }
+        }
+    }
+    if smoke {
+        let _ = sh.screenshot(smoke_path)
+    }
+    0u8
+}
+
+/// Window entry point: `blood build shell.window.main -o out/redfox-window.exe`.
+/// `--smoke <out.png> [url] [find] [frames]` navigates to `url`, opens find-in-page with
+/// `find` at frame 8 (when non-empty), then captures the presented frame to `out.png` after
+/// `frames` frames (default 30) and exits.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        run_window()
+    }
+}

@@ -10,6 +10,60 @@ pub struct Tab {
     pub history_index: u64,
 }
 
+/// One entry in the browser-wide history (most recent last).
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub url: str,
+    pub title: str,
+}
+
+/// One saved bookmark.
+@derive(Eq, Show)
+pub struct Bookmark {
+    pub url: str,
+    pub title: str,
+}
+
+/// One download record. Downloads themselves are not implemented yet; the store and the
+/// `about:downloads` page are in place for the Hub/download manager to fill in.
+@derive(Eq, Show)
+pub struct DownloadEntry {
+    pub url: str,
+    pub path: str,
+    pub received: u64,
+    pub total: u64,
+    pub state: str,
+}
+
+/// Kind of an omnibox suggestion, following Ladybird's Omnibox separation of ranking,
+/// auto-selection and inline completion.
+@derive(Copy, Eq, Show)
+pub enum SuggestionKind {
+    Direct,
+    Search,
+    History,
+    Bookmark,
+    About,
+}
+
+/// One omnibox suggestion: the text shown in the list and the URL that would be opened.
+@derive(Eq, Show)
+pub struct Suggestion {
+    pub text: str,
+    pub url: str,
+    pub detail: str,
+    pub kind: SuggestionKind,
+}
+
+/// State of the basic find-in-page bar: query, match rectangles in page coordinates and the
+/// index of the currently selected match.
+@derive(Eq, Show)
+pub struct FindState {
+    pub query: str,
+    pub matches: Vec<core.Rect>,
+    pub current: u64,
+}
+
 /// UI-process shell state: tabs, active tab, history navigation and the active page
 /// held by the WebContent session. Maps to Ladybird's UI + LibWebView layer.
 pub struct Browser {
@@ -20,10 +74,26 @@ pub struct Browser {
     pub height: u64,
     pub session: webcontent.Session,
     pub active_page: Option<web.Page>,
+    pub history_log: Vec<HistoryEntry>,
+    pub bookmarks: Vec<Bookmark>,
+    pub downloads: Vec<DownloadEntry>,
+    pub last_error: str,
 }
 
 pub fn Browser.new(width: u64, height: u64) -> Browser {
-    Browser { tabs: [], active: 0, next_tab: 1, width, height, session: webcontent.Session.new(width, height), active_page: .None }
+    Browser {
+        tabs: [],
+        active: 0,
+        next_tab: 1,
+        width,
+        height,
+        session: webcontent.Session.new(width, height),
+        active_page: .None,
+        history_log: [],
+        bookmarks: [],
+        downloads: [],
+        last_error: "",
+    }
 }
 
 fn find_active_index(b: Browser) -> u64 {
@@ -33,31 +103,108 @@ fn find_active_index(b: Browser) -> u64 {
     u64.MAX
 }
 
-fn navigate_into(mut b: Browser, idx: u64, url_text: str, record: bool) -> () needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
-    let page = b.session.navigate(url_text, b.width, b.height)?
-    let final_url = page.url.clone()
-    let page_title = page.title.clone()
-    if page_title.is_empty() {
-        b.tabs[idx].title = final_url.clone()
-    } else {
-        b.tabs[idx].title = page_title
-    }
-    b.tabs[idx].url = final_url.clone()
-    if record {
-        let keep = b.tabs[idx].history_index + 1
-        let old = std.mem.take(mut b.tabs[idx].history)
-        let kept = Vec.new<str>()
-        let limit = if keep < old.len() { keep } else { old.len() }
-        for i in 0..limit {
-            kept.push(old[i].clone())
-        }
-        kept.push(final_url.clone())
-        b.tabs[idx].history = kept
-        b.tabs[idx].history_index = b.tabs[idx].history.len() - 1
-    }
-    b.active_page = .Some(page)
+fn ensure_active(mut b: Browser) -> u64 {
+    let idx = find_active_index(b)
+    if idx != u64.MAX { return idx }
+    let id = b.next_tab
+    b.next_tab += 1
+    b.tabs.push(Tab { id, url: "", title: "New Tab", history: [], history_index: 0 })
+    b.active = id
+    find_active_index(b)
 }
 
+fn push_tab_history(mut b: Browser, idx: u64, final_url: str) {
+    let keep = b.tabs[idx].history_index + 1
+    let old = std.mem.take(mut b.tabs[idx].history)
+    let kept = Vec.new<str>()
+    let limit = if keep < old.len() { keep } else { old.len() }
+    for i in 0..limit {
+        kept.push(old[i].clone())
+    }
+    kept.push(final_url.clone())
+    b.tabs[idx].history = kept
+    b.tabs[idx].history_index = b.tabs[idx].history.len() - 1
+}
+
+fn record_history_log(mut b: Browser, final_url: str, title: str) {
+    let last_same = !b.history_log.is_empty() && b.history_log[b.history_log.len() - 1].url == final_url
+    if !last_same {
+        b.history_log.push(HistoryEntry { url: final_url.clone(), title: title.clone() })
+    }
+}
+
+/// Submits `page` to the session compositor as the presented frame and makes it active.
+fn install_page(mut b: Browser, move page: web.Page) {
+    b.session.width = b.width
+    b.session.height = b.height
+    b.session.compositor = compositor.Compositor.new(b.width, b.height)
+    b.session.compositor.submit(1, 0, page.display_list)
+    b.session.pages_loaded += 1
+    b.active_page = .Some(move page)
+}
+
+fn finish_navigation(mut b: Browser, idx: u64, move page: web.Page, final_url: str, record: bool) {
+    let page_title = page.title.clone()
+    let shown_title = if page_title.is_empty() { final_url.clone() } else { page_title }
+    b.tabs[idx].title = shown_title.clone()
+    b.tabs[idx].url = final_url.clone()
+    if record {
+        push_tab_history(mut b, idx, final_url)
+    }
+    record_history_log(mut b, final_url, shown_title)
+    install_page(mut b, move page)
+}
+
+fn navigate_into(mut b: Browser, idx: u64, url_text: str, record: bool) -> () needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+    if is_about_url(url_text) {
+        let name = about_page_name(url_text)
+        let html = about_html(b, name)
+        let page = web.load_html("about:$name", html, b.width, b.height)
+        finish_navigation(mut b, idx, move page, "about:$name", record)
+        return
+    }
+    let page = b.session.navigate(url_text, b.width, b.height)?
+    let final_url = page.url.clone()
+    finish_navigation(mut b, idx, move page, final_url, record)
+}
+
+fn record_failure(mut b: Browser, idx: u64, url_text: str, reason: str) {
+    b.last_error = reason.clone()
+    b.tabs[idx].url = url_text.clone()
+    b.tabs[idx].title = "Cannot load page"
+    push_tab_history(mut b, idx, url_text)
+    record_history_log(mut b, url_text, "Cannot load page")
+    let html = error_html(url_text, reason)
+    let page = web.load_html(url_text.clone(), html, b.width, b.height)
+    install_page(mut b, move page)
+}
+
+/// Navigates the active tab and propagates fetch/HTTP failures to the caller.
+pub fn Browser.navigate(mut b: Browser, url_text: str) -> () needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+    let idx = ensure_active(mut b)
+    navigate_into(mut b, idx, url_text, true)?
+}
+
+/// Navigates the active tab; on failure shows the built-in error page instead of failing.
+/// Returns `true` when the navigation loaded, `false` when an error page was installed.
+pub fn Browser.navigate_or_error(mut b: Browser, url_text: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let idx = ensure_active(mut b)
+    let failure: Option<str> = try { navigate_into(mut b, idx, url_text, true)?; .None } catch { webcontent.Error.Fetch { reason } => .Some(reason.clone()), webcontent.Error.Http { status } => .Some("http error ${status}") }
+    if failure is .Some(reason) {
+        record_failure(mut b, idx, url_text, reason)
+        return false
+    }
+    true
+}
+
+/// Loads an HTML string directly as the active tab's page (used by about: and error pages).
+pub fn Browser.navigate_html(mut b: Browser, url_text: str, html: str) {
+    let idx = ensure_active(mut b)
+    let page = web.load_html(url_text, html, b.width, b.height)
+    finish_navigation(mut b, idx, move page, url_text, true)
+}
+
+/// Opens a new tab and navigates it to `url_text`; returns the new tab id.
 pub fn Browser.open_tab(mut b: Browser, url_text: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
     let id = b.next_tab
     b.next_tab += 1
@@ -66,20 +213,6 @@ pub fn Browser.open_tab(mut b: Browser, url_text: str) -> u64 needs { std.sys.Fs
     let idx = find_active_index(b)
     navigate_into(mut b, idx, url_text, true)?
     id
-}
-
-pub fn Browser.navigate(mut b: Browser, url_text: str) -> () needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
-    let idx = find_active_index(b)
-    if idx == u64.MAX {
-        let id = b.next_tab
-        b.next_tab += 1
-        b.tabs.push(Tab { id, url: "", title: "New Tab", history: [], history_index: 0 })
-        b.active = id
-        let idx2 = find_active_index(b)
-        navigate_into(mut b, idx2, url_text, true)?
-        return
-    }
-    navigate_into(mut b, idx, url_text, true)?
 }
 
 pub fn Browser.back(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
@@ -102,6 +235,92 @@ pub fn Browser.forward(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Proce
     b.tabs[idx].history_index = next
     navigate_into(mut b, idx, target, false)?
     true
+}
+
+fn install_failure_page(mut b: Browser, idx: u64, target: str, reason: str) {
+    b.last_error = reason.clone()
+    b.tabs[idx].url = target.clone()
+    b.tabs[idx].title = "Cannot load page"
+    let html = error_html(target, reason)
+    let page = web.load_html(target.clone(), html, b.width, b.height)
+    install_page(mut b, move page)
+}
+
+/// Like `back`, but installs the error page when the history entry can no longer load.
+pub fn Browser.back_or_error(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let idx = find_active_index(b)
+    if idx == u64.MAX { return false }
+    if b.tabs[idx].history_index == 0 { return false }
+    let new_index = b.tabs[idx].history_index - 1
+    let target = b.tabs[idx].history[new_index].clone()
+    b.tabs[idx].history_index = new_index
+    let failure: Option<str> = try { navigate_into(mut b, idx, target, false)?; .None } catch { webcontent.Error.Fetch { reason } => .Some(reason.clone()), webcontent.Error.Http { status } => .Some("http error ${status}") }
+    if failure is .Some(reason) {
+        install_failure_page(mut b, idx, target, reason)
+    }
+    true
+}
+
+/// Like `forward`, but installs the error page when the history entry can no longer load.
+pub fn Browser.forward_or_error(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let idx = find_active_index(b)
+    if idx == u64.MAX { return false }
+    let next = b.tabs[idx].history_index + 1
+    if next >= b.tabs[idx].history.len() { return false }
+    let target = b.tabs[idx].history[next].clone()
+    b.tabs[idx].history_index = next
+    let failure: Option<str> = try { navigate_into(mut b, idx, target, false)?; .None } catch { webcontent.Error.Fetch { reason } => .Some(reason.clone()), webcontent.Error.Http { status } => .Some("http error ${status}") }
+    if failure is .Some(reason) {
+        install_failure_page(mut b, idx, target, reason)
+    }
+    true
+}
+
+/// Reloads the active tab's current URL without adding a history entry.
+pub fn Browser.reload(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Process } fails { webcontent.Error } {
+    let idx = find_active_index(b)
+    if idx == u64.MAX { return false }
+    let target = b.tabs[idx].url.clone()
+    if target.is_empty() { return false }
+    navigate_into(mut b, idx, target, false)?
+    true
+}
+
+/// Like `reload`, but installs the error page when the reload fails.
+pub fn Browser.reload_or_error(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let idx = find_active_index(b)
+    if idx == u64.MAX { return false }
+    let target = b.tabs[idx].url.clone()
+    if target.is_empty() { return false }
+    let failure: Option<str> = try { navigate_into(mut b, idx, target, false)?; .None } catch { webcontent.Error.Fetch { reason } => .Some(reason.clone()), webcontent.Error.Http { status } => .Some("http error ${status}") }
+    if failure is .Some(reason) {
+        install_failure_page(mut b, idx, target, reason)
+        return false
+    }
+    true
+}
+
+/// Resizes the active page: re-runs layout and paint at the new viewport size and resubmits
+/// the display list to a freshly sized compositor. The active URL is not refetched.
+pub fn Browser.resize(mut b: Browser, width: u64, height: u64) {
+    b.width = width
+    b.height = height
+    b.session.width = width
+    b.session.height = height
+    let old = std.mem.take(mut b.active_page)
+    match move old {
+        .Some(page) => {
+            page.width = width
+            page.height = height
+            web.relayout(mut page)
+            b.session.compositor = compositor.Compositor.new(width, height)
+            b.session.compositor.submit(1, 0, page.display_list)
+            b.active_page = .Some(move page)
+        },
+        .None => {
+            b.session.compositor = compositor.Compositor.new(width, height)
+        },
+    }
 }
 
 pub fn Browser.select_tab(mut b: Browser, id: u64) -> bool {
@@ -157,4 +376,501 @@ pub fn Browser.active_url(b: Browser) -> str {
 /// Returns the frame most recently presented by the compositor.
 pub fn Browser.render_active(b: Browser) -> gfx.Bitmap {
     b.session.compositor.render()
+}
+
+/// Adds a bookmark for `url` unless it is already bookmarked.
+pub fn Browser.add_bookmark(mut b: Browser, url: str, title: str) {
+    if b.is_bookmarked(url) { return }
+    let shown = if title.is_empty() { url.clone() } else { title.clone() }
+    b.bookmarks.push(Bookmark { url: url.clone(), title: shown })
+}
+
+pub fn Browser.remove_bookmark(mut b: Browser, url: str) -> bool {
+    let kept = Vec.new<Bookmark>()
+    let old = std.mem.take(mut b.bookmarks)
+    let removed = false
+    for bm in move old {
+        if bm.url == url {
+            removed = true
+        } else {
+            kept.push(move bm)
+        }
+    }
+    b.bookmarks = kept
+    removed
+}
+
+pub fn Browser.is_bookmarked(b: Browser, url: str) -> bool {
+    for bm in b.bookmarks {
+        if bm.url == url { return true }
+    }
+    false
+}
+
+/// Records a download stub entry (the download manager is a Wave-3 task).
+pub fn Browser.record_download(mut b: Browser, url: str, path: str) {
+    b.downloads.push(DownloadEntry { url: url.clone(), path: path.clone(), received: 0, total: 0, state: "pending" })
+}
+
+pub fn Browser.history_count(b: Browser) -> u64 {
+    b.history_log.len()
+}
+
+pub fn Browser.bookmark_count(b: Browser) -> u64 {
+    b.bookmarks.len()
+}
+
+pub fn Browser.download_count(b: Browser) -> u64 {
+    b.downloads.len()
+}
+
+/// URLs of the open tabs, in order: the session snapshot handed to `restore_session`.
+pub fn session_snapshot(b: Browser) -> Vec<str> {
+    let out = Vec.new<str>()
+    for t in b.tabs {
+        out.push(t.url.clone())
+    }
+    out
+}
+
+/// Restores tabs from `urls` (a previous `session_snapshot`). Returns the number of tabs opened.
+pub fn restore_session(mut b: Browser, urls: Vec<str>) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let opened: u64 = 0
+    for u in urls {
+        if u.is_empty() { continue }
+        let id = b.next_tab
+        b.next_tab += 1
+        b.tabs.push(Tab { id, url: "", title: "New Tab", history: [], history_index: 0 })
+        b.active = id
+        let idx = find_active_index(b)
+        let failure: Option<str> = try { navigate_into(mut b, idx, u, true)?; .None } catch { webcontent.Error.Fetch { reason } => .Some(reason.clone()), webcontent.Error.Http { status } => .Some("http error ${status}") }
+        if failure is .Some(reason) {
+            record_failure(mut b, idx, u, reason)
+        }
+        opened += 1
+    }
+    opened
+}
+
+/// Hooks returning the about: URL for each built-in chrome page (Wave-2 stubs rendered by
+/// `about_html`; full WebUI pages are a Wave-3 task).
+pub fn open_history() -> str { "about:history" }
+pub fn open_bookmarks() -> str { "about:bookmarks" }
+pub fn open_downloads() -> str { "about:downloads" }
+pub fn open_settings() -> str { "about:settings" }
+pub fn open_version() -> str { "about:version" }
+
+pub fn is_about_url(url_text: str) -> bool {
+    url_text.trim().starts_with("about:")
+}
+
+/// Extracts the page name of an `about:` URL (`about:history?x#y` -> `history`; empty -> `blank`).
+pub fn about_page_name(url_text: str) -> str {
+    let s = url_text.trim()
+    let after: view str = if s.starts_with("about:") { s[6..] } else { s }
+    let end = after.len()
+    let q = after.find("?") ?? u64.MAX
+    if q < end { end = q }
+    let h = after.find("#") ?? u64.MAX
+    if h < end { end = h }
+    let name = after[0..end].trim()
+    if name.is_empty() { "blank" } else { unicode.to_lower_ascii(name) }
+}
+
+fn about_page_title(name: str) -> str {
+    match name {
+        "blank" => "Blank page",
+        "version" => "About Redfox",
+        "history" => "History",
+        "bookmarks" => "Bookmarks",
+        "downloads" => "Downloads",
+        "settings" => "Settings",
+        _ => "About page",
+    }
+}
+
+fn about_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("blank")
+    v.push("version")
+    v.push("history")
+    v.push("bookmarks")
+    v.push("downloads")
+    v.push("settings")
+    v
+}
+
+/// HTML for an `about:` page. `history`, `bookmarks` and `downloads` render the browser's
+/// in-memory stores; `settings` is a static stub.
+pub fn about_html(b: Browser, name: str) -> str {
+    match name {
+        "blank" => "<!doctype html><title>about:blank</title><body></body>",
+        "version" => "<!doctype html><title>About Redfox</title><h1>Redfox ${core.version()}</h1><p>Ladybird rewritten in Blood.</p>",
+        "history" => history_page_html(b),
+        "bookmarks" => bookmarks_page_html(b),
+        "downloads" => downloads_page_html(b),
+        "settings" => settings_page_html(),
+        _ => "<!doctype html><title>about:$name</title><h1>about:$name</h1><p>Unknown about page.</p>",
+    }
+}
+
+/// Escapes the five HTML special characters for interpolation into generated pages.
+pub fn escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else if b == '\'' { out.push_str("&#39;") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+fn history_page_html(b: Browser) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<!doctype html><title>History</title><h1>History</h1>")
+    if b.history_log.is_empty() {
+        out.push_str("<p>No history yet.</p>")
+    } else {
+        let i: u64 = 0
+        while i < b.history_log.len() {
+            let h = b.history_log[b.history_log.len() - 1 - i]
+            let shown = if h.title.is_empty() { h.url.clone() } else { h.title.clone() }
+            out.push_str("<p>")
+            out.push_str(escape_html(shown))
+            out.push_str(" — ")
+            out.push_str(escape_html(h.url))
+            out.push_str("</p>")
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn bookmarks_page_html(b: Browser) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<!doctype html><title>Bookmarks</title><h1>Bookmarks</h1>")
+    if b.bookmarks.is_empty() {
+        out.push_str("<p>No bookmarks yet.</p>")
+    } else {
+        for bm in b.bookmarks {
+            out.push_str("<p>")
+            out.push_str(escape_html(bm.title))
+            out.push_str(" — ")
+            out.push_str(escape_html(bm.url))
+            out.push_str("</p>")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn downloads_page_html(b: Browser) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<!doctype html><title>Downloads</title><h1>Downloads</h1>")
+    if b.downloads.is_empty() {
+        out.push_str("<p>No downloads yet.</p>")
+    } else {
+        for d in b.downloads {
+            out.push_str("<p>")
+            out.push_str(escape_html(d.url))
+            out.push_str(" — ")
+            out.push_str(escape_html(d.state))
+            out.push_str("</p>")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn settings_page_html() -> str {
+    "<!doctype html><title>Settings</title><h1>Settings</h1><p>Homepage: about:blank</p><p>Search engine: DuckDuckGo</p><p>Theme: Dark</p><p>Settings are held in memory in this build.</p>"
+}
+
+/// Built-in error page shown when a navigation fails.
+pub fn error_html(url_text: str, reason: str) -> str {
+    "<!doctype html><title>Cannot load page</title><h1>Cannot load page</h1><p>Redfox could not load ${escape_html(url_text)}.</p><p>${escape_html(reason)}</p>"
+}
+
+fn is_windows_path(t: str) -> bool {
+    if t.len() < 3 { return false }
+    let b0 = t.byte(0)
+    let alpha = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')
+    alpha && t.byte(1) == ':' && (t.byte(2) == '\\' || t.byte(2) == '/')
+}
+
+fn file_url_from_path(t: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("file:///")
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '\\' { out.push_byte('/') } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// True when the omnibox text names a host (`example.com`, `localhost:8000`, `[::1]`).
+pub fn looks_like_host(text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() { return false }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { return false }
+    }
+    if t.starts_with("localhost") { return true }
+    if t.starts_with("[") { return true }
+    let end = t.len()
+    let slash = t.find("/") ?? u64.MAX
+    if slash < end { end = slash }
+    let q = t.find("?") ?? u64.MAX
+    if q < end { end = q }
+    let hash = t.find("#") ?? u64.MAX
+    if hash < end { end = hash }
+    let authority: view str = t[0..end]
+    let colon = authority.find(":") ?? u64.MAX
+    let host: view str = if colon != u64.MAX { authority[0..colon] } else { authority }
+    if host.is_empty() { return false }
+    let dot = host.find(".") ?? u64.MAX
+    if dot == u64.MAX || dot == 0 || dot + 1 >= host.len() { return false }
+    true
+}
+
+/// DuckDuckGo search URL for a query (percent-encoded, spaces as `+`).
+pub fn search_url(query: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("https://duckduckgo.com/?q=")
+    for i in 0..query.len() {
+        let b = query.byte(i)
+        let keep = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if keep {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(b >> 4))
+            out.push_byte(hex_digit(b & 15))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+/// Normalises URL-bar text into a navigable URL: canonicalises URLs with a scheme, maps
+/// Windows paths to `file:///`, prefixes bare hosts with `https://`, and falls back to a
+/// search URL for anything else. Empty input yields `about:blank`.
+pub fn normalize_url(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() { return "about:blank" }
+    if is_windows_path(t) { return file_url_from_path(t) }
+    let has_known_scheme = t.starts_with("about:") || t.starts_with("data:") || t.starts_with("file:") || t.starts_with("javascript:") || t.starts_with("mailto:")
+    if !has_known_scheme && looks_like_host(t) {
+        let candidate = "https://$t"
+        let parsed: Option<url.Url> = try { .Some(url.parse(candidate)?) } catch { _ => .None }
+        if parsed is .Some(u) { return url.serialize(u) }
+        return candidate
+    }
+    if url.has_scheme(t) {
+        let parsed: Option<url.Url> = try { .Some(url.parse(t)?) } catch { _ => .None }
+        if parsed is .Some(u) { return url.serialize(u) }
+        return t.clone()
+    }
+    search_url(t)
+}
+
+fn has_suggestion(list: Vec<Suggestion>, url_text: str) -> bool {
+    for s in list {
+        if s.url == url_text { return true }
+    }
+    false
+}
+
+/// Basic omnibox query with no browser history: matching `about:` pages plus the direct
+/// URL or search interpretation of the text.
+pub fn omnibox_query(text: str) -> Vec<Suggestion> {
+    let out = Vec.new<Suggestion>()
+    let t = text.trim()
+    if t.is_empty() { return out }
+    let lower = unicode.to_lower_ascii(t)
+    let is_about_prefix = lower == "about" || lower == "about:"
+    for name in about_names() {
+        let full = "about:$name"
+        if full.starts_with(lower) || is_about_prefix {
+            out.push(Suggestion { text: full.clone(), url: full.clone(), detail: about_page_title(name), kind: .About })
+        }
+    }
+    if url.has_scheme(t) || is_windows_path(t) || looks_like_host(t) {
+        let direct = normalize_url(t)
+        if !has_suggestion(out, direct) {
+            out.push(Suggestion { text: t.clone(), url: direct, detail: "Open URL", kind: .Direct })
+        }
+    } else {
+        out.push(Suggestion { text: "Search for \"$t\"", url: search_url(t), detail: "Search with DuckDuckGo", kind: .Search })
+    }
+    out
+}
+
+fn text_matches(haystack: str, lower: str) -> bool {
+    unicode.to_lower_ascii(haystack).contains(lower)
+}
+
+/// Omnibox query ranked against the browser's bookmarks and history, then the base
+/// interpretation (about: pages, direct URL, or search). Capped at 8 suggestions.
+pub fn Browser.omnibox(b: Browser, text: str) -> Vec<Suggestion> {
+    let out = Vec.new<Suggestion>()
+    let t = text.trim()
+    if t.is_empty() { return out }
+    let lower = unicode.to_lower_ascii(t)
+    let i: u64 = 0
+    while i < b.bookmarks.len() && out.len() < 8 {
+        let bm = b.bookmarks[i]
+        if text_matches(bm.url, lower) || text_matches(bm.title, lower) {
+            if !has_suggestion(out, bm.url) {
+                out.push(Suggestion { text: bm.title.clone(), url: bm.url.clone(), detail: "Bookmark", kind: .Bookmark })
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < b.history_log.len() && out.len() < 8 {
+        let h = b.history_log[b.history_log.len() - 1 - j]
+        if text_matches(h.url, lower) || text_matches(h.title, lower) {
+            if !has_suggestion(out, h.url) {
+                out.push(Suggestion { text: h.title.clone(), url: h.url.clone(), detail: "History", kind: .History })
+            }
+        }
+        j += 1
+    }
+    let base = omnibox_query(t)
+    for s in move base {
+        if out.len() >= 8 { break }
+        if !has_suggestion(out, s.url) {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+/// Inline completion for the URL bar: the top suggestion's URL when it extends the typed text.
+pub fn Browser.autocomplete(b: Browser, text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() { return "" }
+    let suggestions = b.omnibox(t)
+    if suggestions.is_empty() { return "" }
+    let top = suggestions[0].url.clone()
+    let lower_t = unicode.to_lower_ascii(t)
+    let lower_top = unicode.to_lower_ascii(top)
+    if lower_top.starts_with(lower_t) && lower_top.len() > lower_t.len() {
+        return top
+    }
+    let host_part = if lower_top.starts_with("https://") {
+        lower_top[8..].clone()
+    } else if lower_top.starts_with("http://") {
+        lower_top[7..].clone()
+    } else {
+        lower_top.clone()
+    }
+    if host_part.starts_with(lower_t) && lower_top.len() > lower_t.len() {
+        return top
+    }
+    ""
+}
+
+fn collect_matches(box: layout.LayoutBox, lower_query: str, mut out: Vec<core.Rect>) {
+    if box.kind is .Text {
+        if !box.text.is_empty() {
+            let lower = unicode.to_lower_ascii(box.text)
+            let at = lower.find(lower_query) ?? u64.MAX
+            if at != u64.MAX {
+                let off = unicode.char_count(box.text[0..at])
+                let qlen = unicode.char_count(lower_query)
+                let adv = gfx.char_advance(box.style.font_size)
+                let x = box.rect.x + off.to_i64() * adv
+                let w = qlen.to_i64() * adv
+                out.push(core.Rect.new(x, box.rect.y, w, box.rect.height))
+            }
+        }
+    }
+    for c in box.children {
+        collect_matches(c, lower_query, mut out)
+    }
+}
+
+/// All matches of `text` (ASCII case-insensitive) in the laid-out page, in document order.
+/// Matches are the text-box word rectangles; a multi-word query is matched within one
+/// wrapped word run at a time (basic find-in-page).
+pub fn find_all_in_page(page: web.Page, text: str) -> Vec<core.Rect> {
+    let out = Vec.new<core.Rect>()
+    let q = unicode.to_lower_ascii(text.trim())
+    if q.is_empty() { return out }
+    collect_matches(page.root, q, mut out)
+    out
+}
+
+/// First match of `text` in the laid-out page, or `.None`.
+pub fn find_in_page(page: web.Page, text: str) -> Option<core.Rect> {
+    let all = find_all_in_page(page, text)
+    if all.is_empty() { return .None }
+    .Some(all[0])
+}
+
+/// All matches in the active tab's page, or an empty list when no page is loaded.
+pub fn Browser.find_all(b: Browser, text: str) -> Vec<core.Rect> {
+    if b.active_page is .Some(p) {
+        return find_all_in_page(p, text)
+    }
+    Vec.new<core.Rect>()
+}
+
+/// First match in the active tab's page.
+pub fn Browser.find_in_page(b: Browser, text: str) -> Option<core.Rect> {
+    if b.active_page is .Some(p) {
+        return find_in_page(p, text)
+    }
+    .None
+}
+
+pub fn FindState.new() -> FindState {
+    FindState { query: "", matches: [], current: 0 }
+}
+
+/// Recomputes the match list for `query` against `page` and selects the first match.
+pub fn FindState.update(mut f: FindState, page: web.Page, query: str) {
+    f.query = query.clone()
+    f.matches = find_all_in_page(page, query)
+    f.current = 0
+}
+
+pub fn FindState.count(f: FindState) -> u64 {
+    f.matches.len()
+}
+
+pub fn FindState.current_rect(f: FindState) -> Option<core.Rect> {
+    if f.matches.is_empty() { return .None }
+    let idx = if f.current < f.matches.len() { f.current } else { 0 }
+    .Some(f.matches[idx])
+}
+
+pub fn FindState.next(mut f: FindState) {
+    if f.matches.is_empty() { return }
+    f.current = (f.current + 1) % f.matches.len()
+}
+
+pub fn FindState.prev(mut f: FindState) {
+    if f.matches.is_empty() { return }
+    if f.current == 0 {
+        f.current = f.matches.len() - 1
+    } else {
+        f.current -= 1
+    }
+}
+
+pub fn FindState.clear(mut f: FindState) {
+    f.query = ""
+    f.matches = []
+    f.current = 0
 }

@@ -1,0 +1,1161 @@
+namespace js
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: u64,
+    exprs: Vec<ExprKind>,
+    stmts: Vec<StmtKind>,
+    funcs: Vec<FuncAst>,
+    classes: Vec<ClassAst>,
+    no_in: bool,
+    in_async: bool,
+    in_generator: bool,
+}
+
+fn peek(p: Parser) -> Token {
+    p.tokens[p.pos].clone()
+}
+
+fn peek_at(p: Parser, off: u64) -> Token {
+    let i = p.pos + off
+    if i < p.tokens.len() { return p.tokens[i].clone() }
+    p.tokens[p.tokens.len() - 1].clone()
+}
+
+fn check(p: Parser, text: str) -> bool {
+    p.tokens[p.pos].text == text
+}
+
+fn check_kind(p: Parser, kind: TokenKind) -> bool {
+    p.tokens[p.pos].kind == kind
+}
+
+fn advance(mut p: Parser) -> Token {
+    let t = p.tokens[p.pos].clone()
+    if p.pos + 1 < p.tokens.len() { p.pos += 1 }
+    t
+}
+
+fn eat(mut p: Parser, text: str) -> bool {
+    if check(p, text) {
+        let _t = advance(mut p)
+        true
+    } else {
+        false
+    }
+}
+
+fn expect(mut p: Parser, text: str) -> () fails { Error } {
+    if !eat(mut p, text) {
+        let t = p.tokens[p.pos]
+        fail .Syntax { message: "expected '$text', found '${t.text}'", at: t.pos }
+    }
+}
+
+fn push_expr(mut p: Parser, kind: ExprKind) -> u64 {
+    let id = p.exprs.len()
+    p.exprs.push(kind.clone())
+    id
+}
+
+fn push_stmt(mut p: Parser, kind: StmtKind) -> u64 {
+    let id = p.stmts.len()
+    p.stmts.push(kind.clone())
+    id
+}
+
+fn push_func(mut p: Parser, f: FuncAst) -> u64 {
+    let id = p.funcs.len()
+    p.funcs.push(f.clone())
+    id
+}
+
+fn consume_semi(mut p: Parser) -> () fails { Error } {
+    if eat(mut p, ";") { return }
+    let t = peek(p)
+    if t.kind == TokenKind.Eof || t.text == "}" || t.newline_before { return }
+    fail .Syntax { message: "expected ';' before '${t.text}'", at: t.pos }
+}
+
+fn expect_ident(mut p: Parser) -> Token fails { Error } {
+    let t = advance(mut p)
+    if t.kind != TokenKind.Ident {
+        fail .Syntax { message: "expected identifier, found '${t.text}'", at: t.pos }
+    }
+    t
+}
+
+fn is_prop_name_token(t: Token) -> bool {
+    t.kind == TokenKind.Ident || t.kind == TokenKind.Keyword || t.kind == TokenKind.String || t.kind == TokenKind.Number
+}
+
+fn prop_key_text(t: Token) -> str {
+    if t.kind == TokenKind.String { return t.text.clone() }
+    if t.kind == TokenKind.Number { return format_number(t.number) }
+    t.text.clone()
+}
+
+fn parse_program(src: str) -> Program fails { Error } {
+    let tokens = tokenize(src)?
+    let p = Parser {
+        tokens,
+        pos: 0,
+        exprs: [],
+        stmts: [],
+        funcs: [],
+        classes: [],
+        no_in: false,
+        in_async: false,
+        in_generator: false,
+    }
+    let body = Vec.new<u64>()
+    while !check_kind(p, TokenKind.Eof) {
+        let sid = parse_statement(mut p)?
+        body.push(sid)
+    }
+    Program { exprs: p.exprs, stmts: p.stmts, body, funcs: p.funcs, classes: p.classes }
+}
+
+fn parse_block(mut p: Parser) -> Vec<u64> fails { Error } {
+    expect(mut p, "{")?
+    let body = Vec.new<u64>()
+    while !check(p, "}") && !check_kind(p, TokenKind.Eof) {
+        let sid = parse_statement(mut p)?
+        body.push(sid)
+    }
+    expect(mut p, "}")?
+    body
+}
+
+fn parse_loop_body(mut p: Parser) -> Vec<u64> fails { Error } {
+    if check(p, "{") {
+        return parse_block(mut p)?
+    }
+    let one = Vec.new<u64>()
+    one.push(parse_statement(mut p)?)
+    one
+}
+
+fn parse_statement(mut p: Parser) -> u64 fails { Error } {
+    let t = peek(p)
+    if t.kind == TokenKind.Punct && t.text == ";" {
+        let _s = advance(mut p)
+        return push_stmt(mut p, StmtKind.Empty)
+    }
+    if t.kind == TokenKind.Punct && t.text == "{" {
+        let body = parse_block(mut p)?
+        return push_stmt(mut p, StmtKind.Block { body })
+    }
+    if t.kind == TokenKind.Keyword {
+        let kw = t.text.clone()
+        if kw == "var" || kw == "let" || kw == "const" {
+            let decl: u8 = if kw == "var" { 0 } else if kw == "let" { 1 } else { 2 }
+            let _k = advance(mut p)
+            let names = Vec.new<str>()
+            let inits = Vec.new<u64>()
+            let more = true
+            while more {
+                if check(p, "[") || check(p, "{") { fail .Unsupported { what: "destructuring declarations" } }
+                let nt = advance(mut p)
+                if nt.kind != TokenKind.Ident { fail .Syntax { message: "expected variable name", at: nt.pos } }
+                names.push(nt.text.clone())
+                let init: u64 = if eat(mut p, "=") { parse_assignment(mut p)? } else { u64.MAX }
+                inits.push(init)
+                more = eat(mut p, ",")
+            }
+            consume_semi(mut p)?
+            return push_stmt(mut p, StmtKind.Let { decl, names, inits })
+        }
+        if kw == "if" {
+            let _k = advance(mut p)
+            expect(mut p, "(")?
+            let cond = parse_expr(mut p)?
+            expect(mut p, ")")?
+            let then_body = parse_loop_body(mut p)?
+            let else_body = Vec.new<u64>()
+            if eat(mut p, "else") {
+                if check(p, "{") {
+                    else_body = parse_block(mut p)?
+                } else {
+                    else_body.push(parse_statement(mut p)?)
+                }
+            }
+            return push_stmt(mut p, StmtKind.If { cond, then_body, else_body })
+        }
+        if kw == "while" {
+            let _k = advance(mut p)
+            expect(mut p, "(")?
+            let cond = parse_expr(mut p)?
+            expect(mut p, ")")?
+            let body = parse_loop_body(mut p)?
+            return push_stmt(mut p, StmtKind.While { cond, body })
+        }
+        if kw == "do" {
+            let _k = advance(mut p)
+            let body = parse_loop_body(mut p)?
+            expect(mut p, "while")?
+            expect(mut p, "(")?
+            let cond = parse_expr(mut p)?
+            expect(mut p, ")")?
+            let _semi = eat(mut p, ";")
+            return push_stmt(mut p, StmtKind.DoWhile { body, cond })
+        }
+        if kw == "for" {
+            return parse_for(mut p)?
+        }
+        if kw == "switch" {
+            return parse_switch(mut p)?
+        }
+        if kw == "break" || kw == "continue" {
+            let _k = advance(mut p)
+            let label = ""
+            let nt = peek(p)
+            if nt.kind == TokenKind.Ident && !nt.newline_before {
+                label = advance(mut p).text
+            }
+            consume_semi(mut p)?
+            if kw == "break" {
+                return push_stmt(mut p, StmtKind.Break { label })
+            }
+            return push_stmt(mut p, StmtKind.Continue { label })
+        }
+        if kw == "try" {
+            return parse_try(mut p)?
+        }
+        if kw == "throw" {
+            let _k = advance(mut p)
+            let nt = peek(p)
+            if nt.newline_before { fail .Syntax { message: "newline after throw", at: nt.pos } }
+            let value = parse_expr(mut p)?
+            consume_semi(mut p)?
+            return push_stmt(mut p, StmtKind.Throw { value })
+        }
+        if kw == "return" {
+            let _k = advance(mut p)
+            let nt = peek(p)
+            let value: u64 = if nt.newline_before || nt.kind == TokenKind.Eof || nt.text == ";" || nt.text == "}" {
+                push_expr(mut p, ExprKind.Undefined)
+            } else {
+                parse_expr(mut p)?
+            }
+            consume_semi(mut p)?
+            return push_stmt(mut p, StmtKind.Return { value })
+        }
+        if kw == "function" {
+            let _k = advance(mut p)
+            let gen = eat(mut p, "*")
+            let name_tok = expect_ident(mut p)?
+            let fid = parse_function_rest(mut p, name_tok.text.clone(), false, false, gen)?
+            return push_stmt(mut p, StmtKind.Function { name: name_tok.text.clone(), func: fid })
+        }
+        if kw == "class" {
+            let _k = advance(mut p)
+            let name_tok = expect_ident(mut p)?
+            let cid = parse_class_rest(mut p, name_tok.text.clone())?
+            return push_stmt(mut p, StmtKind.Class { name: name_tok.text.clone(), class: cid })
+        }
+        if kw == "debugger" {
+            let _k = advance(mut p)
+            consume_semi(mut p)?
+            return push_stmt(mut p, StmtKind.Empty)
+        }
+        if kw == "with" {
+            fail .Unsupported { what: "with statement" }
+        }
+        if kw == "import" || kw == "export" {
+            fail .Unsupported { what: "modules" }
+        }
+    }
+    if t.kind == TokenKind.Ident && t.text == "async" {
+        let t1 = peek_at(p, 1)
+        if t1.kind == TokenKind.Keyword && t1.text == "function" {
+            let _a = advance(mut p)
+            let _f = advance(mut p)
+            let gen = eat(mut p, "*")
+            let name_tok = expect_ident(mut p)?
+            let fid = parse_function_rest(mut p, name_tok.text.clone(), false, true, gen)?
+            return push_stmt(mut p, StmtKind.Function { name: name_tok.text.clone(), func: fid })
+        }
+    }
+    if t.kind == TokenKind.Ident {
+        let t1 = peek_at(p, 1)
+        if t1.kind == TokenKind.Punct && t1.text == ":" {
+            let label = advance(mut p).text
+            let _c = advance(mut p)
+            let body = parse_statement(mut p)?
+            return push_stmt(mut p, StmtKind.Labeled { label, body })
+        }
+    }
+    let expr = parse_expr(mut p)?
+    consume_semi(mut p)?
+    push_stmt(mut p, StmtKind.Expr { expr })
+}
+
+fn parse_for(mut p: Parser) -> u64 fails { Error } {
+    let _k = advance(mut p)
+    expect(mut p, "(")?
+    if check(p, ";") {
+        let _s = advance(mut p)
+        let cond: u64 = if check(p, ";") { u64.MAX } else { parse_expr(mut p)? }
+        expect(mut p, ";")?
+        let update: u64 = if check(p, ")") { u64.MAX } else { parse_expr(mut p)? }
+        expect(mut p, ")")?
+        let body = parse_loop_body(mut p)?
+        return push_stmt(mut p, StmtKind.For { init: u64.MAX, cond, update, body })
+    }
+    let t = peek(p)
+    if t.kind == TokenKind.Keyword && (t.text == "var" || t.text == "let" || t.text == "const") {
+        let decl: u8 = if t.text == "var" { 0 } else if t.text == "let" { 1 } else { 2 }
+        let t1 = peek_at(p, 1)
+        let t2 = peek_at(p, 2)
+        if t1.kind == TokenKind.Ident && (t2.text == "in" || (t2.kind == TokenKind.Ident && t2.text == "of")) {
+            let _kw = advance(mut p)
+            let name_tok = advance(mut p)
+            let is_of = t2.text == "of"
+            let _op = advance(mut p)
+            let obj = if is_of { parse_assignment(mut p)? } else { parse_expr(mut p)? }
+            expect(mut p, ")")?
+            let body = parse_loop_body(mut p)?
+            if is_of {
+                return push_stmt(mut p, StmtKind.ForOf { decl, name: name_tok.text.clone(), iterable: obj, body })
+            }
+            return push_stmt(mut p, StmtKind.ForIn { decl, name: name_tok.text.clone(), object: obj, body })
+        }
+        let _kw = advance(mut p)
+        let names = Vec.new<str>()
+        let inits = Vec.new<u64>()
+        let more = true
+        while more {
+            let nt = expect_ident(mut p)?
+            names.push(nt.text.clone())
+            let init: u64 = if eat(mut p, "=") { parse_assignment(mut p)? } else { u64.MAX }
+            inits.push(init)
+            more = eat(mut p, ",")
+        }
+        let init_stmt = push_stmt(mut p, StmtKind.Let { decl, names, inits })
+        expect(mut p, ";")?
+        let cond: u64 = if check(p, ";") { u64.MAX } else { parse_expr(mut p)? }
+        expect(mut p, ";")?
+        let update: u64 = if check(p, ")") { u64.MAX } else { parse_expr(mut p)? }
+        expect(mut p, ")")?
+        let body = parse_loop_body(mut p)?
+        return push_stmt(mut p, StmtKind.For { init: init_stmt, cond, update, body })
+    }
+    let saved_no_in = p.no_in
+    p.no_in = true
+    let first = parse_expr(mut p)?
+    p.no_in = saved_no_in
+    let nt = peek(p)
+    if nt.text == "in" || (nt.kind == TokenKind.Ident && nt.text == "of") {
+        let is_of = nt.text == "of"
+        let _op = advance(mut p)
+        let name = match p.exprs[first].clone() {
+            ExprKind.Ident { name } => name.clone(),
+            _ => fail .Unsupported { what: "for-in/of destructuring" },
+        }
+        let obj = if is_of { parse_assignment(mut p)? } else { parse_expr(mut p)? }
+        expect(mut p, ")")?
+        let body = parse_loop_body(mut p)?
+        if is_of {
+            return push_stmt(mut p, StmtKind.ForOf { decl: 0, name, iterable: obj, body })
+        }
+        return push_stmt(mut p, StmtKind.ForIn { decl: 0, name, object: obj, body })
+    }
+    let init_stmt = push_stmt(mut p, StmtKind.Expr { expr: first })
+    expect(mut p, ";")?
+    let cond: u64 = if check(p, ";") { u64.MAX } else { parse_expr(mut p)? }
+    expect(mut p, ";")?
+    let update: u64 = if check(p, ")") { u64.MAX } else { parse_expr(mut p)? }
+    expect(mut p, ")")?
+    let body = parse_loop_body(mut p)?
+    push_stmt(mut p, StmtKind.For { init: init_stmt, cond, update, body })
+}
+
+fn parse_switch(mut p: Parser) -> u64 fails { Error } {
+    let _k = advance(mut p)
+    expect(mut p, "(")?
+    let disc = parse_expr(mut p)?
+    expect(mut p, ")")?
+    expect(mut p, "{")?
+    let cases = Vec.new<SwitchCase>()
+    while !check(p, "}") && !check_kind(p, TokenKind.Eof) {
+        let case_test: u64 = if eat(mut p, "case") {
+            let e = parse_expr(mut p)?
+            expect(mut p, ":")?
+            e
+        } else if eat(mut p, "default") {
+            expect(mut p, ":")?
+            u64.MAX
+        } else {
+            let t = peek(p)
+            fail .Syntax { message: "expected case or default", at: t.pos }
+        }
+        let body = Vec.new<u64>()
+        while !check(p, "case") && !check(p, "default") && !check(p, "}") && !check_kind(p, TokenKind.Eof) {
+            body.push(parse_statement(mut p)?)
+        }
+        cases.push(SwitchCase { match_test: case_test, body })
+    }
+    expect(mut p, "}")?
+    push_stmt(mut p, StmtKind.Switch { discriminant: disc, cases })
+}
+
+fn parse_try(mut p: Parser) -> u64 fails { Error } {
+    let _k = advance(mut p)
+    let block = parse_block(mut p)?
+    let catch_name = ""
+    let catch_body = Vec.new<u64>()
+    let finally_body = Vec.new<u64>()
+    let has_catch = false
+    let has_finally = false
+    if eat(mut p, "catch") {
+        has_catch = true
+        if eat(mut p, "(") {
+            let nt = expect_ident(mut p)?
+            catch_name = nt.text.clone()
+            expect(mut p, ")")?
+        }
+        catch_body = parse_block(mut p)?
+    }
+    if eat(mut p, "finally") {
+        has_finally = true
+        finally_body = parse_block(mut p)?
+    }
+    if !has_catch && !has_finally {
+        let t = peek(p)
+        fail .Syntax { message: "try without catch or finally", at: t.pos }
+    }
+    push_stmt(mut p, StmtKind.Try { block, has_catch, catch_name, catch_body, finally_body })
+}
+
+fn parse_params(mut p: Parser) -> (Vec<str>, Vec<u64>, str) fails { Error } {
+    let params = Vec.new<str>()
+    let defaults = Vec.new<u64>()
+    let rest = ""
+    expect(mut p, "(")?
+    if !check(p, ")") {
+        let more = true
+        while more {
+            if eat(mut p, "...") {
+                let nt = expect_ident(mut p)?
+                rest = nt.text.clone()
+                more = false
+            } else {
+                let nt = expect_ident(mut p)?
+                params.push(nt.text.clone())
+                let d: u64 = if eat(mut p, "=") { parse_assignment(mut p)? } else { u64.MAX }
+                defaults.push(d)
+                more = eat(mut p, ",")
+            }
+        }
+    }
+    expect(mut p, ")")?
+    (params, defaults, rest)
+}
+
+fn parse_function_rest(mut p: Parser, name: str, is_arrow: bool, is_async: bool, is_generator: bool) -> u64 fails { Error } {
+    let (params, defaults, rest) = parse_params(mut p)?
+    let body = parse_block(mut p)?
+    let f = FuncAst {
+        name: name.clone(),
+        params,
+        defaults,
+        rest,
+        body,
+        is_arrow,
+        is_async,
+        is_generator,
+        is_strict: false,
+    }
+    push_func(mut p, f)
+}
+
+fn parse_method_func(mut p: Parser, name: str) -> u64 fails { Error } {
+    let saved_async = p.in_async
+    let saved_gen = p.in_generator
+    let (params, defaults, rest) = parse_params(mut p)?
+    let body = parse_block(mut p)?
+    p.in_async = saved_async
+    p.in_generator = saved_gen
+    let f = FuncAst {
+        name: name.clone(),
+        params,
+        defaults,
+        rest,
+        body,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        is_strict: false,
+    }
+    let fid = push_func(mut p, f)
+    push_expr(mut p, ExprKind.Function { func: fid })
+}
+
+fn is_paren_arrow(p: Parser) -> bool {
+    if !(p.tokens[p.pos].kind == TokenKind.Punct && p.tokens[p.pos].text == "(") { return false }
+    let i = p.pos
+    let depth: u64 = 0
+    while i < p.tokens.len() {
+        let t = p.tokens[i]
+        if t.kind == TokenKind.Punct && t.text == "(" {
+            depth += 1
+        } else if t.kind == TokenKind.Punct && t.text == ")" {
+            depth -= 1
+            if depth == 0 {
+                let next = if i + 1 < p.tokens.len() { p.tokens[i + 1] } else { p.tokens[p.tokens.len() - 1] }
+                return next.kind == TokenKind.Punct && next.text == "=>" && !next.newline_before
+            }
+        } else if t.kind == TokenKind.Eof {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+fn parse_arrow_body(mut p: Parser, params: Vec<str>, defaults: Vec<u64>, rest: str, is_async: bool) -> u64 fails { Error } {
+    let body = Vec.new<u64>()
+    if check(p, "{") {
+        body = parse_block(mut p)?
+    } else {
+        let e = parse_assignment(mut p)?
+        let r = push_stmt(mut p, StmtKind.Return { value: e })
+        body.push(r)
+    }
+    let f = FuncAst {
+        name: "",
+        params: params.clone(),
+        defaults: defaults.clone(),
+        rest: rest.clone(),
+        body,
+        is_arrow: true,
+        is_async,
+        is_generator: false,
+        is_strict: false,
+    }
+    let fid = push_func(mut p, f)
+    push_expr(mut p, ExprKind.Function { func: fid })
+}
+
+fn parse_arrow(mut p: Parser, is_async: bool) -> u64 fails { Error } {
+    let (params, defaults, rest) = parse_params(mut p)?
+    expect(mut p, "=>")?
+    parse_arrow_body(mut p, params, defaults, rest, is_async)?
+}
+
+fn is_assign_op(s: str) -> bool {
+    match s {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "<<=" | ">>=" | ">>>=" | "&=" | "|=" | "^=" | "&&=" | "||=" | "??=" => true,
+        _ => false,
+    }
+}
+
+fn parse_expr(mut p: Parser) -> u64 fails { Error } {
+    let first = parse_assignment(mut p)?
+    if check(p, ",") {
+        let list = Vec.new<u64>()
+        list.push(first)
+        while eat(mut p, ",") {
+            list.push(parse_assignment(mut p)?)
+        }
+        return push_expr(mut p, ExprKind.Sequence { exprs: list })
+    }
+    first
+}
+
+fn parse_assignment(mut p: Parser) -> u64 fails { Error } {
+    let t = peek(p)
+    if t.kind == TokenKind.Ident && t.text == "async" {
+        let t1 = peek_at(p, 1)
+        let t2 = peek_at(p, 2)
+        if t1.kind == TokenKind.Ident && !t1.newline_before && t2.kind == TokenKind.Punct && t2.text == "=>" {
+            let _a = advance(mut p)
+            let param = advance(mut p)
+            let _arr = advance(mut p)
+            let params = Vec.new<str>()
+            params.push(param.text.clone())
+            let defaults = Vec.new<u64>()
+            defaults.push(u64.MAX)
+            return parse_arrow_body(mut p, params, defaults, "", true)?
+        }
+        if t1.kind == TokenKind.Punct && t1.text == "(" && is_async_paren_arrow(p) {
+            let _a = advance(mut p)
+            return parse_arrow(mut p, true)?
+        }
+    }
+    if t.kind == TokenKind.Ident && !t.newline_before {
+        let t1 = peek_at(p, 1)
+        if t1.kind == TokenKind.Punct && t1.text == "=>" {
+            let param = advance(mut p)
+            let _arr = advance(mut p)
+            let params = Vec.new<str>()
+            params.push(param.text.clone())
+            let defaults = Vec.new<u64>()
+            defaults.push(u64.MAX)
+            return parse_arrow_body(mut p, params, defaults, "", false)?
+        }
+    }
+    if t.kind == TokenKind.Punct && t.text == "(" && is_paren_arrow(p) {
+        return parse_arrow(mut p, false)?
+    }
+    let left = parse_conditional(mut p)?
+    let op = peek(p)
+    if op.kind == TokenKind.Punct && is_assign_op(op.text) {
+        let _o = advance(mut p)
+        let value = parse_assignment(mut p)?
+        return push_expr(mut p, ExprKind.Assign { target: left, op: op.text.clone(), value })
+    }
+    left
+}
+
+fn is_async_paren_arrow(p: Parser) -> bool {
+    let t1 = peek_at(p, 1)
+    if !(t1.kind == TokenKind.Punct && t1.text == "(") { return false }
+    let i = p.pos + 1
+    let depth: u64 = 0
+    while i < p.tokens.len() {
+        let t = p.tokens[i]
+        if t.kind == TokenKind.Punct && t.text == "(" {
+            depth += 1
+        } else if t.kind == TokenKind.Punct && t.text == ")" {
+            depth -= 1
+            if depth == 0 {
+                let next = if i + 1 < p.tokens.len() { p.tokens[i + 1] } else { p.tokens[p.tokens.len() - 1] }
+                return next.kind == TokenKind.Punct && next.text == "=>" && !next.newline_before
+            }
+        } else if t.kind == TokenKind.Eof {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+fn parse_conditional(mut p: Parser) -> u64 fails { Error } {
+    let cond = parse_nullish(mut p)?
+    if eat(mut p, "?") {
+        let then_e = parse_assignment(mut p)?
+        expect(mut p, ":")?
+        let else_e = parse_assignment(mut p)?
+        return push_expr(mut p, ExprKind.Conditional { cond, then_expr: then_e, else_expr: else_e })
+    }
+    cond
+}
+
+fn parse_nullish(mut p: Parser) -> u64 fails { Error } {
+    let left = parse_or(mut p)?
+    while check(p, "??") {
+        let op = advance(mut p).text
+        let right = parse_or(mut p)?
+        left = push_expr(mut p, ExprKind.Binary { op, left, right })
+    }
+    left
+}
+
+fn parse_or(mut p: Parser) -> u64 fails { Error } {
+    let left = parse_and(mut p)?
+    while check(p, "||") {
+        let op = advance(mut p).text
+        let right = parse_and(mut p)?
+        left = push_expr(mut p, ExprKind.Binary { op, left, right })
+    }
+    left
+}
+
+fn parse_and(mut p: Parser) -> u64 fails { Error } {
+    let left = parse_bitor(mut p)?
+    while check(p, "&&") {
+        let op = advance(mut p).text
+        let right = parse_bitor(mut p)?
+        left = push_expr(mut p, ExprKind.Binary { op, left, right })
+    }
+    left
+}
+
+fn parse_bitor(mut p: Parser) -> u64 fails { Error } {
+    let left = parse_bitxor(mut p)?
+    while check(p, "|") {
+        let op = advance(mut p).text
+        let right = parse_bitxor(mut p)?
+        left = push_expr(mut p, ExprKind.Binary { op, left, right })
+    }
+    left
+}
+
+fn parse_bitxor(mut p: Parser) -> u64 fails { Error } {
+    let left = parse_bitand(mut p)?
+    while check(p, "^") {
+        let op = advance(mut p).text
+        let right = parse_bitand(mut p)?
+        left = push_expr(mut p, ExprKind.Binary { op, left, right })
+    }
+    left
+}
+
+fn parse_bitand(mut p: Parser) -> u64 fails { Error } {
+    let left = parse_equality(mut p)?
+    while check(p, "&") {
+        let op = advance(mut p).text
+        let right = parse_equality(mut p)?
+        left = push_expr(mut p, ExprKind.Binary { op, left, right })
+    }
+    left
+}
+
+fn parse_equality(mut p: Parser) -> u64 fails { Error } {
+    let left = parse_comparison(mut p)?
+    while check(p, "==") || check(p, "!=") || check(p, "===") || check(p, "!==") {
+        let op = advance(mut p).text
+        let right = parse_comparison(mut p)?
+        left = push_expr(mut p, ExprKind.Binary { op, left, right })
+    }
+    left
+}
+
+fn parse_comparison(mut p: Parser) -> u64 fails { Error } {
+    let left = parse_shift(mut p)?
+    let more = true
+    while more {
+        let t = peek(p)
+        if t.text == "<" || t.text == "<=" || t.text == ">" || t.text == ">=" {
+            let op = advance(mut p).text
+            let right = parse_shift(mut p)?
+            left = push_expr(mut p, ExprKind.Binary { op, left, right })
+        } else if (t.kind == TokenKind.Keyword && t.text == "instanceof") || (t.kind == TokenKind.Keyword && t.text == "in" && !p.no_in) {
+            let op = advance(mut p).text
+            let right = parse_shift(mut p)?
+            left = push_expr(mut p, ExprKind.Binary { op, left, right })
+        } else {
+            more = false
+        }
+    }
+    left
+}
+
+fn parse_shift(mut p: Parser) -> u64 fails { Error } {
+    let left = parse_additive(mut p)?
+    while check(p, "<<") || check(p, ">>") || check(p, ">>>") {
+        let op = advance(mut p).text
+        let right = parse_additive(mut p)?
+        left = push_expr(mut p, ExprKind.Binary { op, left, right })
+    }
+    left
+}
+
+fn parse_additive(mut p: Parser) -> u64 fails { Error } {
+    let left = parse_multiplicative(mut p)?
+    while check(p, "+") || check(p, "-") {
+        let op = advance(mut p).text
+        let right = parse_multiplicative(mut p)?
+        left = push_expr(mut p, ExprKind.Binary { op, left, right })
+    }
+    left
+}
+
+fn parse_multiplicative(mut p: Parser) -> u64 fails { Error } {
+    let left = parse_exponent(mut p)?
+    while check(p, "*") || check(p, "/") || check(p, "%") {
+        let op = advance(mut p).text
+        let right = parse_exponent(mut p)?
+        left = push_expr(mut p, ExprKind.Binary { op, left, right })
+    }
+    left
+}
+
+fn parse_exponent(mut p: Parser) -> u64 fails { Error } {
+    let left = parse_unary(mut p)?
+    if check(p, "**") {
+        let op = advance(mut p).text
+        let right = parse_exponent(mut p)?
+        return push_expr(mut p, ExprKind.Binary { op, left, right })
+    }
+    left
+}
+
+fn await_is_operator(p: Parser) -> bool {
+    let t1 = peek_at(p, 1)
+    if t1.kind == TokenKind.Eof { return false }
+    if t1.kind == TokenKind.Punct {
+        let s = t1.text
+        if s == "=" || s == ";" || s == ")" || s == "," || s == "}" || s == "]" || s == "." || s == ":" || s == "?" || s == "=>" { return false }
+        return true
+    }
+    true
+}
+
+fn parse_unary(mut p: Parser) -> u64 fails { Error } {
+    let t = peek(p)
+    if t.kind == TokenKind.Punct && (t.text == "!" || t.text == "~" || t.text == "+" || t.text == "-") {
+        let op = advance(mut p).text
+        let operand = parse_unary(mut p)?
+        return push_expr(mut p, ExprKind.Unary { op, operand })
+    }
+    if t.kind == TokenKind.Punct && (t.text == "++" || t.text == "--") {
+        let op = advance(mut p).text
+        let operand = parse_unary(mut p)?
+        return push_expr(mut p, ExprKind.Update { op, operand, prefix: true })
+    }
+    if t.kind == TokenKind.Keyword && (t.text == "typeof" || t.text == "void" || t.text == "delete") {
+        let op = advance(mut p).text
+        let operand = parse_unary(mut p)?
+        return push_expr(mut p, ExprKind.Unary { op, operand })
+    }
+    if t.kind == TokenKind.Keyword && t.text == "yield" {
+        let _y = advance(mut p)
+        let delegate = eat(mut p, "*")
+        let nt = peek(p)
+        let operand: u64 = if nt.newline_before || nt.kind == TokenKind.Eof || nt.text == ";" || nt.text == "}" || nt.text == ")" || nt.text == "]" || nt.text == "," {
+            push_expr(mut p, ExprKind.Undefined)
+        } else {
+            parse_assignment(mut p)?
+        }
+        return push_expr(mut p, ExprKind.Yield { expr: operand, delegate })
+    }
+    if t.kind == TokenKind.Ident && t.text == "await" && await_is_operator(p) {
+        let _a = advance(mut p)
+        let operand = parse_unary(mut p)?
+        return push_expr(mut p, ExprKind.Await { expr: operand })
+    }
+    parse_postfix(mut p)?
+}
+
+fn parse_call_args(mut p: Parser) -> Vec<u64> fails { Error } {
+    expect(mut p, "(")?
+    let args = Vec.new<u64>()
+    if !check(p, ")") {
+        let more = true
+        while more {
+            if eat(mut p, "...") {
+                let e = parse_assignment(mut p)?
+                args.push(push_expr(mut p, ExprKind.Spread { expr: e }))
+            } else {
+                args.push(parse_assignment(mut p)?)
+            }
+            more = eat(mut p, ",")
+        }
+    }
+    expect(mut p, ")")?
+    args
+}
+
+fn parse_member_base(mut p: Parser) -> u64 fails { Error } {
+    let base = parse_primary(mut p)?
+    let mut_cur = base
+    let more = true
+    while more {
+        if check(p, ".") {
+            let _d = advance(mut p)
+            let prop_tok = advance(mut p)
+            if !is_prop_name_token(prop_tok) { fail .Syntax { message: "expected property name", at: prop_tok.pos } }
+            mut_cur = push_expr(mut p, ExprKind.Member { object: mut_cur, property: prop_tok.text.clone() })
+        } else if check(p, "[") {
+            let _b = advance(mut p)
+            let idx = parse_expr(mut p)?
+            expect(mut p, "]")?
+            mut_cur = push_expr(mut p, ExprKind.Index { object: mut_cur, index: idx })
+        } else {
+            more = false
+        }
+    }
+    mut_cur
+}
+
+fn parse_postfix(mut p: Parser) -> u64 fails { Error } {
+    let base = parse_primary(mut p)?
+    let mut_cur = base
+    let more = true
+    while more {
+        let t = peek(p)
+        if t.kind == TokenKind.Punct && t.text == "." {
+            let _d = advance(mut p)
+            let prop_tok = advance(mut p)
+            if !is_prop_name_token(prop_tok) { fail .Syntax { message: "expected property name", at: prop_tok.pos } }
+            mut_cur = push_expr(mut p, ExprKind.Member { object: mut_cur, property: prop_tok.text.clone() })
+        } else if t.kind == TokenKind.Punct && t.text == "[" {
+            let _b = advance(mut p)
+            let idx = parse_expr(mut p)?
+            expect(mut p, "]")?
+            mut_cur = push_expr(mut p, ExprKind.Index { object: mut_cur, index: idx })
+        } else if t.kind == TokenKind.Punct && t.text == "(" {
+            let args = parse_call_args(mut p)?
+            mut_cur = push_expr(mut p, ExprKind.Call { callee: mut_cur, args })
+        } else if t.kind == TokenKind.Punct && t.text == "++" && !t.newline_before {
+            let _u = advance(mut p)
+            mut_cur = push_expr(mut p, ExprKind.Update { op: "++", operand: mut_cur, prefix: false })
+        } else if t.kind == TokenKind.Punct && t.text == "--" && !t.newline_before {
+            let _u = advance(mut p)
+            mut_cur = push_expr(mut p, ExprKind.Update { op: "--", operand: mut_cur, prefix: false })
+        } else if t.kind == TokenKind.Punct && t.text == "?." {
+            fail .Unsupported { what: "optional chaining" }
+        } else {
+            more = false
+        }
+    }
+    mut_cur
+}
+
+fn parse_array_literal(mut p: Parser) -> u64 fails { Error } {
+    let elems = Vec.new<u64>()
+    while !check(p, "]") && !check_kind(p, TokenKind.Eof) {
+        if check(p, ",") {
+            let _c = advance(mut p)
+            elems.push(push_expr(mut p, ExprKind.Undefined))
+            continue
+        }
+        if eat(mut p, "...") {
+            let e = parse_assignment(mut p)?
+            elems.push(push_expr(mut p, ExprKind.Spread { expr: e }))
+        } else {
+            elems.push(parse_assignment(mut p)?)
+        }
+        if !eat(mut p, ",") { break }
+    }
+    expect(mut p, "]")?
+    push_expr(mut p, ExprKind.Array { elements: elems })
+}
+
+fn parse_object_literal(mut p: Parser) -> u64 fails { Error } {
+    let props = Vec.new<ObjProp>()
+    while !check(p, "}") && !check_kind(p, TokenKind.Eof) {
+        if eat(mut p, "...") {
+            let e = parse_assignment(mut p)?
+            props.push(ObjProp { key: "", value: e, kind: 1, key_expr: u64.MAX })
+        } else {
+            let t = peek(p)
+            let is_accessor_prefix = t.kind == TokenKind.Ident && (t.text == "get" || t.text == "set")
+            if is_accessor_prefix {
+                let t1 = peek_at(p, 1)
+                let t2 = peek_at(p, 2)
+                if is_prop_name_token(t1) && t2.kind == TokenKind.Punct && t2.text == "(" {
+                    let kw = advance(mut p).text
+                    let name_tok = advance(mut p)
+                    let key = prop_key_text(name_tok)
+                    let func_expr = parse_method_func(mut p, key.clone())?
+                    let kind: u8 = if kw == "get" { 3 } else { 4 }
+                    props.push(ObjProp { key, value: func_expr, kind, key_expr: u64.MAX })
+                    if !eat(mut p, ",") { break }
+                    continue
+                }
+            }
+            if eat(mut p, "[") {
+                let key_e = parse_assignment(mut p)?
+                expect(mut p, "]")?
+                expect(mut p, ":")?
+                let val = parse_assignment(mut p)?
+                props.push(ObjProp { key: "", value: val, kind: 2, key_expr: key_e })
+            } else {
+                let key_tok = advance(mut p)
+                if !is_prop_name_token(key_tok) { fail .Syntax { message: "expected property name", at: key_tok.pos } }
+                let key = prop_key_text(key_tok)
+                if check(p, "(") {
+                    let func_expr = parse_method_func(mut p, key.clone())?
+                    props.push(ObjProp { key, value: func_expr, kind: 5, key_expr: u64.MAX })
+                } else if eat(mut p, ":") {
+                    let val = parse_assignment(mut p)?
+                    props.push(ObjProp { key, value: val, kind: 0, key_expr: u64.MAX })
+                } else {
+                    let ident_expr = push_expr(mut p, ExprKind.Ident { name: key.clone() })
+                    props.push(ObjProp { key, value: ident_expr, kind: 0, key_expr: u64.MAX })
+                }
+            }
+        }
+        if !eat(mut p, ",") { break }
+    }
+    expect(mut p, "}")?
+    push_expr(mut p, ExprKind.Object { props })
+}
+
+fn parse_class_rest(mut p: Parser, name: str) -> u64 fails { Error } {
+    let parent: u64 = if eat(mut p, "extends") { parse_postfix(mut p)? } else { u64.MAX }
+    expect(mut p, "{")?
+    let methods = Vec.new<ClassMethod>()
+    let fields = Vec.new<ClassField>()
+    let ctor: u64 = u64.MAX
+    while !check(p, "}") && !check_kind(p, TokenKind.Eof) {
+        if eat(mut p, ";") { continue }
+        let is_static = false
+        let t0 = peek(p)
+        if t0.kind == TokenKind.Ident && t0.text == "static" {
+            let t1 = peek_at(p, 1)
+            if !(t1.kind == TokenKind.Punct && (t1.text == "(" || t1.text == "=")) {
+                let _s = advance(mut p)
+                is_static = true
+            }
+        }
+        let kind: u8 = 0
+        let t = peek(p)
+        if t.kind == TokenKind.Ident && (t.text == "get" || t.text == "set") {
+            let t1 = peek_at(p, 1)
+            if is_prop_name_token(t1) && peek_at(p, 2).text == "(" {
+                kind = if t.text == "get" { 1 } else { 2 }
+                let _g = advance(mut p)
+            }
+        }
+        let is_gen = eat(mut p, "*")
+        let key_tok = advance(mut p)
+        if !is_prop_name_token(key_tok) { fail .Syntax { message: "expected class member name", at: key_tok.pos } }
+        let mname = prop_key_text(key_tok)
+        if check(p, "(") {
+            let fid = parse_method_func_ast(mut p, mname.clone(), is_gen)?
+            let func_expr = push_expr(mut p, ExprKind.Function { func: fid })
+            if mname == "constructor" && !is_static && kind == 0 {
+                ctor = func_expr
+            } else {
+                methods.push(ClassMethod { name: mname, func: func_expr, is_static, kind })
+            }
+        } else {
+            let init: u64 = if eat(mut p, "=") { parse_assignment(mut p)? } else { u64.MAX }
+            consume_semi(mut p)?
+            fields.push(ClassField { name: mname, init, is_static })
+        }
+    }
+    expect(mut p, "}")?
+    let ctor_func_id: u64 = u64.MAX
+    if ctor != u64.MAX {
+        match p.exprs[ctor].clone() {
+            ExprKind.Function { func } => { ctor_func_id = func },
+            _ => {},
+        }
+    }
+    let field_stmts = Vec.new<u64>()
+    let static_fields = Vec.new<ClassField>()
+    for f in fields {
+        if f.is_static {
+            static_fields.push(f.clone())
+        } else {
+            let this_e = push_expr(mut p, ExprKind.This)
+            let target = push_expr(mut p, ExprKind.Member { object: this_e, property: f.name.clone() })
+            let val: u64 = if f.init != u64.MAX { f.init } else { push_expr(mut p, ExprKind.Undefined) }
+            let assign = push_expr(mut p, ExprKind.Assign { target, op: "=", value: val })
+            field_stmts.push(push_stmt(mut p, StmtKind.Expr { expr: assign }))
+        }
+    }
+    if field_stmts.len() > 0 {
+        if ctor_func_id != u64.MAX {
+            let new_body = Vec.new<u64>()
+            for sid in field_stmts { new_body.push(sid) }
+            for sid in p.funcs[ctor_func_id].body.clone() { new_body.push(sid) }
+            p.funcs[ctor_func_id].body = new_body
+        } else {
+            let f = FuncAst {
+                name: "constructor",
+                params: [],
+                defaults: [],
+                rest: "",
+                body: field_stmts,
+                is_arrow: false,
+                is_async: false,
+                is_generator: false,
+                is_strict: false,
+            }
+            let nfid = push_func(mut p, f)
+            ctor = push_expr(mut p, ExprKind.Function { func: nfid })
+        }
+    }
+    let cid = p.classes.len()
+    p.classes.push(ClassAst { name: name.clone(), parent, ctor, methods, fields: static_fields })
+    cid
+}
+
+fn parse_method_func_ast(mut p: Parser, name: str, is_generator: bool) -> u64 fails { Error } {
+    let (params, defaults, rest) = parse_params(mut p)?
+    let body = parse_block(mut p)?
+    let f = FuncAst {
+        name: name.clone(),
+        params,
+        defaults,
+        rest,
+        body,
+        is_arrow: false,
+        is_async: false,
+        is_generator,
+        is_strict: false,
+    }
+    push_func(mut p, f)
+}
+
+fn parse_primary(mut p: Parser) -> u64 fails { Error } {
+    let t = advance(mut p)
+    if t.kind == TokenKind.Number { return push_expr(mut p, ExprKind.Number { value: t.number }) }
+    if t.kind == TokenKind.String { return push_expr(mut p, ExprKind.Str { value: t.text }) }
+    if t.kind == TokenKind.Regex { return push_expr(mut p, ExprKind.Regex { pattern: t.text, flags: t.aux }) }
+    if t.kind == TokenKind.Template {
+        if t.aux == "full" {
+            let quasis = Vec.new<str>()
+            quasis.push(t.text.clone())
+            let exprs = Vec.new<u64>()
+            return push_expr(mut p, ExprKind.Template { quasis, exprs })
+        }
+        if t.aux == "head" {
+            let quasis = Vec.new<str>()
+            quasis.push(t.text.clone())
+            let exprs = Vec.new<u64>()
+            let done = false
+            while !done {
+                let e = parse_expr(mut p)?
+                exprs.push(e)
+                let next = advance(mut p)
+                if next.kind != TokenKind.Template {
+                    fail .Syntax { message: "expected template continuation", at: next.pos }
+                }
+                quasis.push(next.text.clone())
+                if next.aux == "tail" { done = true }
+            }
+            return push_expr(mut p, ExprKind.Template { quasis, exprs })
+        }
+        fail .Syntax { message: "unexpected template token", at: t.pos }
+    }
+    if t.kind == TokenKind.Ident {
+        return push_expr(mut p, ExprKind.Ident { name: t.text })
+    }
+    if t.kind == TokenKind.Keyword {
+        if t.text == "true" { return push_expr(mut p, ExprKind.Bool { value: true }) }
+        if t.text == "false" { return push_expr(mut p, ExprKind.Bool { value: false }) }
+        if t.text == "null" { return push_expr(mut p, ExprKind.Null) }
+        if t.text == "undefined" { return push_expr(mut p, ExprKind.Undefined) }
+        if t.text == "this" { return push_expr(mut p, ExprKind.This) }
+        if t.text == "function" {
+            let gen = eat(mut p, "*")
+            let name = ""
+            let nt = peek(p)
+            if nt.kind == TokenKind.Ident {
+                name = advance(mut p).text
+            }
+            let fid = parse_function_rest(mut p, name, false, false, gen)?
+            return push_expr(mut p, ExprKind.Function { func: fid })
+        }
+        if t.text == "class" {
+            let name = ""
+            let nt = peek(p)
+            if nt.kind == TokenKind.Ident { name = advance(mut p).text }
+            let cid = parse_class_rest(mut p, name)?
+            return push_expr(mut p, ExprKind.Class { class: cid })
+        }
+        if t.text == "new" {
+            let callee = parse_member_base(mut p)?
+            let args = if check(p, "(") { parse_call_args(mut p)? } else { Vec.new<u64>() }
+            return push_expr(mut p, ExprKind.New { callee, args })
+        }
+        if t.text == "super" {
+            fail .Unsupported { what: "super" }
+        }
+    }
+    if t.kind == TokenKind.Punct {
+        if t.text == "(" {
+            let inner = parse_expr(mut p)?
+            expect(mut p, ")")?
+            return inner
+        }
+        if t.text == "[" {
+            return parse_array_literal(mut p)?
+        }
+        if t.text == "{" {
+            return parse_object_literal(mut p)?
+        }
+    }
+    if t.kind == TokenKind.Eof {
+        fail .Syntax { message: "unexpected end of input", at: t.pos }
+    }
+    fail .Syntax { message: "unexpected token '${t.text}'", at: t.pos }
+}

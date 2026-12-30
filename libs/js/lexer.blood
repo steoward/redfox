@@ -1,0 +1,530 @@
+namespace js
+
+fn is_keyword(s: str) -> bool {
+    match s {
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do" | "else" | "export" | "extends" | "finally" | "for" | "function" | "if" | "import" | "in" | "instanceof" | "let" | "new" | "return" | "super" | "switch" | "this" | "throw" | "try" | "typeof" | "var" | "void" | "while" | "with" | "yield" | "true" | "false" | "null" | "undefined" => true,
+        _ => false,
+    }
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+fn is_ident_part(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u32() }
+    else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u32() }
+    else { 0 }
+}
+
+fn is_line_term(b: u8) -> bool {
+    b == '\n' || b == '\r'
+}
+
+fn make_token(kind: TokenKind, text: str, number: f64, pos: u64, newline_before: bool, aux: str) -> Token {
+    Token { kind, text: text.clone(), number, pos, newline_before, aux: aux.clone() }
+}
+
+fn decode_scalar(src: str, i: u64) -> (u32, u64) {
+    let b = src.byte(i)
+    if b < 128 { return (b.to_u32(), 1) }
+    let cp = std.text.scalar_at(src, i)
+    let l = std.text.scalar_len(b)
+    (cp, l)
+}
+
+fn clean_number(raw: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b != '_' { std.text.push(mut out, raw[i..i + 1].clone()) }
+        i += 1
+    }
+    if out.starts_with(".") {
+        let pref = "0"
+        std.text.push(mut pref, out)
+        out = pref
+    }
+    if out.ends_with(".") { std.text.push(mut out, "0") }
+    out
+}
+
+fn parse_decimal_number(raw: str) -> f64 {
+    let cleaned = clean_number(raw)
+    return std.num.parse_f64(cleaned) ?? 0.0
+}
+
+fn read_escape(src: str, i: u64) -> (str, u64) fails { Error } {
+    let n = src.len()
+    if i >= n { fail .Syntax { message: "unterminated escape", at: i } }
+    let c = src.byte(i)
+    if c == 'n' { return ("\n", i + 1) }
+    if c == 'r' { return ("\r", i + 1) }
+    if c == 't' { return ("\t", i + 1) }
+    if c == 'b' { return ("\u{0008}", i + 1) }
+    if c == 'f' { return ("\u{000C}", i + 1) }
+    if c == 'v' { return ("\u{000B}", i + 1) }
+    if c == '0' {
+        if i + 1 < n && is_digit(src.byte(i + 1)) {
+            return ("\u{0000}", i + 1)
+        }
+        return ("\u{0000}", i + 1)
+    }
+    if c == 'x' {
+        if i + 2 < n && is_hex_digit(src.byte(i + 1)) && is_hex_digit(src.byte(i + 2)) {
+            let v = hex_val(src.byte(i + 1)) * 16u32 + hex_val(src.byte(i + 2))
+            return (std.text.from_scalar(v), i + 3)
+        }
+        return ("x", i + 1)
+    }
+    if c == 'u' {
+        if i + 1 < n && src.byte(i + 1) == '{' {
+            let j = i + 2
+            let v: u32 = 0
+            let any = false
+            while j < n && src.byte(j) != '}' {
+                if !is_hex_digit(src.byte(j)) { break }
+                v = v * 16u32 + hex_val(src.byte(j))
+                any = true
+                j += 1
+            }
+            if any && j < n && src.byte(j) == '}' {
+                return (std.text.from_scalar(v), j + 1)
+            }
+            return ("u", i + 1)
+        }
+        if i + 4 < n {
+            let ok = is_hex_digit(src.byte(i + 1)) && is_hex_digit(src.byte(i + 2)) && is_hex_digit(src.byte(i + 3)) && is_hex_digit(src.byte(i + 4))
+            if ok {
+                let v = hex_val(src.byte(i + 1)) * 4096u32 + hex_val(src.byte(i + 2)) * 256u32 + hex_val(src.byte(i + 3)) * 16u32 + hex_val(src.byte(i + 4))
+                if v >= 0xD800u32 && v <= 0xDBFFu32 && i + 10 < n && src.byte(i + 5) == '\\' && src.byte(i + 6) == 'u' {
+                    let ok2 = is_hex_digit(src.byte(i + 7)) && is_hex_digit(src.byte(i + 8)) && is_hex_digit(src.byte(i + 9)) && is_hex_digit(src.byte(i + 10))
+                    if ok2 {
+                        let lo = hex_val(src.byte(i + 7)) * 4096u32 + hex_val(src.byte(i + 8)) * 256u32 + hex_val(src.byte(i + 9)) * 16u32 + hex_val(src.byte(i + 10))
+                        if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                            let cp = 0x10000u32 + ((v - 0xD800u32) * 1024u32) + (lo - 0xDC00u32)
+                            return (std.text.from_scalar(cp), i + 11)
+                        }
+                    }
+                }
+                if v >= 0xD800u32 && v <= 0xDFFFu32 {
+                    return ("\u{FFFD}", i + 5)
+                }
+                return (std.text.from_scalar(v), i + 5)
+            }
+        }
+        return ("u", i + 1)
+    }
+    if c == '\n' { return ("", i + 1) }
+    if c == '\r' {
+        if i + 1 < n && src.byte(i + 1) == '\n' { return ("", i + 2) }
+        return ("", i + 1)
+    }
+    let (cp, l) = decode_scalar(src, i)
+    return (src[i..i + l].clone(), i + l)
+}
+
+fn scan_string(src: str, start: u64, quote: u8) -> (str, u64) fails { Error } {
+    let n = src.len()
+    let i = start + 1
+    let out = ""
+    while i < n {
+        let c = src.byte(i)
+        if c == quote {
+            return (out, i + 1)
+        }
+        if c == '\\' {
+            let (piece, next) = read_escape(src, i + 1)?
+            std.text.push(mut out, piece)
+            i = next
+        } else if c == '\n' || c == '\r' {
+            fail .Syntax { message: "unterminated string", at: start }
+        } else {
+            let (cp, l) = decode_scalar(src, i)
+            std.text.push(mut out, src[i..i + l].clone())
+            i += l
+        }
+    }
+    fail .Syntax { message: "unterminated string", at: start }
+}
+
+fn scan_number(src: str, start: u64) -> (Token, u64) fails { Error } {
+    let n = src.len()
+    let i = start
+    let value: f64 = 0.0
+    if src.byte(i) == '0' && i + 1 < n && (src.byte(i + 1) == 'x' || src.byte(i + 1) == 'X') {
+        i += 2
+        let digits: u64 = 0
+        while i < n && (is_hex_digit(src.byte(i)) || src.byte(i) == '_') {
+            let b = src.byte(i)
+            if b != '_' {
+                value = value * 16.0 + hex_val(b).to_f64()
+                digits += 1
+            }
+            i += 1
+        }
+        if digits == 0 { fail .Syntax { message: "invalid hex literal", at: start } }
+        return (make_token(TokenKind.Number, src[start..i].clone(), value, start, false, ""), i)
+    }
+    if src.byte(i) == '0' && i + 1 < n && (src.byte(i + 1) == 'b' || src.byte(i + 1) == 'B') {
+        i += 2
+        let digits: u64 = 0
+        while i < n && (src.byte(i) == '0' || src.byte(i) == '1' || src.byte(i) == '_') {
+            let b = src.byte(i)
+            if b != '_' {
+                value = value * 2.0 + (if b == '1' { 1.0 } else { 0.0 })
+                digits += 1
+            }
+            i += 1
+        }
+        if digits == 0 { fail .Syntax { message: "invalid binary literal", at: start } }
+        return (make_token(TokenKind.Number, src[start..i].clone(), value, start, false, ""), i)
+    }
+    if src.byte(i) == '0' && i + 1 < n && (src.byte(i + 1) == 'o' || src.byte(i + 1) == 'O') {
+        i += 2
+        let digits: u64 = 0
+        while i < n && ((src.byte(i) >= '0' && src.byte(i) <= '7') || src.byte(i) == '_') {
+            let b = src.byte(i)
+            if b != '_' {
+                value = value * 8.0 + (b - '0').to_f64()
+                digits += 1
+            }
+            i += 1
+        }
+        if digits == 0 { fail .Syntax { message: "invalid octal literal", at: start } }
+        return (make_token(TokenKind.Number, src[start..i].clone(), value, start, false, ""), i)
+    }
+    let has_dot = false
+    if src.byte(i) == '.' {
+        i += 1
+        while i < n && (is_digit(src.byte(i)) || src.byte(i) == '_') { i += 1 }
+    } else {
+        while i < n && (is_digit(src.byte(i)) || src.byte(i) == '_') { i += 1 }
+        if i < n && src.byte(i) == '.' {
+            i += 1
+            while i < n && (is_digit(src.byte(i)) || src.byte(i) == '_') { i += 1 }
+        }
+    }
+    if i < n && (src.byte(i) == 'e' || src.byte(i) == 'E') {
+        let j = i + 1
+        if j < n && (src.byte(j) == '+' || src.byte(j) == '-') { j += 1 }
+        let exp_digits: u64 = 0
+        while j < n && (is_digit(src.byte(j)) || src.byte(j) == '_') {
+            if src.byte(j) != '_' { exp_digits += 1 }
+            j += 1
+        }
+        if exp_digits > 0 {
+            i = j
+        } else {
+            fail .Syntax { message: "invalid exponent", at: start }
+        }
+    }
+    if i < n && src.byte(i) == 'n' {
+        fail .Unsupported { what: "BigInt literals" }
+    }
+    let raw = src[start..i].clone()
+    let v = parse_decimal_number(raw)
+    return (make_token(TokenKind.Number, raw, v, start, false, ""), i)
+}
+
+fn skip_string_raw(src: str, start: u64, quote: u8) -> u64 {
+    let n = src.len()
+    let i = start + 1
+    while i < n {
+        let c = src.byte(i)
+        if c == '\\' { i += 2 }
+        else if c == quote { return i + 1 }
+        else { i += 1 }
+    }
+    n
+}
+
+fn skip_line_comment(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start + 2
+    while i < n && src.byte(i) != '\n' && src.byte(i) != '\r' { i += 1 }
+    i
+}
+
+fn skip_block_comment(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start + 2
+    while i + 1 < n {
+        if src.byte(i) == '*' && src.byte(i + 1) == '/' { return i + 2 }
+        i += 1
+    }
+    n
+}
+
+fn skip_template_raw(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start + 1
+    while i < n {
+        let c = src.byte(i)
+        if c == '\\' { i += 2 }
+        else if c == '`' { return i + 1 }
+        else if c == '$' && i + 1 < n && src.byte(i + 1) == '{' {
+            let end = find_template_expr_end(src, i + 2)
+            i = end + 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+fn find_template_expr_end(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    let depth: u64 = 0
+    while i < n {
+        let c = src.byte(i)
+        if c == '"' || c == '\'' {
+            i = skip_string_raw(src, i, c)
+        } else if c == '`' {
+            i = skip_template_raw(src, i)
+        } else if c == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i = skip_line_comment(src, i)
+        } else if c == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            i = skip_block_comment(src, i)
+        } else if c == '{' {
+            depth += 1
+            i += 1
+        } else if c == '}' {
+            if depth == 0 { return i }
+            depth -= 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+fn scan_regex(src: str, start: u64) -> (Token, u64) fails { Error } {
+    let n = src.len()
+    let i = start + 1
+    let pat = ""
+    let in_class = false
+    while i < n {
+        let c = src.byte(i)
+        if c == '\n' || c == '\r' { fail .Syntax { message: "unterminated regex", at: start } }
+        if c == '\\' && i + 1 < n {
+            std.text.push(mut pat, src[i..i + 2].clone())
+            i += 2
+        } else if c == '[' {
+            in_class = true
+            std.text.push(mut pat, "[")
+            i += 1
+        } else if c == ']' {
+            in_class = false
+            std.text.push(mut pat, "]")
+            i += 1
+        } else if c == '/' && !in_class {
+            i += 1
+            let flags = ""
+            while i < n && ((src.byte(i) >= 'a' && src.byte(i) <= 'z') || (src.byte(i) >= 'A' && src.byte(i) <= 'Z')) {
+                std.text.push(mut flags, src[i..i + 1].clone())
+                i += 1
+            }
+            return (make_token(TokenKind.Regex, pat, 0.0, start, false, flags), i)
+        } else {
+            let (cp, l) = decode_scalar(src, i)
+            std.text.push(mut pat, src[i..i + l].clone())
+            i += l
+        }
+    }
+    fail .Syntax { message: "unterminated regex", at: start }
+}
+
+fn tokenize_into(mut out: Vec<Token>, src: str, base: u64) fails { Error } {
+    let n = src.len()
+    let i: u64 = 0
+    let newline_before = false
+    let regex_ok = true
+    if n >= 2 && src.byte(0) == '#' && src.byte(1) == '!' {
+        i = skip_line_comment(src, 0)
+    }
+    while i < n {
+        let b = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\u{000B}' || b == '\u{000C}' {
+            i += 1
+        } else if b == '\n' || b == '\r' {
+            newline_before = true
+            i += 1
+        } else if b >= 128 {
+            let (cp, l) = decode_scalar(src, i)
+            if cp == 0x2028u32 || cp == 0x2029u32 {
+                newline_before = true
+                i += l
+            } else if cp == 0xFEFFu32 || cp == 0xA0u32 || unicode.is_whitespace(cp) {
+                i += l
+            } else if unicode.is_alphabetic(cp) {
+                let start = i
+                i += l
+                while i < n {
+                    let (c2, l2) = decode_scalar(src, i)
+                    if c2 < 128 {
+                        if is_ident_part(c2.to_u8()) { i += 1 } else { break }
+                    } else if unicode.is_alphanumeric(c2) {
+                        i += l2
+                    } else {
+                        break
+                    }
+                }
+                let text = src[start..i].clone()
+                out.push(make_token(TokenKind.Ident, text, 0.0, base + start, newline_before, ""))
+                newline_before = false
+                regex_ok = false
+            } else {
+                fail .Syntax { message: "unexpected character", at: base + i }
+            }
+        } else if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i = skip_line_comment(src, i)
+        } else if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            let end = src.find_from("*/", i + 2) ?? u64.MAX
+            if end == u64.MAX { fail .Syntax { message: "unterminated comment", at: base + i } }
+            let k = i + 2
+            while k < end {
+                if src.byte(k) == '\n' || src.byte(k) == '\r' { newline_before = true }
+                k += 1
+            }
+            i = end + 2
+        } else if b == '/' && regex_ok && !(i + 1 < n && (src.byte(i + 1) == '=')) {
+            let (tok, next) = scan_regex(src, i)?
+            out.push(make_token(TokenKind.Regex, tok.text, 0.0, base + i, newline_before, tok.aux))
+            newline_before = false
+            regex_ok = false
+            i = next
+        } else if is_digit(b) || (b == '.' && i + 1 < n && is_digit(src.byte(i + 1))) {
+            let (tok, next) = scan_number(src, i)?
+            out.push(make_token(TokenKind.Number, tok.text, tok.number, base + i, newline_before, ""))
+            newline_before = false
+            regex_ok = false
+            i = next
+        } else if b == '"' || b == '\'' {
+            let (text, next) = scan_string(src, i, b)?
+            out.push(make_token(TokenKind.String, text, 0.0, base + i, newline_before, ""))
+            newline_before = false
+            regex_ok = false
+            i = next
+        } else if b == '`' {
+            let (next_i, _had_sub) = scan_template_part(mut out, src, i, base, newline_before, true)?
+            newline_before = false
+            regex_ok = false
+            i = next_i
+        } else if is_ident_start(b) {
+            let start = i
+            while i < n {
+                let c = src.byte(i)
+                if c < 128 {
+                    if is_ident_part(c) { i += 1 } else { break }
+                } else {
+                    let (c2, l2) = decode_scalar(src, i)
+                    if unicode.is_alphanumeric(c2) { i += l2 } else { break }
+                }
+            }
+            let text = src[start..i].clone()
+            let kind = if is_keyword(text) { TokenKind.Keyword } else { TokenKind.Ident }
+            let is_value_word = text == "this" || text == "true" || text == "false" || text == "null" || text == "undefined" || text == "super"
+            out.push(make_token(kind, text, 0.0, base + start, newline_before, ""))
+            newline_before = false
+            regex_ok = !is_value_word
+        } else {
+            let start = i
+            let mut_len: u64 = 0
+            let mut_text = ""
+            if std.text.matches_at(src, i, ">>>=") {
+                mut_len = 4
+                mut_text = ">>>="
+            } else if std.text.matches_at(src, i, "===") || std.text.matches_at(src, i, "!==") || std.text.matches_at(src, i, ">>>") || std.text.matches_at(src, i, "**=") || std.text.matches_at(src, i, "<<=") || std.text.matches_at(src, i, ">>=") || std.text.matches_at(src, i, "&&=") || std.text.matches_at(src, i, "||=") || std.text.matches_at(src, i, "??=") || std.text.matches_at(src, i, "...") {
+                mut_len = 3
+                mut_text = src[i..i + 3].clone()
+            } else if std.text.matches_at(src, i, "==") || std.text.matches_at(src, i, "!=") || std.text.matches_at(src, i, "<=") || std.text.matches_at(src, i, ">=") || std.text.matches_at(src, i, "&&") || std.text.matches_at(src, i, "||") || std.text.matches_at(src, i, "??") || std.text.matches_at(src, i, "=>") || std.text.matches_at(src, i, "++") || std.text.matches_at(src, i, "--") || std.text.matches_at(src, i, "+=") || std.text.matches_at(src, i, "-=") || std.text.matches_at(src, i, "*=") || std.text.matches_at(src, i, "/=") || std.text.matches_at(src, i, "%=") || std.text.matches_at(src, i, "&=") || std.text.matches_at(src, i, "|=") || std.text.matches_at(src, i, "^=") || std.text.matches_at(src, i, "<<") || std.text.matches_at(src, i, ">>") || std.text.matches_at(src, i, "**") {
+                mut_len = 2
+                mut_text = src[i..i + 2].clone()
+            } else if std.text.matches_at(src, i, "?.") && !(i + 2 < n && is_digit(src.byte(i + 2))) {
+                mut_len = 2
+                mut_text = "?."
+            } else {
+                let one = src[i..i + 1].clone()
+                let ok = match one {
+                    "+" | "-" | "*" | "/" | "%" | "(" | ")" | "{" | "}" | "[" | "]" | ";" | "," | "=" | "<" | ">" | "!" | "." | ":" | "?" | "~" | "&" | "|" | "^" => true,
+                    _ => false,
+                }
+                if !ok { fail .Syntax { message: "unexpected character '$one'", at: base + start } }
+                mut_len = 1
+                mut_text = one
+            }
+            out.push(make_token(TokenKind.Punct, mut_text.clone(), 0.0, base + start, newline_before, ""))
+            newline_before = false
+            if mut_text == ")" || mut_text == "]" || mut_text == "++" || mut_text == "--" {
+                regex_ok = false
+            } else {
+                regex_ok = true
+            }
+            i += mut_len
+        }
+    }
+}
+
+fn scan_template_part(mut out: Vec<Token>, src: str, start: u64, base: u64, newline_before: bool, is_head: bool) -> (u64, bool) fails { Error } {
+    let n = src.len()
+    let i = if is_head { start + 1 } else { start }
+    let chunk = ""
+    let first = is_head
+    while i < n {
+        let c = src.byte(i)
+        if c == '`' {
+            let part = if first { "full" } else { "tail" }
+            out.push(make_token(TokenKind.Template, chunk, 0.0, base + start, newline_before, part))
+            return (i + 1, false)
+        }
+        if c == '$' && i + 1 < n && src.byte(i + 1) == '{' {
+            let part = if first { "head" } else { "middle" }
+            out.push(make_token(TokenKind.Template, chunk, 0.0, base + start, newline_before, part))
+            let expr_start = i + 2
+            let expr_end = find_template_expr_end(src, expr_start)
+            if expr_end >= n { fail .Syntax { message: "unterminated template expression", at: base + start } }
+            let inner = src[expr_start..expr_end].clone()
+            tokenize_into(mut out, inner, base + expr_start)?
+            let (next_i, had_sub) = scan_template_part(mut out, src, expr_end + 1, base, false, false)?
+            return (next_i, true)
+        }
+        if c == '\\' {
+            let (piece, next) = read_escape(src, i + 1)?
+            std.text.push(mut chunk, piece)
+            i = next
+        } else if c == '\r' {
+            std.text.push(mut chunk, "\n")
+            if i + 1 < n && src.byte(i + 1) == '\n' { i += 2 } else { i += 1 }
+        } else {
+            let (cp, l) = decode_scalar(src, i)
+            std.text.push(mut chunk, src[i..i + l].clone())
+            i += l
+        }
+    }
+    fail .Syntax { message: "unterminated template literal", at: base + start }
+}
+
+/// Tokenizes JavaScript source into a flat token vector ending with Eof.
+pub fn tokenize(src: str) -> Vec<Token> fails { Error } {
+    let out = Vec.new<Token>()
+    tokenize_into(mut out, src, 0)?
+    out.push(make_token(TokenKind.Eof, "", 0.0, src.len(), true, ""))
+    out
+}

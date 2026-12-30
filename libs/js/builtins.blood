@@ -1,0 +1,1426 @@
+namespace js
+
+fn make_builtin_object(mut e: Engine, bid: BuiltinId, name: str, length: u64) -> ObjectId {
+    let fproto = intrinsic(e, "Function.prototype")
+    let id = alloc_object(mut e, ObjectKind.Builtin, .Some(fproto))
+    e.heap[id.raw].builtin = bid
+    set_own_prop(mut e, id, "name", Value.Str(name.clone()), false, false, true)
+    set_own_prop(mut e, id, "length", Value.Number(length.to_f64()), false, false, true)
+    id
+}
+
+fn def_method(mut e: Engine, target: ObjectId, name: str, bid: BuiltinId, len: u64) {
+    let f = make_builtin_object(mut e, bid, name, len)
+    set_own_prop(mut e, target, name, Value.Object(f), true, false, true)
+}
+
+fn register_ctor(mut e: Engine, name: str, bid: BuiltinId, proto_key: str, len: u64) -> ObjectId {
+    let proto = intrinsic(e, proto_key)
+    let ctor = make_builtin_object(mut e, bid, name, len)
+    set_own_prop(mut e, ctor, "prototype", Value.Object(proto), false, false, false)
+    set_own_prop(mut e, proto, "constructor", Value.Object(ctor), true, false, true)
+    let gid = e.global_obj
+    set_own_prop(mut e, gid, name, Value.Object(ctor), true, false, true)
+    e.intrinsics.insert(name.clone(), ctor)
+    ctor
+}
+
+fn make_regexp(mut e: Engine, pattern: str, flags: str) -> Value fails { Exception } {
+    let proto = intrinsic(e, "RegExp.prototype")
+    let id = alloc_object(mut e, ObjectKind.RegExp, .Some(proto))
+    e.heap[id.raw].regexp_pattern = pattern.clone()
+    e.heap[id.raw].regexp_flags = flags.clone()
+    set_own_prop(mut e, id, "source", Value.Str(pattern.clone()), false, false, true)
+    set_own_prop(mut e, id, "flags", Value.Str(flags.clone()), false, false, true)
+    set_own_prop(mut e, id, "global", Value.Bool(flags.contains("g")), false, false, true)
+    set_own_prop(mut e, id, "lastIndex", Value.Number(0.0), true, false, false)
+    Value.Object(id)
+}
+
+fn arg_at(args: Vec<Value>, i: u64) -> Value {
+    if i < args.len() { return args[i].clone() }
+    Value.Undefined
+}
+
+fn arg_num(mut e: Engine, args: Vec<Value>, i: u64) -> f64 fails { Exception } {
+    to_number(mut e, arg_at(args, i))?
+}
+
+fn arg_str(mut e: Engine, args: Vec<Value>, i: u64) -> str fails { Exception } {
+    to_string(mut e, arg_at(args, i))?
+}
+
+fn arg_int(mut e: Engine, args: Vec<Value>, i: u64) -> i64 fails { Exception } {
+    let n = to_integer(mut e, arg_at(args, i))?
+    if n.is_nan() || n.is_infinite() { return 0 }
+    let a = if n < 0.0 { -n } else { n }
+    if a > 9000000000000000000.0 {
+        if n < 0.0 { return -9000000000000000000 }
+        return 9000000000000000000
+    }
+    n.to_i64()
+}
+
+fn clamp_index(idx: i64, len: u64) -> u64 {
+    let l = len.to_i64()
+    let v = if idx < 0 { l + idx } else { idx }
+    if v < 0 { return 0 }
+    if v > l { return len }
+    v.to_u64()
+}
+
+fn this_obj(mut e: Engine, this_val: Value) -> ObjectId fails { Exception } {
+    match this_val {
+        .Object(id) => id,
+        _ => fail error_exc(mut e, "TypeError", "method called on non-object"),
+    }
+}
+
+fn new_array(mut e: Engine) -> ObjectId {
+    alloc_object(mut e, ObjectKind.Array, .Some(intrinsic(e, "Array.prototype")))
+}
+
+fn array_values(mut e: Engine, vals: Vec<Value>) -> Value {
+    let id = new_array(mut e)
+    for v in vals {
+        e.heap[id.raw].elements.push(v.clone())
+    }
+    Value.Object(id)
+}
+
+fn make_bound(mut e: Engine, target: Value, this_val: Value, bargs: Vec<Value>) -> Value {
+    let fproto = intrinsic(e, "Function.prototype")
+    let id = alloc_object(mut e, ObjectKind.Bound, .Some(fproto))
+    e.heap[id.raw].bound_target = target.clone()
+    e.heap[id.raw].bound_this = this_val.clone()
+    e.heap[id.raw].bound_args = bargs.clone()
+    Value.Object(id)
+}
+
+fn make_iterator(mut e: Engine, vals: Vec<Value>) -> Value {
+    let proto = intrinsic(e, "Object.prototype")
+    let it = alloc_object(mut e, ObjectKind.Ordinary, .Some(proto))
+    for v in vals {
+        e.heap[it.raw].elements.push(v.clone())
+    }
+    set_own_prop(mut e, it, "__iterator_values__", Value.Bool(true), false, false, false)
+    set_own_prop(mut e, it, "__idx__", Value.Number(0.0), true, false, false)
+    let next_id = make_builtin_object(mut e, BuiltinId.IteratorNext, "next", 0)
+    set_own_prop(mut e, it, "next", Value.Object(next_id), true, false, true)
+    Value.Object(it)
+}
+
+fn list_len(mut e: Engine, id: ObjectId) -> u64 fails { Exception } {
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        return e.heap[id.raw].elements.len()
+    }
+    let lv = get_prop(mut e, id, "length")?
+    let n = to_number(mut e, lv)?
+    if n.is_nan() || n <= 0.0 { return 0 }
+    if n > 10000000.0 { return 10000000 }
+    n.to_i64().to_u64()
+}
+
+fn list_get(mut e: Engine, id: ObjectId, i: u64) -> Value fails { Exception } {
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        if i < e.heap[id.raw].elements.len() {
+            return e.heap[id.raw].elements[i].clone()
+        }
+        return Value.Undefined
+    }
+    let key = format_number(i.to_f64())
+    get_prop(mut e, id, key)?
+}
+
+fn list_set(mut e: Engine, id: ObjectId, i: u64, v: Value) -> () fails { Exception } {
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        if i > 10000000 { fail error_exc(mut e, "RangeError", "Array index too large") }
+        while e.heap[id.raw].elements.len() <= i {
+            e.heap[id.raw].elements.push(Value.Undefined)
+        }
+        e.heap[id.raw].elements[i] = v.clone()
+        return
+    }
+    let key = format_number(i.to_f64())
+    set_prop(mut e, id, key, v)?
+}
+
+fn list_vals(mut e: Engine, id: ObjectId) -> Vec<Value> fails { Exception } {
+    let out = Vec.new<Value>()
+    let n = list_len(mut e, id)?
+    let i: u64 = 0
+    while i < n {
+        out.push(list_get(mut e, id, i)?)
+        i += 1
+    }
+    out
+}
+
+fn setup_builtins(move e: Engine) -> Engine {
+    let e2 = e
+    let g = alloc_object(mut e2, ObjectKind.Ordinary, .None)
+    e2.global_obj = g
+    let genv = alloc_env(mut e2, .None, true, Value.Object(g), true)
+    e2.global_env = genv
+    let oproto = alloc_object(mut e2, ObjectKind.Ordinary, .None)
+    e2.intrinsics.insert("Object.prototype", oproto)
+    let fproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    e2.intrinsics.insert("Function.prototype", fproto)
+    let aproto = alloc_object(mut e2, ObjectKind.Array, .Some(oproto))
+    e2.intrinsics.insert("Array.prototype", aproto)
+    let sproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    e2.intrinsics.insert("String.prototype", sproto)
+    let nproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    e2.intrinsics.insert("Number.prototype", nproto)
+    let bproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    e2.intrinsics.insert("Boolean.prototype", bproto)
+    let eproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    e2.intrinsics.insert("Error.prototype", eproto)
+    let tproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(eproto))
+    e2.intrinsics.insert("TypeError.prototype", tproto)
+    let rproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(eproto))
+    e2.intrinsics.insert("RangeError.prototype", rproto)
+    let refproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(eproto))
+    e2.intrinsics.insert("ReferenceError.prototype", refproto)
+    let synproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(eproto))
+    e2.intrinsics.insert("SyntaxError.prototype", synproto)
+    let uriproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(eproto))
+    e2.intrinsics.insert("URIError.prototype", uriproto)
+    let evalproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(eproto))
+    e2.intrinsics.insert("EvalError.prototype", evalproto)
+    let dproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    e2.intrinsics.insert("Date.prototype", dproto)
+    let rxproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    e2.intrinsics.insert("RegExp.prototype", rxproto)
+    let mproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    e2.intrinsics.insert("Map.prototype", mproto)
+    let setproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    e2.intrinsics.insert("Set.prototype", setproto)
+    let pproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    e2.intrinsics.insert("Promise.prototype", pproto)
+    let iterproto = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    e2.intrinsics.insert("Iterator.prototype", iterproto)
+
+    // Error prototypes
+    set_own_prop(mut e2, eproto, "name", Value.Str("Error"), true, false, true)
+    set_own_prop(mut e2, eproto, "message", Value.Str(""), true, false, true)
+    set_own_prop(mut e2, tproto, "name", Value.Str("TypeError"), true, false, true)
+    set_own_prop(mut e2, rproto, "name", Value.Str("RangeError"), true, false, true)
+    set_own_prop(mut e2, refproto, "name", Value.Str("ReferenceError"), true, false, true)
+    set_own_prop(mut e2, synproto, "name", Value.Str("SyntaxError"), true, false, true)
+    set_own_prop(mut e2, uriproto, "name", Value.Str("URIError"), true, false, true)
+    set_own_prop(mut e2, evalproto, "name", Value.Str("EvalError"), true, false, true)
+    def_method(mut e2, eproto, "toString", BuiltinId.ErrorProtoToString, 0)
+
+    // Function.prototype
+    set_own_prop(mut e2, fproto, "name", Value.Str(""), false, false, true)
+    set_own_prop(mut e2, fproto, "length", Value.Number(0.0), false, false, true)
+    def_method(mut e2, fproto, "call", BuiltinId.FunctionProtoCall, 1)
+    def_method(mut e2, fproto, "apply", BuiltinId.FunctionProtoApply, 2)
+    def_method(mut e2, fproto, "bind", BuiltinId.FunctionProtoBind, 1)
+    def_method(mut e2, fproto, "toString", BuiltinId.FunctionProtoToString, 0)
+
+    // Object.prototype
+    def_method(mut e2, oproto, "hasOwnProperty", BuiltinId.ObjectProtoHasOwnProperty, 1)
+    def_method(mut e2, oproto, "toString", BuiltinId.ObjectProtoToString, 0)
+    def_method(mut e2, oproto, "valueOf", BuiltinId.ObjectProtoValueOf, 0)
+    def_method(mut e2, oproto, "isPrototypeOf", BuiltinId.ObjectProtoIsPrototypeOf, 1)
+    def_method(mut e2, oproto, "propertyIsEnumerable", BuiltinId.ObjectProtoPropertyIsEnumerable, 1)
+
+    // Array.prototype
+    def_method(mut e2, aproto, "push", BuiltinId.ArrayProtoPush, 1)
+    def_method(mut e2, aproto, "pop", BuiltinId.ArrayProtoPop, 0)
+    def_method(mut e2, aproto, "shift", BuiltinId.ArrayProtoShift, 0)
+    def_method(mut e2, aproto, "unshift", BuiltinId.ArrayProtoUnshift, 1)
+    def_method(mut e2, aproto, "slice", BuiltinId.ArrayProtoSlice, 2)
+    def_method(mut e2, aproto, "splice", BuiltinId.ArrayProtoSplice, 2)
+    def_method(mut e2, aproto, "join", BuiltinId.ArrayProtoJoin, 1)
+    def_method(mut e2, aproto, "indexOf", BuiltinId.ArrayProtoIndexOf, 1)
+    def_method(mut e2, aproto, "lastIndexOf", BuiltinId.ArrayProtoLastIndexOf, 1)
+    def_method(mut e2, aproto, "includes", BuiltinId.ArrayProtoIncludes, 1)
+    def_method(mut e2, aproto, "map", BuiltinId.ArrayProtoMap, 1)
+    def_method(mut e2, aproto, "filter", BuiltinId.ArrayProtoFilter, 1)
+    def_method(mut e2, aproto, "forEach", BuiltinId.ArrayProtoForEach, 1)
+    def_method(mut e2, aproto, "reduce", BuiltinId.ArrayProtoReduce, 1)
+    def_method(mut e2, aproto, "reduceRight", BuiltinId.ArrayProtoReduceRight, 1)
+    def_method(mut e2, aproto, "sort", BuiltinId.ArrayProtoSort, 1)
+    def_method(mut e2, aproto, "reverse", BuiltinId.ArrayProtoReverse, 0)
+    def_method(mut e2, aproto, "concat", BuiltinId.ArrayProtoConcat, 1)
+    def_method(mut e2, aproto, "every", BuiltinId.ArrayProtoEvery, 1)
+    def_method(mut e2, aproto, "some", BuiltinId.ArrayProtoSome, 1)
+    def_method(mut e2, aproto, "find", BuiltinId.ArrayProtoFind, 1)
+    def_method(mut e2, aproto, "findIndex", BuiltinId.ArrayProtoFindIndex, 1)
+    def_method(mut e2, aproto, "flat", BuiltinId.ArrayProtoFlat, 0)
+    def_method(mut e2, aproto, "fill", BuiltinId.ArrayProtoFill, 1)
+    def_method(mut e2, aproto, "at", BuiltinId.ArrayProtoAt, 1)
+    def_method(mut e2, aproto, "toString", BuiltinId.ArrayProtoToString, 0)
+
+    // String.prototype
+    def_method(mut e2, sproto, "charAt", BuiltinId.StringProtoCharAt, 1)
+    def_method(mut e2, sproto, "charCodeAt", BuiltinId.StringProtoCharCodeAt, 1)
+    def_method(mut e2, sproto, "codePointAt", BuiltinId.StringProtoCodePointAt, 1)
+    def_method(mut e2, sproto, "slice", BuiltinId.StringProtoSlice, 2)
+    def_method(mut e2, sproto, "substring", BuiltinId.StringProtoSubstring, 2)
+    def_method(mut e2, sproto, "substr", BuiltinId.StringProtoSubstr, 2)
+    def_method(mut e2, sproto, "indexOf", BuiltinId.StringProtoIndexOf, 1)
+    def_method(mut e2, sproto, "lastIndexOf", BuiltinId.StringProtoLastIndexOf, 1)
+    def_method(mut e2, sproto, "includes", BuiltinId.StringProtoIncludes, 1)
+    def_method(mut e2, sproto, "startsWith", BuiltinId.StringProtoStartsWith, 1)
+    def_method(mut e2, sproto, "endsWith", BuiltinId.StringProtoEndsWith, 1)
+    def_method(mut e2, sproto, "split", BuiltinId.StringProtoSplit, 2)
+    def_method(mut e2, sproto, "replace", BuiltinId.StringProtoReplace, 2)
+    def_method(mut e2, sproto, "replaceAll", BuiltinId.StringProtoReplaceAll, 2)
+    def_method(mut e2, sproto, "toUpperCase", BuiltinId.StringProtoToUpperCase, 0)
+    def_method(mut e2, sproto, "toLowerCase", BuiltinId.StringProtoToLowerCase, 0)
+    def_method(mut e2, sproto, "trim", BuiltinId.StringProtoTrim, 0)
+    def_method(mut e2, sproto, "trimStart", BuiltinId.StringProtoTrimStart, 0)
+    def_method(mut e2, sproto, "trimEnd", BuiltinId.StringProtoTrimEnd, 0)
+    def_method(mut e2, sproto, "concat", BuiltinId.StringProtoConcat, 1)
+    def_method(mut e2, sproto, "repeat", BuiltinId.StringProtoRepeat, 1)
+    def_method(mut e2, sproto, "padStart", BuiltinId.StringProtoPadStart, 1)
+    def_method(mut e2, sproto, "padEnd", BuiltinId.StringProtoPadEnd, 1)
+    def_method(mut e2, sproto, "toString", BuiltinId.StringProtoToString, 0)
+    def_method(mut e2, sproto, "valueOf", BuiltinId.StringProtoValueOf, 0)
+    def_method(mut e2, sproto, "match", BuiltinId.StringProtoMatch, 1)
+    def_method(mut e2, sproto, "search", BuiltinId.StringProtoSearch, 1)
+    def_method(mut e2, sproto, "at", BuiltinId.StringProtoAt, 1)
+
+    // Number.prototype / Boolean.prototype
+    def_method(mut e2, nproto, "toString", BuiltinId.NumberProtoToString, 1)
+    def_method(mut e2, nproto, "toFixed", BuiltinId.NumberProtoToFixed, 1)
+    def_method(mut e2, nproto, "toPrecision", BuiltinId.NumberProtoToPrecision, 1)
+    def_method(mut e2, nproto, "valueOf", BuiltinId.NumberProtoValueOf, 0)
+    def_method(mut e2, bproto, "toString", BuiltinId.BooleanProtoToString, 0)
+    def_method(mut e2, bproto, "valueOf", BuiltinId.BooleanProtoValueOf, 0)
+
+    // Date.prototype
+    def_method(mut e2, dproto, "getTime", BuiltinId.DateProtoGetTime, 0)
+    def_method(mut e2, dproto, "valueOf", BuiltinId.DateProtoValueOf, 0)
+    def_method(mut e2, dproto, "getFullYear", BuiltinId.DateProtoGetFullYear, 0)
+    def_method(mut e2, dproto, "getMonth", BuiltinId.DateProtoGetMonth, 0)
+    def_method(mut e2, dproto, "getDate", BuiltinId.DateProtoGetDate, 0)
+    def_method(mut e2, dproto, "getDay", BuiltinId.DateProtoGetDay, 0)
+    def_method(mut e2, dproto, "getHours", BuiltinId.DateProtoGetHours, 0)
+    def_method(mut e2, dproto, "getMinutes", BuiltinId.DateProtoGetMinutes, 0)
+    def_method(mut e2, dproto, "getSeconds", BuiltinId.DateProtoGetSeconds, 0)
+    def_method(mut e2, dproto, "getMilliseconds", BuiltinId.DateProtoGetMilliseconds, 0)
+    def_method(mut e2, dproto, "getUTCFullYear", BuiltinId.DateProtoGetUTCFullYear, 0)
+    def_method(mut e2, dproto, "getUTCMonth", BuiltinId.DateProtoGetUTCMonth, 0)
+    def_method(mut e2, dproto, "getUTCDate", BuiltinId.DateProtoGetUTCDate, 0)
+    def_method(mut e2, dproto, "getUTCDay", BuiltinId.DateProtoGetUTCDay, 0)
+    def_method(mut e2, dproto, "getUTCHours", BuiltinId.DateProtoGetUTCHours, 0)
+    def_method(mut e2, dproto, "getUTCMinutes", BuiltinId.DateProtoGetUTCMinutes, 0)
+    def_method(mut e2, dproto, "getUTCSeconds", BuiltinId.DateProtoGetUTCSeconds, 0)
+    def_method(mut e2, dproto, "getUTCMilliseconds", BuiltinId.DateProtoGetUTCMilliseconds, 0)
+    def_method(mut e2, dproto, "toISOString", BuiltinId.DateProtoToISOString, 0)
+    def_method(mut e2, dproto, "toString", BuiltinId.DateProtoToString, 0)
+    def_method(mut e2, dproto, "toJSON", BuiltinId.DateProtoToJSON, 1)
+    def_method(mut e2, dproto, "toUTCString", BuiltinId.DateProtoToUTCString, 0)
+    def_method(mut e2, dproto, "setTime", BuiltinId.DateProtoSetTime, 1)
+
+    // RegExp.prototype
+    def_method(mut e2, rxproto, "test", BuiltinId.RegExpProtoTest, 1)
+    def_method(mut e2, rxproto, "exec", BuiltinId.RegExpProtoExec, 1)
+    def_method(mut e2, rxproto, "toString", BuiltinId.RegExpProtoToString, 0)
+
+    // Map / Set prototypes
+    def_method(mut e2, mproto, "get", BuiltinId.MapProtoGet, 1)
+    def_method(mut e2, mproto, "set", BuiltinId.MapProtoSet, 2)
+    def_method(mut e2, mproto, "has", BuiltinId.MapProtoHas, 1)
+    def_method(mut e2, mproto, "delete", BuiltinId.MapProtoDelete, 1)
+    def_method(mut e2, mproto, "clear", BuiltinId.MapProtoClear, 0)
+    def_method(mut e2, mproto, "forEach", BuiltinId.MapProtoForEach, 1)
+    def_method(mut e2, mproto, "keys", BuiltinId.MapProtoKeys, 0)
+    def_method(mut e2, mproto, "values", BuiltinId.MapProtoValues, 0)
+    def_method(mut e2, mproto, "entries", BuiltinId.MapProtoEntries, 0)
+    def_method(mut e2, setproto, "add", BuiltinId.SetProtoAdd, 1)
+    def_method(mut e2, setproto, "has", BuiltinId.SetProtoHas, 1)
+    def_method(mut e2, setproto, "delete", BuiltinId.SetProtoDelete, 1)
+    def_method(mut e2, setproto, "clear", BuiltinId.SetProtoClear, 0)
+    def_method(mut e2, setproto, "forEach", BuiltinId.SetProtoForEach, 1)
+    def_method(mut e2, setproto, "values", BuiltinId.SetProtoValues, 0)
+    def_method(mut e2, setproto, "keys", BuiltinId.SetProtoValues, 0)
+    def_method(mut e2, setproto, "entries", BuiltinId.SetProtoEntries, 0)
+
+    // Promise.prototype
+    def_method(mut e2, pproto, "then", BuiltinId.PromiseProtoThen, 2)
+    def_method(mut e2, pproto, "catch", BuiltinId.PromiseProtoCatch, 1)
+    def_method(mut e2, pproto, "finally", BuiltinId.PromiseProtoFinally, 1)
+
+    // Constructors
+    let object_ctor = register_ctor(mut e2, "Object", BuiltinId.ObjectCtor, "Object.prototype", 1)
+    let function_ctor = register_ctor(mut e2, "Function", BuiltinId.FunctionCtor, "Function.prototype", 1)
+    let array_ctor = register_ctor(mut e2, "Array", BuiltinId.ArrayCtor, "Array.prototype", 1)
+    let string_ctor = register_ctor(mut e2, "String", BuiltinId.StringCtor, "String.prototype", 1)
+    let number_ctor = register_ctor(mut e2, "Number", BuiltinId.NumberCtor, "Number.prototype", 1)
+    let boolean_ctor = register_ctor(mut e2, "Boolean", BuiltinId.BooleanCtor, "Boolean.prototype", 1)
+    let error_ctor = register_ctor(mut e2, "Error", BuiltinId.ErrorCtor, "Error.prototype", 1)
+    let type_ctor = register_ctor(mut e2, "TypeError", BuiltinId.TypeErrorCtor, "TypeError.prototype", 1)
+    let range_ctor = register_ctor(mut e2, "RangeError", BuiltinId.RangeErrorCtor, "RangeError.prototype", 1)
+    let ref_ctor = register_ctor(mut e2, "ReferenceError", BuiltinId.ReferenceErrorCtor, "ReferenceError.prototype", 1)
+    let syn_ctor = register_ctor(mut e2, "SyntaxError", BuiltinId.SyntaxErrorCtor, "SyntaxError.prototype", 1)
+    let uri_ctor = register_ctor(mut e2, "URIError", BuiltinId.URIErrorCtor, "URIError.prototype", 1)
+    let eval_ctor = register_ctor(mut e2, "EvalError", BuiltinId.EvalErrorCtor, "EvalError.prototype", 1)
+    let date_ctor = register_ctor(mut e2, "Date", BuiltinId.DateCtor, "Date.prototype", 7)
+    let regexp_ctor = register_ctor(mut e2, "RegExp", BuiltinId.RegExpCtor, "RegExp.prototype", 2)
+    let map_ctor = register_ctor(mut e2, "Map", BuiltinId.MapCtor, "Map.prototype", 0)
+    let set_ctor = register_ctor(mut e2, "Set", BuiltinId.SetCtor, "Set.prototype", 0)
+    let promise_ctor = register_ctor(mut e2, "Promise", BuiltinId.PromiseCtor, "Promise.prototype", 1)
+
+    // Object statics
+    def_method(mut e2, object_ctor, "keys", BuiltinId.ObjectKeys, 1)
+    def_method(mut e2, object_ctor, "values", BuiltinId.ObjectValues, 1)
+    def_method(mut e2, object_ctor, "entries", BuiltinId.ObjectEntries, 1)
+    def_method(mut e2, object_ctor, "assign", BuiltinId.ObjectAssign, 2)
+    def_method(mut e2, object_ctor, "create", BuiltinId.ObjectCreate, 2)
+    def_method(mut e2, object_ctor, "defineProperty", BuiltinId.ObjectDefineProperty, 3)
+    def_method(mut e2, object_ctor, "getOwnPropertyDescriptor", BuiltinId.ObjectGetOwnPropertyDescriptor, 2)
+    def_method(mut e2, object_ctor, "getOwnPropertyNames", BuiltinId.ObjectGetOwnPropertyNames, 1)
+    def_method(mut e2, object_ctor, "getPrototypeOf", BuiltinId.ObjectGetPrototypeOf, 1)
+    def_method(mut e2, object_ctor, "setPrototypeOf", BuiltinId.ObjectSetPrototypeOf, 2)
+    def_method(mut e2, object_ctor, "freeze", BuiltinId.ObjectFreeze, 1)
+    def_method(mut e2, object_ctor, "isFrozen", BuiltinId.ObjectIsFrozen, 1)
+    def_method(mut e2, object_ctor, "hasOwn", BuiltinId.ObjectHasOwn, 2)
+    def_method(mut e2, object_ctor, "fromEntries", BuiltinId.ObjectFromEntries, 1)
+    def_method(mut e2, object_ctor, "is", BuiltinId.ObjectIs, 2)
+
+    // Function statics? (none)
+    // Array statics
+    def_method(mut e2, array_ctor, "isArray", BuiltinId.ArrayIsArray, 1)
+    def_method(mut e2, array_ctor, "from", BuiltinId.ArrayFrom, 1)
+    def_method(mut e2, array_ctor, "of", BuiltinId.ArrayOf, 0)
+
+    // String statics
+    def_method(mut e2, string_ctor, "fromCharCode", BuiltinId.StringFromCharCode, 1)
+    def_method(mut e2, string_ctor, "fromCodePoint", BuiltinId.StringFromCodePoint, 1)
+
+    // Number statics
+    def_method(mut e2, number_ctor, "isNaN", BuiltinId.NumberIsNaN, 1)
+    def_method(mut e2, number_ctor, "isFinite", BuiltinId.NumberIsFinite, 1)
+    def_method(mut e2, number_ctor, "isInteger", BuiltinId.NumberIsInteger, 1)
+    def_method(mut e2, number_ctor, "isSafeInteger", BuiltinId.NumberIsSafeInteger, 1)
+    def_method(mut e2, number_ctor, "parseFloat", BuiltinId.NumberParseFloat, 1)
+    def_method(mut e2, number_ctor, "parseInt", BuiltinId.NumberParseInt, 2)
+    set_own_prop(mut e2, number_ctor, "MAX_SAFE_INTEGER", Value.Number(9007199254740991.0), false, false, false)
+    set_own_prop(mut e2, number_ctor, "MIN_SAFE_INTEGER", Value.Number(-9007199254740991.0), false, false, false)
+    set_own_prop(mut e2, number_ctor, "MAX_VALUE", Value.Number(std.f64.MAX), false, false, false)
+    set_own_prop(mut e2, number_ctor, "MIN_VALUE", Value.Number(std.f64.MIN_POSITIVE), false, false, false)
+    set_own_prop(mut e2, number_ctor, "EPSILON", Value.Number(std.f64.EPSILON), false, false, false)
+    set_own_prop(mut e2, number_ctor, "NaN", Value.Number(std.f64.NAN), false, false, false)
+    set_own_prop(mut e2, number_ctor, "POSITIVE_INFINITY", Value.Number(std.f64.INFINITY), false, false, false)
+    set_own_prop(mut e2, number_ctor, "NEGATIVE_INFINITY", Value.Number(std.f64.NEG_INFINITY), false, false, false)
+
+    // Math object
+    let math_id = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    set_own_prop(mut e2, g, "Math", Value.Object(math_id), true, false, true)
+    set_own_prop(mut e2, math_id, "PI", Value.Number(std.f64.PI), false, false, false)
+    set_own_prop(mut e2, math_id, "E", Value.Number(std.f64.E), false, false, false)
+    set_own_prop(mut e2, math_id, "LN2", Value.Number(0.6931471805599453), false, false, false)
+    set_own_prop(mut e2, math_id, "LN10", Value.Number(2.302585092994046), false, false, false)
+    set_own_prop(mut e2, math_id, "LOG2E", Value.Number(1.4426950408889634), false, false, false)
+    set_own_prop(mut e2, math_id, "LOG10E", Value.Number(0.4342944819032518), false, false, false)
+    set_own_prop(mut e2, math_id, "SQRT2", Value.Number(1.4142135623730951), false, false, false)
+    set_own_prop(mut e2, math_id, "SQRT1_2", Value.Number(0.7071067811865476), false, false, false)
+    def_method(mut e2, math_id, "abs", BuiltinId.MathAbs, 1)
+    def_method(mut e2, math_id, "floor", BuiltinId.MathFloor, 1)
+    def_method(mut e2, math_id, "ceil", BuiltinId.MathCeil, 1)
+    def_method(mut e2, math_id, "round", BuiltinId.MathRound, 1)
+    def_method(mut e2, math_id, "trunc", BuiltinId.MathTrunc, 1)
+    def_method(mut e2, math_id, "sign", BuiltinId.MathSign, 1)
+    def_method(mut e2, math_id, "max", BuiltinId.MathMax, 2)
+    def_method(mut e2, math_id, "min", BuiltinId.MathMin, 2)
+    def_method(mut e2, math_id, "pow", BuiltinId.MathPow, 2)
+    def_method(mut e2, math_id, "sqrt", BuiltinId.MathSqrt, 1)
+    def_method(mut e2, math_id, "cbrt", BuiltinId.MathCbrt, 1)
+    def_method(mut e2, math_id, "exp", BuiltinId.MathExp, 1)
+    def_method(mut e2, math_id, "log", BuiltinId.MathLog, 1)
+    def_method(mut e2, math_id, "log2", BuiltinId.MathLog2, 1)
+    def_method(mut e2, math_id, "log10", BuiltinId.MathLog10, 1)
+    def_method(mut e2, math_id, "sin", BuiltinId.MathSin, 1)
+    def_method(mut e2, math_id, "cos", BuiltinId.MathCos, 1)
+    def_method(mut e2, math_id, "tan", BuiltinId.MathTan, 1)
+    def_method(mut e2, math_id, "asin", BuiltinId.MathAsin, 1)
+    def_method(mut e2, math_id, "acos", BuiltinId.MathAcos, 1)
+    def_method(mut e2, math_id, "atan", BuiltinId.MathAtan, 1)
+    def_method(mut e2, math_id, "atan2", BuiltinId.MathAtan2, 2)
+    def_method(mut e2, math_id, "hypot", BuiltinId.MathHypot, 2)
+    def_method(mut e2, math_id, "random", BuiltinId.MathRandom, 0)
+    def_method(mut e2, math_id, "imul", BuiltinId.MathImul, 2)
+    def_method(mut e2, math_id, "clz32", BuiltinId.MathClz32, 1)
+
+    // JSON object
+    let json_id = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    set_own_prop(mut e2, g, "JSON", Value.Object(json_id), true, false, true)
+    def_method(mut e2, json_id, "parse", BuiltinId.JsonParse, 2)
+    def_method(mut e2, json_id, "stringify", BuiltinId.JsonStringify, 3)
+
+    // Date statics
+    def_method(mut e2, date_ctor, "now", BuiltinId.DateNow, 0)
+    def_method(mut e2, date_ctor, "parse", BuiltinId.DateParse, 1)
+    def_method(mut e2, date_ctor, "UTC", BuiltinId.DateUTC, 7)
+
+    // Promise statics
+    def_method(mut e2, promise_ctor, "resolve", BuiltinId.PromiseResolve, 1)
+    def_method(mut e2, promise_ctor, "reject", BuiltinId.PromiseReject, 1)
+    def_method(mut e2, promise_ctor, "all", BuiltinId.PromiseAll, 1)
+    def_method(mut e2, promise_ctor, "race", BuiltinId.PromiseRace, 1)
+    def_method(mut e2, promise_ctor, "allSettled", BuiltinId.PromiseAllSettled, 1)
+
+    // console
+    let console_id = alloc_object(mut e2, ObjectKind.Ordinary, .Some(oproto))
+    let log_id = make_builtin_object(mut e2, BuiltinId.GlobalConsoleLog, "log", 1)
+    set_own_prop(mut e2, console_id, "log", Value.Object(log_id), true, true, true)
+    set_own_prop(mut e2, g, "console", Value.Object(console_id), true, false, true)
+
+    // globals
+    def_method(mut e2, g, "parseInt", BuiltinId.GlobalParseInt, 2)
+    def_method(mut e2, g, "parseFloat", BuiltinId.GlobalParseFloat, 1)
+    def_method(mut e2, g, "isNaN", BuiltinId.GlobalIsNaN, 1)
+    def_method(mut e2, g, "isFinite", BuiltinId.GlobalIsFinite, 1)
+    def_method(mut e2, g, "encodeURIComponent", BuiltinId.GlobalEncodeURIComponent, 1)
+    def_method(mut e2, g, "decodeURIComponent", BuiltinId.GlobalDecodeURIComponent, 1)
+    def_method(mut e2, g, "queueMicrotask", BuiltinId.GlobalQueueMicrotask, 1)
+    def_method(mut e2, g, "eval", BuiltinId.GlobalEval, 1)
+    set_own_prop(mut e2, g, "undefined", Value.Undefined, false, false, false)
+    set_own_prop(mut e2, g, "NaN", Value.Number(std.f64.NAN), false, false, false)
+    set_own_prop(mut e2, g, "Infinity", Value.Number(std.f64.INFINITY), false, false, false)
+    set_own_prop(mut e2, g, "globalThis", Value.Object(g), true, false, true)
+    let _ = object_ctor
+    let _ = function_ctor
+    let _ = string_ctor
+    let _ = number_ctor
+    let _ = boolean_ctor
+    let _ = error_ctor
+    let _ = type_ctor
+    let _ = range_ctor
+    let _ = ref_ctor
+    let _ = syn_ctor
+    let _ = uri_ctor
+    let _ = eval_ctor
+    let _ = regexp_ctor
+    let _ = map_ctor
+    let _ = set_ctor
+    let _ = promise_ctor
+    let _ = iterproto
+    e2
+}
+
+fn call_builtin(mut e: Engine, id: BuiltinId, this_val: Value, args: Vec<Value>, is_new: bool) -> Value fails { Exception } {
+    match id {
+        BuiltinId.None => fail error_exc(mut e, "TypeError", "not a function"),
+        BuiltinId.GlobalConsoleLog => {
+            let line = ""
+            let i: u64 = 0
+            while i < args.len() {
+                if i > 0 { std.text.push(mut line, " ") }
+                let s = to_string(mut e, args[i].clone())?
+                std.text.push(mut line, s)
+                i += 1
+            }
+            e.output.push(line)
+            Value.Undefined
+        },
+        BuiltinId.GlobalParseInt | BuiltinId.NumberParseInt => Value.Number(parse_int_impl(mut e, args)?),
+        BuiltinId.GlobalParseFloat | BuiltinId.NumberParseFloat => Value.Number(parse_float_impl(mut e, args)?),
+        BuiltinId.GlobalIsNaN => Value.Bool(to_number(mut e, arg_at(args, 0))?.is_nan()),
+        BuiltinId.GlobalIsFinite => {
+            let n = to_number(mut e, arg_at(args, 0))?
+            Value.Bool(n.is_finite())
+        },
+        BuiltinId.GlobalEncodeURIComponent => Value.Str(encode_uri_component(mut e, args)?),
+        BuiltinId.GlobalDecodeURIComponent => Value.Str(decode_uri_component(mut e, args)?),
+        BuiltinId.GlobalQueueMicrotask => {
+            let cb = arg_at(args, 0)
+            if !is_callable(e, cb.clone()) { fail error_exc(mut e, "TypeError", "queueMicrotask requires a function") }
+            let job = Job {
+                is_reaction: false,
+                callback: cb,
+                this_val: Value.Undefined,
+                args: [],
+                on_fulfilled: Value.Undefined,
+                on_rejected: Value.Undefined,
+                result_promise: ObjectId { raw: 0 },
+                value: Value.Undefined,
+                rejected: false,
+            }
+            e.jobs.push(job)
+            Value.Undefined
+        },
+        BuiltinId.GlobalEval => {
+            let a = arg_at(args, 0)
+            match a {
+                .Str(s) => eval_source_in_engine(mut e, s)?,
+                _ => a,
+            }
+        },
+        // ---- Object ----
+        BuiltinId.ObjectCtor => {
+            let a = arg_at(args, 0)
+            match a {
+                .Undefined | .Null => Value.Object(alloc_object(mut e, ObjectKind.Ordinary, .Some(intrinsic(e, "Object.prototype")))),
+                .Object(_) => a,
+                _ => a,
+            }
+        },
+        BuiltinId.ObjectKeys => {
+            let id = object_arg(mut e, args)?
+            let ks = own_keys(mut e, id, true)
+            let vals = Vec.new<Value>()
+            for k in ks { vals.push(Value.Str(k.clone())) }
+            array_values(mut e, vals)
+        },
+        BuiltinId.ObjectValues => {
+            let id = object_arg(mut e, args)?
+            let ks = own_keys(mut e, id, true)
+            let vals = Vec.new<Value>()
+            for k in ks {
+                vals.push(get_prop(mut e, id, k.clone())?)
+            }
+            array_values(mut e, vals)
+        },
+        BuiltinId.ObjectEntries => {
+            let id = object_arg(mut e, args)?
+            let ks = own_keys(mut e, id, true)
+            let vals = Vec.new<Value>()
+            for k in ks {
+                let pair = new_array(mut e)
+                e.heap[pair.raw].elements.push(Value.Str(k.clone()))
+                let v = get_prop(mut e, id, k.clone())?
+                e.heap[pair.raw].elements.push(v)
+                vals.push(Value.Object(pair))
+            }
+            array_values(mut e, vals)
+        },
+        BuiltinId.ObjectAssign => object_assign(mut e, args)?,
+        BuiltinId.ObjectCreate => {
+            let pv = arg_at(args, 0)
+            let proto: Option<ObjectId> = match pv {
+                .Object(pid) => .Some(pid),
+                .Null => .None,
+                _ => fail error_exc(mut e, "TypeError", "Object prototype may only be an Object or null"),
+            }
+            let id = alloc_object(mut e, ObjectKind.Ordinary, proto)
+            let props_v = arg_at(args, 1)
+            if props_v is .Object(pid2) {
+                let ks = own_keys(mut e, pid2, true)
+                for k in ks {
+                    let dv = get_prop(mut e, pid2, k.clone())?
+                    match dv {
+                        .Object(did) => define_from_desc(mut e, id, k.clone(), did)?,
+                        _ => {},
+                    }
+                }
+            }
+            Value.Object(id)
+        },
+        BuiltinId.ObjectDefineProperty => {
+            let obj = object_arg(mut e, args)?
+            let key = arg_str(mut e, args, 1)?
+            let dv = arg_at(args, 2)
+            match dv {
+                .Object(did) => define_from_desc(mut e, obj, key, did)?,
+                _ => fail error_exc(mut e, "TypeError", "Property description must be an object"),
+            }
+            Value.Object(obj)
+        },
+        BuiltinId.ObjectGetOwnPropertyDescriptor => {
+            let obj = object_arg(mut e, args)?
+            let key = arg_str(mut e, args, 1)?
+            own_descriptor(mut e, obj, key)?
+        },
+        BuiltinId.ObjectGetOwnPropertyNames => {
+            let id = object_arg(mut e, args)?
+            let ks = own_keys(mut e, id, false)
+            let vals = Vec.new<Value>()
+            for k in ks { vals.push(Value.Str(k.clone())) }
+            array_values(mut e, vals)
+        },
+        BuiltinId.ObjectGetPrototypeOf => {
+            let id = object_arg(mut e, args)?
+            match e.heap[id.raw].proto {
+                .Some(p) => Value.Object(p),
+                .None => Value.Null,
+            }
+        },
+        BuiltinId.ObjectSetPrototypeOf => {
+            let id = object_arg(mut e, args)?
+            let pv = arg_at(args, 1)
+            match pv {
+                .Object(pid) => { e.heap[id.raw].proto = .Some(pid) },
+                .Null => { e.heap[id.raw].proto = .None },
+                _ => fail error_exc(mut e, "TypeError", "Object prototype may only be an Object or null"),
+            }
+            Value.Object(id)
+        },
+        BuiltinId.ObjectFreeze => {
+            let id = object_arg(mut e, args)?
+            e.heap[id.raw].extensible = false
+            let n = e.heap[id.raw].props.len()
+            let i: u64 = 0
+            while i < n {
+                e.heap[id.raw].props[i].writable = false
+                e.heap[id.raw].props[i].configurable = false
+                i += 1
+            }
+            Value.Object(id)
+        },
+        BuiltinId.ObjectIsFrozen => {
+            let id = object_arg(mut e, args)?
+            Value.Bool(!e.heap[id.raw].extensible)
+        },
+        BuiltinId.ObjectHasOwn => {
+            let id = object_arg(mut e, args)?
+            let key = arg_str(mut e, args, 1)?
+            Value.Bool(has_own_prop(mut e, id, key))
+        },
+        BuiltinId.ObjectFromEntries => {
+            let src = arg_at(args, 0)
+            let items = iter_values(mut e, src)?
+            let id = alloc_object(mut e, ObjectKind.Ordinary, .Some(intrinsic(e, "Object.prototype")))
+            for item in items {
+                match item {
+                    .Object(pid) => {
+                        let k = get_prop(mut e, pid, "0")?
+                        let v = get_prop(mut e, pid, "1")?
+                        let ks = to_string(mut e, k)?
+                        set_own_prop(mut e, id, ks, v, true, true, true)
+                    },
+                    _ => fail error_exc(mut e, "TypeError", "Iterator value is not an entry object"),
+                }
+            }
+            Value.Object(id)
+        },
+        BuiltinId.ObjectIs => {
+            let a = arg_at(args, 0)
+            let b = arg_at(args, 1)
+            match (a.clone(), b.clone()) {
+                (.Number(x), .Number(y)) => {
+                    if x.is_nan() && y.is_nan() { Value.Bool(true) }
+                    else if x == 0.0 && y == 0.0 { Value.Bool(1.0 / x == 1.0 / y) }
+                    else { Value.Bool(x == y) }
+                },
+                _ => Value.Bool(strict_equal(a, b)),
+            }
+        },
+        BuiltinId.ObjectProtoHasOwnProperty => {
+            let key = arg_str(mut e, args, 0)?
+            match this_val {
+                .Object(id) => Value.Bool(has_own_prop(mut e, id, key)),
+                .Str(s) => {
+                    if key == "length" { Value.Bool(true) }
+                    else if parse_index(key) is .Some(idx) { Value.Bool(idx < unicode.utf16_len(s)) }
+                    else { Value.Bool(false) }
+                },
+                _ => Value.Bool(false),
+            }
+        },
+        BuiltinId.ObjectProtoToString => Value.Str(object_to_string_tag(mut e, this_val)),
+        BuiltinId.ObjectProtoValueOf => this_val,
+        BuiltinId.ObjectProtoIsPrototypeOf => {
+            match (this_val, arg_at(args, 0)) {
+                (.Object(pid), .Object(oid)) => {
+                    let cur = oid
+                    let guard: u64 = 0
+                    let found = false
+                    while guard < 512 {
+                        let pr = e.heap[cur.raw].proto
+                        if pr is .Some(p) {
+                            if p.raw == pid.raw { found = true; break }
+                            cur = p
+                            guard += 1
+                        } else {
+                            break
+                        }
+                    }
+                    Value.Bool(found)
+                },
+                _ => Value.Bool(false),
+            }
+        },
+        BuiltinId.ObjectProtoPropertyIsEnumerable => {
+            let key = arg_str(mut e, args, 0)?
+            match this_val {
+                .Object(id) => {
+                    let idx = find_prop_index(e.heap[id.raw], key)
+                    if idx >= 0 { Value.Bool(e.heap[id.raw].props[idx.to_u64()].enumerable) } else { Value.Bool(false) }
+                },
+                _ => Value.Bool(false),
+            }
+        },
+        // ---- Function ----
+        BuiltinId.FunctionCtor => function_ctor_impl(mut e, args)?,
+        BuiltinId.FunctionProtoCall => {
+            if !is_callable(e, this_val.clone()) { fail error_exc(mut e, "TypeError", "Function.prototype.call called on non-function") }
+            let this_arg = arg_at(args, 0)
+            let call_args = Vec.new<Value>()
+            let i: u64 = 1
+            while i < args.len() {
+                call_args.push(args[i].clone())
+                i += 1
+            }
+            call_value(mut e, this_val, this_arg, call_args)?
+        },
+        BuiltinId.FunctionProtoApply => {
+            if !is_callable(e, this_val.clone()) { fail error_exc(mut e, "TypeError", "Function.prototype.apply called on non-function") }
+            let this_arg = arg_at(args, 0)
+            let call_args = Vec.new<Value>()
+            let av = arg_at(args, 1)
+            match av {
+                .Object(aid) => {
+                    if e.heap[aid.raw].kind == ObjectKind.Array || e.heap[aid.raw].kind == ObjectKind.Arguments {
+                        let elems = e.heap[aid.raw].elements.clone()
+                        for el in elems { call_args.push(el.clone()) }
+                    } else {
+                        let n = list_len(mut e, aid)?
+                        let j: u64 = 0
+                        while j < n {
+                            call_args.push(list_get(mut e, aid, j)?)
+                            j += 1
+                        }
+                    }
+                },
+                _ => {},
+            }
+            call_value(mut e, this_val, this_arg, call_args)?
+        },
+        BuiltinId.FunctionProtoBind => {
+            if !is_callable(e, this_val.clone()) { fail error_exc(mut e, "TypeError", "Function.prototype.bind called on non-function") }
+            let bthis = arg_at(args, 0)
+            let bargs = Vec.new<Value>()
+            let i: u64 = 1
+            while i < args.len() {
+                bargs.push(args[i].clone())
+                i += 1
+            }
+            make_bound(mut e, this_val, bthis, bargs)
+        },
+        BuiltinId.FunctionProtoToString => {
+            let nm = match this_val.clone() {
+                .Object(id) => {
+                    let nv = get_own_prop(e, id, "name") ?? make_data_prop("", Value.Str(""), false, false, false)
+                    match nv.value { .Str(s) => s.clone(), _ => "" }
+                },
+                _ => "",
+            }
+            Value.Str("function ${nm}() { [native code] }")
+        },
+        // ---- Error ----
+        BuiltinId.ErrorCtor => make_error_ctor(mut e, "Error", args)?,
+        BuiltinId.TypeErrorCtor => make_error_ctor(mut e, "TypeError", args)?,
+        BuiltinId.RangeErrorCtor => make_error_ctor(mut e, "RangeError", args)?,
+        BuiltinId.ReferenceErrorCtor => make_error_ctor(mut e, "ReferenceError", args)?,
+        BuiltinId.SyntaxErrorCtor => make_error_ctor(mut e, "SyntaxError", args)?,
+        BuiltinId.URIErrorCtor => make_error_ctor(mut e, "URIError", args)?,
+        BuiltinId.EvalErrorCtor => make_error_ctor(mut e, "EvalError", args)?,
+        BuiltinId.ErrorProtoToString => {
+            let nm = "Error"
+            let msg = ""
+            match this_val {
+                .Object(id) => {
+                    let nv = get_prop(mut e, id, "name")?
+                    nm = if nv is .Undefined { "Error" } else { to_string(mut e, nv)? }
+                    let mv = get_prop(mut e, id, "message")?
+                    msg = if mv is .Undefined { "" } else { to_string(mut e, mv)? }
+                },
+                _ => fail error_exc(mut e, "TypeError", "Error.prototype.toString called on non-object"),
+            }
+            if nm.is_empty() { return Value.Str(msg) }
+            if msg.is_empty() { return Value.Str(nm) }
+            Value.Str("${nm}: ${msg}")
+        },
+        // ---- Array methods (in builtins_array.blood) ----
+        BuiltinId.ArrayCtor => array_ctor_impl(mut e, args)?,
+        BuiltinId.ArrayIsArray => {
+            match arg_at(args, 0) {
+                .Object(id) => Value.Bool(e.heap[id.raw].kind == ObjectKind.Array),
+                _ => Value.Bool(false),
+            }
+        },
+        BuiltinId.ArrayFrom => array_from_impl(mut e, args)?,
+        BuiltinId.ArrayOf => {
+            let vals = Vec.new<Value>()
+            for a in args { vals.push(a.clone()) }
+            array_values(mut e, vals)
+        },
+        BuiltinId.ArrayProtoPush => array_push_impl(mut e, this_val, args)?,
+        BuiltinId.ArrayProtoPop => array_pop_impl(mut e, this_val)?,
+        BuiltinId.ArrayProtoShift => array_shift_impl(mut e, this_val)?,
+        BuiltinId.ArrayProtoUnshift => array_unshift_impl(mut e, this_val, args)?,
+        BuiltinId.ArrayProtoSlice => array_slice_impl(mut e, this_val, args)?,
+        BuiltinId.ArrayProtoSplice => array_splice_impl(mut e, this_val, args)?,
+        BuiltinId.ArrayProtoJoin => array_join_impl(mut e, this_val, args)?,
+        BuiltinId.ArrayProtoIndexOf => array_index_of_impl(mut e, this_val, args, false)?,
+        BuiltinId.ArrayProtoLastIndexOf => array_index_of_impl(mut e, this_val, args, true)?,
+        BuiltinId.ArrayProtoIncludes => array_includes_impl(mut e, this_val, args)?,
+        BuiltinId.ArrayProtoMap => array_iter_impl(mut e, this_val, args, 0)?,
+        BuiltinId.ArrayProtoFilter => array_iter_impl(mut e, this_val, args, 1)?,
+        BuiltinId.ArrayProtoForEach => array_iter_impl(mut e, this_val, args, 2)?,
+        BuiltinId.ArrayProtoReduce => array_reduce_impl(mut e, this_val, args, false)?,
+        BuiltinId.ArrayProtoReduceRight => array_reduce_impl(mut e, this_val, args, true)?,
+        BuiltinId.ArrayProtoSort => array_sort_impl(mut e, this_val, args)?,
+        BuiltinId.ArrayProtoReverse => array_reverse_impl(mut e, this_val)?,
+        BuiltinId.ArrayProtoConcat => array_concat_impl(mut e, this_val, args)?,
+        BuiltinId.ArrayProtoEvery => array_pred_impl(mut e, this_val, args, 0)?,
+        BuiltinId.ArrayProtoSome => array_pred_impl(mut e, this_val, args, 1)?,
+        BuiltinId.ArrayProtoFind => array_pred_impl(mut e, this_val, args, 2)?,
+        BuiltinId.ArrayProtoFindIndex => array_pred_impl(mut e, this_val, args, 3)?,
+        BuiltinId.ArrayProtoFlat => array_flat_impl(mut e, this_val, args)?,
+        BuiltinId.ArrayProtoFill => array_fill_impl(mut e, this_val, args)?,
+        BuiltinId.ArrayProtoAt => array_at_impl(mut e, this_val, args)?,
+        BuiltinId.ArrayProtoToString => array_join_impl(mut e, this_val, Vec.new<Value>())?,
+        // ---- String / Number / Boolean / Math (builtins_string.blood) ----
+        BuiltinId.StringCtor => string_ctor_impl(mut e, args, is_new)?,
+        BuiltinId.StringFromCharCode => string_from_char_code_impl(mut e, args)?,
+        BuiltinId.StringFromCodePoint => string_from_code_point_impl(mut e, args)?,
+        BuiltinId.StringProtoCharAt => string_char_at_impl(mut e, this_val, args, 0)?,
+        BuiltinId.StringProtoCharCodeAt => string_char_at_impl(mut e, this_val, args, 1)?,
+        BuiltinId.StringProtoCodePointAt => string_char_at_impl(mut e, this_val, args, 2)?,
+        BuiltinId.StringProtoSlice => string_slice_impl(mut e, this_val, args, 0)?,
+        BuiltinId.StringProtoSubstring => string_slice_impl(mut e, this_val, args, 1)?,
+        BuiltinId.StringProtoSubstr => string_slice_impl(mut e, this_val, args, 2)?,
+        BuiltinId.StringProtoIndexOf => string_index_of_impl(mut e, this_val, args, 0)?,
+        BuiltinId.StringProtoLastIndexOf => string_index_of_impl(mut e, this_val, args, 1)?,
+        BuiltinId.StringProtoIncludes => string_search_impl(mut e, this_val, args, 0)?,
+        BuiltinId.StringProtoStartsWith => string_search_impl(mut e, this_val, args, 1)?,
+        BuiltinId.StringProtoEndsWith => string_search_impl(mut e, this_val, args, 2)?,
+        BuiltinId.StringProtoSplit => string_split_impl(mut e, this_val, args)?,
+        BuiltinId.StringProtoReplace => string_replace_impl(mut e, this_val, args, false)?,
+        BuiltinId.StringProtoReplaceAll => string_replace_impl(mut e, this_val, args, true)?,
+        BuiltinId.StringProtoToUpperCase => Value.Str(std.text.upper(to_string(mut e, this_val)?)),
+        BuiltinId.StringProtoToLowerCase => Value.Str(std.text.lower(to_string(mut e, this_val)?)),
+        BuiltinId.StringProtoTrim => Value.Str(to_string(mut e, this_val)?.trim()),
+        BuiltinId.StringProtoTrimStart => Value.Str(std.text.trim_start(to_string(mut e, this_val)?)),
+        BuiltinId.StringProtoTrimEnd => Value.Str(std.text.trim_end(to_string(mut e, this_val)?)),
+        BuiltinId.StringProtoConcat => string_concat_impl(mut e, this_val, args)?,
+        BuiltinId.StringProtoRepeat => string_repeat_impl(mut e, this_val, args)?,
+        BuiltinId.StringProtoPadStart => string_pad_impl(mut e, this_val, args, true)?,
+        BuiltinId.StringProtoPadEnd => string_pad_impl(mut e, this_val, args, false)?,
+        BuiltinId.StringProtoToString => Value.Str(to_string(mut e, this_val)?),
+        BuiltinId.StringProtoValueOf => Value.Str(to_string(mut e, this_val)?),
+        BuiltinId.StringProtoMatch => string_match_impl(mut e, this_val, args)?,
+        BuiltinId.StringProtoSearch => string_search_regex_impl(mut e, this_val, args)?,
+        BuiltinId.StringProtoAt => string_at_impl(mut e, this_val, args)?,
+        BuiltinId.NumberCtor => number_ctor_impl(mut e, args)?,
+        BuiltinId.NumberIsNaN => {
+            match arg_at(args, 0) {
+                .Number(n) => Value.Bool(n.is_nan()),
+                _ => Value.Bool(false),
+            }
+        },
+        BuiltinId.NumberIsFinite => {
+            match arg_at(args, 0) {
+                .Number(n) => Value.Bool(n.is_finite()),
+                _ => Value.Bool(false),
+            }
+        },
+        BuiltinId.NumberIsInteger => {
+            match arg_at(args, 0) {
+                .Number(n) => Value.Bool(n.is_finite() && std.f64.trunc(n) == n),
+                _ => Value.Bool(false),
+            }
+        },
+        BuiltinId.NumberIsSafeInteger => {
+            match arg_at(args, 0) {
+                .Number(n) => {
+                    let is_int = n.is_finite() && std.f64.trunc(n) == n
+                    let a = if n < 0.0 { -n } else { n }
+                    Value.Bool(is_int && a <= 9007199254740991.0)
+                },
+                _ => Value.Bool(false),
+            }
+        },
+        BuiltinId.NumberProtoToString => number_to_string_impl(mut e, this_val, args)?,
+        BuiltinId.NumberProtoToFixed => number_to_fixed_impl(mut e, this_val, args)?,
+        BuiltinId.NumberProtoToPrecision => {
+            let n = this_number(mut e, this_val)?
+            Value.Str(format_number(n))
+        },
+        BuiltinId.NumberProtoValueOf => Value.Number(this_number(mut e, this_val)?),
+        BuiltinId.BooleanCtor => Value.Bool(arg_at(args, 0).is_truthy()),
+        BuiltinId.BooleanProtoToString => {
+            match this_val {
+                .Bool(b) => Value.Str(if b { "true" } else { "false" }),
+                _ => Value.Str(if this_val.is_truthy() { "true" } else { "false" }),
+            }
+        },
+        BuiltinId.BooleanProtoValueOf => {
+            match this_val {
+                .Bool(b) => Value.Bool(b),
+                _ => Value.Bool(this_val.is_truthy()),
+            }
+        },
+        BuiltinId.MathAbs => Value.Number(std.f64.abs(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathFloor => Value.Number(std.f64.floor(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathCeil => Value.Number(std.f64.ceil(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathRound => {
+            let n = arg_num(mut e, args, 0)?
+            if n.is_nan() || n.is_infinite() { Value.Number(n) }
+            else { Value.Number(std.f64.floor(n + 0.5)) }
+        },
+        BuiltinId.MathTrunc => Value.Number(std.f64.trunc(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathSign => {
+            let n = arg_num(mut e, args, 0)?
+            if n.is_nan() || n == 0.0 { Value.Number(n) }
+            else if n < 0.0 { Value.Number(-1.0) } else { Value.Number(1.0) }
+        },
+        BuiltinId.MathMax => math_max_min_impl(mut e, args, true)?,
+        BuiltinId.MathMin => math_max_min_impl(mut e, args, false)?,
+        BuiltinId.MathPow => Value.Number(std.f64.pow(arg_num(mut e, args, 0)?, arg_num(mut e, args, 1)?)),
+        BuiltinId.MathSqrt => Value.Number(std.f64.sqrt(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathCbrt => Value.Number(std.f64.cbrt(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathExp => Value.Number(std.f64.exp(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathLog => Value.Number(std.f64.ln(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathLog2 => Value.Number(std.f64.log2(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathLog10 => Value.Number(std.f64.log10(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathSin => Value.Number(std.f64.sin(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathCos => Value.Number(std.f64.cos(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathTan => Value.Number(std.f64.tan(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathAsin => Value.Number(std.f64.asin(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathAcos => Value.Number(std.f64.acos(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathAtan => Value.Number(std.f64.atan(arg_num(mut e, args, 0)?)),
+        BuiltinId.MathAtan2 => Value.Number(std.f64.atan2(arg_num(mut e, args, 0)?, arg_num(mut e, args, 1)?)),
+        BuiltinId.MathHypot => math_hypot_impl(mut e, args)?,
+        BuiltinId.MathRandom => math_random_impl(mut e)?,
+        BuiltinId.MathImul => {
+            let a = to_int32(arg_num(mut e, args, 0)?)
+            let b = to_int32(arg_num(mut e, args, 1)?)
+            Value.Number(signed32((a * b) & 0xFFFFFFFF).to_f64())
+        },
+        BuiltinId.MathClz32 => {
+            let u = to_uint32(arg_num(mut e, args, 0)?)
+            let count: u64 = 0
+            let bit: i64 = 31
+            let done = false
+            while bit >= 0 && !done {
+                if ((u >> bit) & 1) == 1 { done = true } else { count += 1 }
+                bit -= 1
+            }
+            Value.Number(count.to_f64())
+        },
+        // ---- JSON / Date / Map / Set / Promise / RegExp (builtins_misc.blood) ----
+        BuiltinId.JsonParse => json_parse_builtin(mut e, args)?,
+        BuiltinId.JsonStringify => json_stringify_builtin(mut e, args)?,
+        BuiltinId.DateCtor => date_ctor_impl(mut e, args, is_new)?,
+        BuiltinId.DateNow => date_now_impl(mut e)?,
+        BuiltinId.DateParse => date_parse_impl(mut e, args)?,
+        BuiltinId.DateUTC => date_utc_impl(mut e, args)?,
+        BuiltinId.DateProtoGetTime => Value.Number(this_date(mut e, this_val)?),
+        BuiltinId.DateProtoValueOf => Value.Number(this_date(mut e, this_val)?),
+        BuiltinId.DateProtoGetFullYear => date_field_impl(mut e, this_val, 0)?,
+        BuiltinId.DateProtoGetMonth => date_field_impl(mut e, this_val, 1)?,
+        BuiltinId.DateProtoGetDate => date_field_impl(mut e, this_val, 2)?,
+        BuiltinId.DateProtoGetDay => date_field_impl(mut e, this_val, 3)?,
+        BuiltinId.DateProtoGetHours => date_field_impl(mut e, this_val, 4)?,
+        BuiltinId.DateProtoGetMinutes => date_field_impl(mut e, this_val, 5)?,
+        BuiltinId.DateProtoGetSeconds => date_field_impl(mut e, this_val, 6)?,
+        BuiltinId.DateProtoGetMilliseconds => date_field_impl(mut e, this_val, 7)?,
+        BuiltinId.DateProtoGetUTCFullYear => date_field_impl(mut e, this_val, 0)?,
+        BuiltinId.DateProtoGetUTCMonth => date_field_impl(mut e, this_val, 1)?,
+        BuiltinId.DateProtoGetUTCDate => date_field_impl(mut e, this_val, 2)?,
+        BuiltinId.DateProtoGetUTCDay => date_field_impl(mut e, this_val, 3)?,
+        BuiltinId.DateProtoGetUTCHours => date_field_impl(mut e, this_val, 4)?,
+        BuiltinId.DateProtoGetUTCMinutes => date_field_impl(mut e, this_val, 5)?,
+        BuiltinId.DateProtoGetUTCSeconds => date_field_impl(mut e, this_val, 6)?,
+        BuiltinId.DateProtoGetUTCMilliseconds => date_field_impl(mut e, this_val, 7)?,
+        BuiltinId.DateProtoToISOString => date_iso_impl(mut e, this_val)?,
+        BuiltinId.DateProtoToString => date_to_string_impl(mut e, this_val)?,
+        BuiltinId.DateProtoToJSON => date_to_json_impl(mut e, this_val)?,
+        BuiltinId.DateProtoToUTCString => date_to_utc_string_impl(mut e, this_val)?,
+        BuiltinId.DateProtoSetTime => date_set_time_impl(mut e, this_val, args)?,
+        BuiltinId.RegExpCtor => regexp_ctor_impl(mut e, args)?,
+        BuiltinId.RegExpProtoTest => regexp_test_impl(mut e, this_val, args)?,
+        BuiltinId.RegExpProtoExec => regexp_exec_impl(mut e, this_val, args)?,
+        BuiltinId.RegExpProtoToString => {
+            let pat = "/(?:)/"
+            let flags = ""
+            match this_val {
+                .Object(id) => {
+                    pat = e.heap[id.raw].regexp_pattern.clone()
+                    flags = e.heap[id.raw].regexp_flags.clone()
+                },
+                _ => {},
+            }
+            Value.Str("/${pat}/${flags}")
+        },
+        BuiltinId.MapCtor => map_ctor_impl(mut e, args)?,
+        BuiltinId.MapProtoGet => map_get_impl(mut e, this_val, args)?,
+        BuiltinId.MapProtoSet => map_set_impl(mut e, this_val, args)?,
+        BuiltinId.MapProtoHas => map_has_impl(mut e, this_val, args)?,
+        BuiltinId.MapProtoDelete => map_delete_impl(mut e, this_val, args)?,
+        BuiltinId.MapProtoClear => map_clear_impl(mut e, this_val)?,
+        BuiltinId.MapProtoForEach => map_for_each_impl(mut e, this_val, args)?,
+        BuiltinId.MapProtoKeys => map_iter_impl(mut e, this_val, 0)?,
+        BuiltinId.MapProtoValues => map_iter_impl(mut e, this_val, 1)?,
+        BuiltinId.MapProtoEntries => map_iter_impl(mut e, this_val, 2)?,
+        BuiltinId.SetCtor => set_ctor_impl(mut e, args)?,
+        BuiltinId.SetProtoAdd => set_add_impl(mut e, this_val, args)?,
+        BuiltinId.SetProtoHas => set_has_impl(mut e, this_val, args)?,
+        BuiltinId.SetProtoDelete => set_delete_impl(mut e, this_val, args)?,
+        BuiltinId.SetProtoClear => set_clear_impl(mut e, this_val)?,
+        BuiltinId.SetProtoForEach => set_for_each_impl(mut e, this_val, args)?,
+        BuiltinId.SetProtoValues => set_iter_impl(mut e, this_val, 0)?,
+        BuiltinId.SetProtoEntries => set_iter_impl(mut e, this_val, 1)?,
+        BuiltinId.PromiseCtor => promise_ctor_impl(mut e, args)?,
+        BuiltinId.PromiseResolve => promise_resolve_static(mut e, args)?,
+        BuiltinId.PromiseReject => promise_reject_static(mut e, args)?,
+        BuiltinId.PromiseAll => promise_all_impl(mut e, args, 0)?,
+        BuiltinId.PromiseRace => promise_all_impl(mut e, args, 1)?,
+        BuiltinId.PromiseAllSettled => promise_all_impl(mut e, args, 2)?,
+        BuiltinId.PromiseProtoThen => promise_then_impl(mut e, this_val, args)?,
+        BuiltinId.PromiseProtoCatch => promise_then_impl(mut e, this_val, promise_shift_args(args))?,
+        BuiltinId.PromiseProtoFinally => promise_finally_impl(mut e, this_val, args)?,
+        BuiltinId.PromiseResolveFn => {
+            let p = this_obj(mut e, this_val)?
+            promise_resolve(mut e, p, arg_at(args, 0))
+            Value.Undefined
+        },
+        BuiltinId.PromiseRejectFn => {
+            let p = this_obj(mut e, this_val)?
+            promise_reject(mut e, p, arg_at(args, 0))
+            Value.Undefined
+        },
+        BuiltinId.PromiseFinallyOk => {
+            let cb = arg_at(args, 0)
+            let v = arg_at(args, 1)
+            if is_callable(e, cb.clone()) {
+                let _r = call_value(mut e, cb, Value.Undefined, Vec.new<Value>())?
+            }
+            v
+        },
+        BuiltinId.PromiseFinallyErr => {
+            let cb = arg_at(args, 0)
+            let reason = arg_at(args, 1)
+            if is_callable(e, cb.clone()) {
+                let _r = call_value(mut e, cb, Value.Undefined, Vec.new<Value>())?
+            }
+            fail .Thrown { value: reason }
+        },
+        BuiltinId.PromiseAllFulfill => promise_all_fulfill_impl(mut e, args, 0)?,
+        BuiltinId.PromiseAllReject => promise_all_reject_impl(mut e, args, 0)?,
+        BuiltinId.PromiseAllSettledFulfill => promise_all_fulfill_impl(mut e, args, 1)?,
+        BuiltinId.PromiseAllSettledReject => promise_all_reject_impl(mut e, args, 1)?,
+        BuiltinId.PromiseRaceFulfill => promise_all_fulfill_impl(mut e, args, 2)?,
+        BuiltinId.PromiseRaceReject => promise_all_reject_impl(mut e, args, 2)?,
+        BuiltinId.IteratorNext => iterator_next_impl(mut e, this_val)?,
+    }
+}
+
+// ---- shared builtin helpers ----
+
+fn object_arg(mut e: Engine, args: Vec<Value>) -> ObjectId fails { Exception } {
+    let v = arg_at(args, 0)
+    match v {
+        .Object(id) => id,
+        .Undefined | .Null => fail error_exc(mut e, "TypeError", "Cannot convert undefined or null to object"),
+        .Str(_) | .Number(_) | .Bool(_) => {
+            let id = alloc_object(mut e, ObjectKind.Ordinary, .Some(intrinsic(e, "Object.prototype")))
+            id
+        },
+    }
+}
+
+fn make_error_ctor(mut e: Engine, kind: str, args: Vec<Value>) -> Value fails { Exception } {
+    let msg = ""
+    let mv = arg_at(args, 0)
+    if !(mv is .Undefined) {
+        msg = to_string(mut e, mv)?
+    }
+    make_error_object(mut e, kind, msg)
+}
+
+fn object_to_string_tag(mut e: Engine, v: Value) -> str {
+    match v {
+        .Undefined => "[object Undefined]",
+        .Null => "[object Null]",
+        .Bool(_) => "[object Boolean]",
+        .Number(_) => "[object Number]",
+        .Str(_) => "[object String]",
+        .Object(id) => {
+            let k = e.heap[id.raw].kind
+            if k == ObjectKind.Array { return "[object Array]" }
+            if k == ObjectKind.Function || k == ObjectKind.Native || k == ObjectKind.Builtin || k == ObjectKind.Bound { return "[object Function]" }
+            if k == ObjectKind.Error { return "[object Error]" }
+            if k == ObjectKind.Date { return "[object Date]" }
+            if k == ObjectKind.RegExp { return "[object RegExp]" }
+            if k == ObjectKind.Map { return "[object Map]" }
+            if k == ObjectKind.Set { return "[object Set]" }
+            if k == ObjectKind.Promise { return "[object Promise]" }
+            if k == ObjectKind.Arguments { return "[object Arguments]" }
+            "[object Object]"
+        },
+    }
+}
+
+fn define_from_desc(mut e: Engine, id: ObjectId, key: str, desc_id: ObjectId) -> () fails { Exception } {
+    let has_value = has_prop(mut e, desc_id, "value")
+    let has_writable = has_prop(mut e, desc_id, "writable")
+    let has_get = has_prop(mut e, desc_id, "get")
+    let has_set = has_prop(mut e, desc_id, "set")
+    let enumerable = get_prop(mut e, desc_id, "enumerable")?.is_truthy()
+    let configurable = get_prop(mut e, desc_id, "configurable")?.is_truthy()
+    let idx = find_prop_index(e.heap[id.raw], key)
+    if has_value || has_writable || !(has_get || has_set) {
+        let value = get_prop(mut e, desc_id, "value")?
+        let writable = get_prop(mut e, desc_id, "writable")?.is_truthy()
+        let p = Prop {
+            key: key.clone(),
+            value,
+            writable,
+            enumerable,
+            configurable,
+            getter: .None,
+            setter: .None,
+        }
+        if idx >= 0 {
+            e.heap[id.raw].props[idx.to_u64()] = p
+        } else {
+            e.heap[id.raw].props.push(p)
+        }
+    } else {
+        let g = get_prop(mut e, desc_id, "get")?
+        let s = get_prop(mut e, desc_id, "set")?
+        let p = Prop {
+            key: key.clone(),
+            value: Value.Undefined,
+            writable: false,
+            enumerable,
+            configurable,
+            getter: .None,
+            setter: .None,
+        }
+        if is_callable(e, g.clone()) { p.getter = .Some(g) }
+        if is_callable(e, s.clone()) { p.setter = .Some(s) }
+        if idx >= 0 {
+            e.heap[id.raw].props[idx.to_u64()] = p
+        } else {
+            e.heap[id.raw].props.push(p)
+        }
+    }
+}
+
+fn own_descriptor(mut e: Engine, id: ObjectId, key: str) -> Value fails { Exception } {
+    let proto = intrinsic(e, "Object.prototype")
+    let did = alloc_object(mut e, ObjectKind.Ordinary, .Some(proto))
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        if key == "length" {
+            set_own_prop(mut e, did, "value", Value.Number(e.heap[id.raw].elements.len().to_f64()), true, false, false)
+            set_own_prop(mut e, did, "writable", Value.Bool(true), true, true, true)
+            set_own_prop(mut e, did, "enumerable", Value.Bool(false), true, true, true)
+            set_own_prop(mut e, did, "configurable", Value.Bool(false), true, true, true)
+            return Value.Object(did)
+        }
+        if parse_index(key) is .Some(idx) {
+            if idx < e.heap[id.raw].elements.len() {
+                let v = e.heap[id.raw].elements[idx].clone()
+                set_own_prop(mut e, did, "value", v, true, true, true)
+                set_own_prop(mut e, did, "writable", Value.Bool(true), true, true, true)
+                set_own_prop(mut e, did, "enumerable", Value.Bool(true), true, true, true)
+                set_own_prop(mut e, did, "configurable", Value.Bool(true), true, true, true)
+                return Value.Object(did)
+            }
+        }
+    }
+    let idx = find_prop_index(e.heap[id.raw], key)
+    if idx < 0 { return Value.Undefined }
+    let p = e.heap[id.raw].props[idx.to_u64()].clone()
+    let has_acc = false
+    if p.getter is .Some(g) { has_acc = true }
+    if p.setter is .Some(s) { has_acc = true }
+    if has_acc {
+        let gv = match p.getter.clone() { .Some(g2) => g2.clone(), .None => Value.Undefined }
+        let sv = match p.setter.clone() { .Some(s2) => s2.clone(), .None => Value.Undefined }
+        set_own_prop(mut e, did, "get", gv, true, true, true)
+        set_own_prop(mut e, did, "set", sv, true, true, true)
+        set_own_prop(mut e, did, "enumerable", Value.Bool(p.enumerable), true, true, true)
+        set_own_prop(mut e, did, "configurable", Value.Bool(p.configurable), true, true, true)
+    } else {
+        set_own_prop(mut e, did, "value", p.value.clone(), true, true, true)
+        set_own_prop(mut e, did, "writable", Value.Bool(p.writable), true, true, true)
+        set_own_prop(mut e, did, "enumerable", Value.Bool(p.enumerable), true, true, true)
+        set_own_prop(mut e, did, "configurable", Value.Bool(p.configurable), true, true, true)
+    }
+    Value.Object(did)
+}
+
+fn object_assign(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let target_v = arg_at(args, 0)
+    let target = match target_v {
+        .Object(id) => id,
+        .Undefined | .Null => fail error_exc(mut e, "TypeError", "Cannot convert undefined or null to object"),
+        _ => alloc_object(mut e, ObjectKind.Ordinary, .Some(intrinsic(e, "Object.prototype"))),
+    }
+    let i: u64 = 1
+    while i < args.len() {
+        match args[i].clone() {
+            .Object(src) => {
+                let ks = own_keys(mut e, src, true)
+                for k in ks {
+                    let v = get_prop(mut e, src, k.clone())?
+                    set_prop(mut e, target, k, v)?
+                }
+            },
+            .Str(s) => {
+                let j: u64 = 0
+                while j < s.len() {
+                    let d = decode_scalar(s, j)
+                    let l = d.1
+                    let ch = s[j..j + l].clone()
+                    set_prop(mut e, target, std.text.show(j), Value.Str(ch))?
+                    j += l
+                }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    Value.Object(target)
+}
+
+fn function_ctor_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let src = "function anonymous("
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if i > 0 { std.text.push(mut src, ",") }
+        let p = to_string(mut e, args[i].clone())?
+        std.text.push(mut src, p)
+        i += 1
+    }
+    std.text.push(mut src, ") {\n")
+    if args.len() > 0 {
+        let body = to_string(mut e, args[args.len() - 1].clone())?
+        std.text.push(mut src, body)
+    }
+    std.text.push(mut src, "\n}")
+    eval_source_in_engine(mut e, src)?
+}
+
+fn eval_source_in_engine(mut e: Engine, src: str) -> Value fails { Exception } {
+    let parsed = try { parse_program(src)? } catch { Error.Syntax { message, .. } => { fail error_exc(mut e, "SyntaxError", message.clone()) }, Error.Runtime { message } => { fail error_exc(mut e, "Error", message.clone()) }, Error.Unsupported { what } => { fail error_exc(mut e, "Error", "unsupported: ${what}") } }
+    let pid = e.programs.len()
+    e.programs.push(parsed.clone())
+    e.program = parsed
+    run_program(mut e, pid)?
+}
+
+fn parse_int_impl(mut e: Engine, args: Vec<Value>) -> f64 fails { Exception } {
+    let s = to_string(mut e, arg_at(args, 0))?.trim()
+    if s.is_empty() { return std.f64.NAN }
+    let radix_v = arg_at(args, 1)
+    let radix: i64 = match radix_v {
+        .Undefined => 0,
+        .Number(n) => to_int32(n),
+        _ => 0,
+    }
+    let i: u64 = 0
+    let sign: f64 = 1.0
+    if s.byte(0) == '-' { sign = -1.0; i = 1 }
+    else if s.byte(0) == '+' { i = 1 }
+    let mut_radix = radix
+    if radix == 0 {
+        mut_radix = 10
+        if i + 1 < s.len() && s.byte(i) == '0' && (s.byte(i + 1) == 'x' || s.byte(i + 1) == 'X') {
+            mut_radix = 16
+            i += 2
+        }
+    } else if radix == 16 && i + 1 < s.len() && s.byte(i) == '0' && (s.byte(i + 1) == 'x' || s.byte(i + 1) == 'X') {
+        i += 2
+    }
+    if mut_radix < 2 || mut_radix > 36 { return std.f64.NAN }
+    let r = mut_radix.to_u64()
+    let value: f64 = 0.0
+    let digits: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let d: i64 = if b >= '0' && b <= '9' { (b - '0').to_i64() }
+            else if b >= 'a' && b <= 'z' { (b - 'a').to_i64() + 10 }
+            else if b >= 'A' && b <= 'Z' { (b - 'A').to_i64() + 10 }
+            else { 99 }
+        if d < 0 || d.to_u64() >= r { break }
+        value = value * r.to_f64() + d.to_f64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return std.f64.NAN }
+    sign * value
+}
+
+fn parse_float_impl(mut e: Engine, args: Vec<Value>) -> f64 fails { Exception } {
+    let s = to_string(mut e, arg_at(args, 0))?.trim()
+    if s.is_empty() { return std.f64.NAN }
+    if s.starts_with("Infinity") || s.starts_with("+Infinity") { return std.f64.INFINITY }
+    if s.starts_with("-Infinity") { return std.f64.NEG_INFINITY }
+    let n = s.len()
+    let i: u64 = 0
+    let mut_j = i
+    if mut_j < n && (s.byte(mut_j) == '+' || s.byte(mut_j) == '-') { mut_j += 1 }
+    let mut_digits: u64 = 0
+    while mut_j < n && is_digit(s.byte(mut_j)) { mut_j += 1; mut_digits += 1 }
+    if mut_j < n && s.byte(mut_j) == '.' {
+        mut_j += 1
+        while mut_j < n && is_digit(s.byte(mut_j)) { mut_j += 1; mut_digits += 1 }
+    }
+    if mut_digits == 0 { return std.f64.NAN }
+    if mut_j < n && (s.byte(mut_j) == 'e' || s.byte(mut_j) == 'E') {
+        let k0 = mut_j + 1
+        let mut_k = k0
+        if mut_k < n && (s.byte(mut_k) == '+' || s.byte(mut_k) == '-') { mut_k += 1 }
+        let mut_ed: u64 = 0
+        while mut_k < n && is_digit(s.byte(mut_k)) { mut_k += 1; mut_ed += 1 }
+        if mut_ed > 0 { mut_j = mut_k }
+    }
+    let prefix = s[0..mut_j].clone()
+    std.num.parse_f64(prefix) ?? std.f64.NAN
+}
+
+fn encode_uri_component(mut e: Engine, args: Vec<Value>) -> str fails { Exception } {
+    let s = to_string(mut e, arg_at(args, 0))?
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let keep = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')'
+        if keep {
+            std.text.push(mut out, s[i..i + 1].clone())
+        } else {
+            std.text.push(mut out, "%")
+            let hi = (b >> 4) & 15
+            let lo = b & 15
+            std.text.push(mut out, hex_char(hi.to_u32()))
+            std.text.push(mut out, hex_char(lo.to_u32()))
+        }
+        i += 1
+    }
+    out
+}
+
+fn hex_char(v: u32) -> str {
+    if v < 10 { return std.text.from_scalar(48u32 + v) }
+    std.text.from_scalar(55u32 + v)
+}
+
+fn decode_uri_component(mut e: Engine, args: Vec<Value>) -> str fails { Exception } {
+    let s = to_string(mut e, arg_at(args, 0))?
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= s.len() { fail error_exc(mut e, "URIError", "URI malformed") }
+            let h1 = hex_val(s.byte(i + 1))
+            let h2 = hex_val(s.byte(i + 2))
+            if !is_hex_digit(s.byte(i + 1)) || !is_hex_digit(s.byte(i + 2)) {
+                fail error_exc(mut e, "URIError", "URI malformed")
+            }
+            bytes.push_byte((h1 * 16u32 + h2).to_u8())
+            i += 3
+        } else {
+            bytes.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}

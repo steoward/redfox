@@ -1,0 +1,570 @@
+namespace js
+
+fn array_ctor_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    if args.len() == 1 {
+        if args[0] is .Number(n) {
+            if n < 0.0 || n.is_nan() || std.f64.trunc(n) != n {
+                fail error_exc(mut e, "RangeError", "Invalid array length")
+            }
+            let len = n.to_i64()
+            if len > 10000000 { fail error_exc(mut e, "RangeError", "Array length too large") }
+            let id = new_array(mut e)
+            let i: u64 = 0
+            while i < len.to_u64() {
+                e.heap[id.raw].elements.push(Value.Undefined)
+                i += 1
+            }
+            return Value.Object(id)
+        }
+    }
+    let id = new_array(mut e)
+    for a in args {
+        e.heap[id.raw].elements.push(a.clone())
+    }
+    Value.Object(id)
+}
+
+fn array_from_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let src = arg_at(args, 0)
+    let map_fn = arg_at(args, 1)
+    let this_arg = arg_at(args, 2)
+    let vals = Vec.new<Value>()
+    match src {
+        .Undefined | .Null => fail error_exc(mut e, "TypeError", "Array.from requires an iterable or array-like"),
+        _ => {},
+    }
+    let items = Vec.new<Value>()
+    let is_iter = match src.clone() {
+        .Str(_) => true,
+        .Object(id) => {
+            let k = e.heap[id.raw].kind
+            k == ObjectKind.Array || k == ObjectKind.Arguments || k == ObjectKind.Set || k == ObjectKind.Map || has_own_prop(mut e, id, "__iterator_values__") || has_own_prop(mut e, id, "next")
+        },
+        _ => false,
+    }
+    if is_iter {
+        items = iter_values(mut e, src)?
+    } else {
+        match src {
+            .Object(id) => {
+                let n = list_len(mut e, id)?
+                let j: u64 = 0
+                while j < n {
+                    items.push(list_get(mut e, id, j)?)
+                    j += 1
+                }
+            },
+            _ => {},
+        }
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        let v: Value = if is_callable(e, map_fn.clone()) {
+            let mut_cargs = Vec.new<Value>()
+            mut_cargs.push(items[i].clone())
+            mut_cargs.push(Value.Number(i.to_f64()))
+            call_value(mut e, map_fn.clone(), this_arg.clone(), mut_cargs)?
+        } else {
+            items[i].clone()
+        }
+        vals.push(v)
+        i += 1
+    }
+    array_values(mut e, vals)
+}
+
+fn array_push_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        for a in args {
+            e.heap[id.raw].elements.push(a.clone())
+        }
+        return Value.Number(e.heap[id.raw].elements.len().to_f64())
+    }
+    let n = list_len(mut e, id)?
+    let mut_i = n
+    for a in args {
+        list_set(mut e, id, mut_i, a.clone())?
+        mut_i += 1
+    }
+    set_prop(mut e, id, "length", Value.Number(mut_i.to_f64()))?
+    Value.Number(mut_i.to_f64())
+}
+
+fn array_pop_impl(mut e: Engine, this_val: Value) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        if e.heap[id.raw].elements.len() == 0 { return Value.Undefined }
+        let v = e.heap[id.raw].elements.pop() ?? Value.Undefined
+        return v
+    }
+    let n = list_len(mut e, id)?
+    if n == 0 { return Value.Undefined }
+    let v = list_get(mut e, id, n - 1)?
+    let _r = delete_prop(mut e, id, format_number((n - 1).to_f64()))?
+    set_prop(mut e, id, "length", Value.Number((n - 1).to_f64()))?
+    v
+}
+
+fn array_shift_impl(mut e: Engine, this_val: Value) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        if e.heap[id.raw].elements.len() == 0 { return Value.Undefined }
+        let first = e.heap[id.raw].elements[0].clone()
+        let _removed = e.heap[id.raw].elements.remove(0) ?? Value.Undefined
+        return first
+    }
+    let n = list_len(mut e, id)?
+    if n == 0 { return Value.Undefined }
+    let first = list_get(mut e, id, 0)?
+    let i: u64 = 1
+    while i < n {
+        let v = list_get(mut e, id, i)?
+        list_set(mut e, id, i - 1, v)?
+        i += 1
+    }
+    let _r = delete_prop(mut e, id, format_number((n - 1).to_f64()))?
+    set_prop(mut e, id, "length", Value.Number((n - 1).to_f64()))?
+    first
+}
+
+fn array_unshift_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        let old = e.heap[id.raw].elements.clone()
+        e.heap[id.raw].elements = []
+        for a in args {
+            e.heap[id.raw].elements.push(a.clone())
+        }
+        for o in old {
+            e.heap[id.raw].elements.push(o.clone())
+        }
+        return Value.Number(e.heap[id.raw].elements.len().to_f64())
+    }
+    let old = list_vals(mut e, id)?
+    let mut_idx: u64 = 0
+    for a in args {
+        list_set(mut e, id, mut_idx, a.clone())?
+        mut_idx += 1
+    }
+    for o in old {
+        list_set(mut e, id, mut_idx, o)?
+        mut_idx += 1
+    }
+    set_prop(mut e, id, "length", Value.Number(mut_idx.to_f64()))?
+    Value.Number(mut_idx.to_f64())
+}
+
+fn array_slice_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let len = list_len(mut e, id)?
+    let start_v = arg_at(args, 0)
+    let start_i: i64 = match start_v {
+        .Undefined => 0,
+        _ => arg_int(mut e, args.clone(), 0)?,
+    }
+    let end_v = arg_at(args, 1)
+    let end_i: i64 = match end_v {
+        .Undefined => len.to_i64(),
+        _ => arg_int(mut e, args.clone(), 1)?,
+    }
+    let s = clamp_index(start_i, len)
+    let en = clamp_index(end_i, len)
+    let out = Vec.new<Value>()
+    let i = s
+    while i < en {
+        out.push(list_get(mut e, id, i)?)
+        i += 1
+    }
+    array_values(mut e, out)
+}
+
+fn array_splice_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let len = list_len(mut e, id)?
+    let start_i = arg_int(mut e, args.clone(), 0)?
+    let start = clamp_index(start_i, len)
+    let del_count: u64 = if args.len() < 2 {
+        len - start
+    } else {
+        let dc = arg_int(mut e, args.clone(), 1)?
+        if dc < 0 { 0 } else { let d = dc.to_u64(); if d > len - start { len - start } else { d } }
+    }
+    let removed = Vec.new<Value>()
+    let all = list_vals(mut e, id)?
+    let i: u64 = 0
+    while i < len {
+        if i >= start && i < start + del_count {
+            removed.push(all[i].clone())
+        }
+        i += 1
+    }
+    let items = Vec.new<Value>()
+    let j: u64 = 2
+    while j < args.len() {
+        items.push(args[j].clone())
+        j += 1
+    }
+    let result = Vec.new<Value>()
+    let k: u64 = 0
+    while k < start {
+        result.push(all[k].clone())
+        k += 1
+    }
+    for it in items {
+        result.push(it.clone())
+    }
+    let m = start + del_count
+    while m < len {
+        result.push(all[m].clone())
+        m += 1
+    }
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        e.heap[id.raw].elements = []
+        for r in result {
+            e.heap[id.raw].elements.push(r.clone())
+        }
+    } else {
+        let mut_idx: u64 = 0
+        for r in result {
+            list_set(mut e, id, mut_idx, r)?
+            mut_idx += 1
+        }
+        set_prop(mut e, id, "length", Value.Number(mut_idx.to_f64()))?
+    }
+    array_values(mut e, removed)
+}
+
+fn array_join_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let sep_v = arg_at(args, 0)
+    let sep = if sep_v is .Undefined { "," } else { to_string(mut e, sep_v)? }
+    let n = list_len(mut e, id)?
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        if i > 0 { std.text.push(mut out, sep.clone()) }
+        let v = list_get(mut e, id, i)?
+        match v {
+            .Undefined | .Null => {},
+            _ => {
+                let s = to_string(mut e, v)?
+                std.text.push(mut out, s)
+            },
+        }
+        i += 1
+    }
+    Value.Str(out)
+}
+
+fn array_index_of_impl(mut e: Engine, this_val: Value, args: Vec<Value>, backward: bool) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let n = list_len(mut e, id)?
+    let target = arg_at(args, 0)
+    if backward {
+        let from_v = arg_at(args, 1)
+        let mut_i: i64 = if from_v is .Undefined { (n.to_i64()) - 1 } else { arg_int(mut e, args.clone(), 1)? }
+        if mut_i < 0 { mut_i = n.to_i64() + mut_i }
+        if mut_i >= n.to_i64() { mut_i = n.to_i64() - 1 }
+        while mut_i >= 0 {
+            let v = list_get(mut e, id, mut_i.to_u64())?
+            if strict_equal(v, target.clone()) { return Value.Number(mut_i.to_f64()) }
+            mut_i -= 1
+        }
+        return Value.Number(-1.0)
+    }
+    let from_v = arg_at(args, 1)
+    let mut_i: i64 = if from_v is .Undefined { 0 } else { arg_int(mut e, args.clone(), 1)? }
+    if mut_i < 0 { mut_i = n.to_i64() + mut_i; if mut_i < 0 { mut_i = 0 } }
+    while mut_i < n.to_i64() {
+        let v = list_get(mut e, id, mut_i.to_u64())?
+        if strict_equal(v, target.clone()) { return Value.Number(mut_i.to_f64()) }
+        mut_i += 1
+    }
+    Value.Number(-1.0)
+}
+
+fn array_includes_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let n = list_len(mut e, id)?
+    let target = arg_at(args, 0)
+    let from_v = arg_at(args, 1)
+    let mut_i: i64 = if from_v is .Undefined { 0 } else { arg_int(mut e, args.clone(), 1)? }
+    if mut_i < 0 { mut_i = n.to_i64() + mut_i; if mut_i < 0 { mut_i = 0 } }
+    while mut_i < n.to_i64() {
+        let v = list_get(mut e, id, mut_i.to_u64())?
+        if same_value_zero(v, target.clone()) { return Value.Bool(true) }
+        mut_i += 1
+    }
+    Value.Bool(false)
+}
+
+fn array_iter_impl(mut e: Engine, this_val: Value, args: Vec<Value>, mode: u64) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let cb = arg_at(args, 0)
+    if !is_callable(e, cb.clone()) { fail error_exc(mut e, "TypeError", "callback is not a function") }
+    let this_arg = arg_at(args, 1)
+    let n = list_len(mut e, id)?
+    let out = Vec.new<Value>()
+    let i: u64 = 0
+    while i < n {
+        let v = list_get(mut e, id, i)?
+        let mut_cargs = Vec.new<Value>()
+        mut_cargs.push(v.clone())
+        mut_cargs.push(Value.Number(i.to_f64()))
+        mut_cargs.push(Value.Object(id))
+        let r = call_value(mut e, cb.clone(), this_arg.clone(), mut_cargs)?
+        if mode == 0 {
+            out.push(r)
+        } else if mode == 1 {
+            if r.is_truthy() { out.push(v) }
+        }
+        i += 1
+    }
+    if mode == 2 { return Value.Undefined }
+    array_values(mut e, out)
+}
+
+fn array_pred_impl(mut e: Engine, this_val: Value, args: Vec<Value>, mode: u64) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let cb = arg_at(args, 0)
+    if !is_callable(e, cb.clone()) { fail error_exc(mut e, "TypeError", "callback is not a function") }
+    let this_arg = arg_at(args, 1)
+    let n = list_len(mut e, id)?
+    let i: u64 = 0
+    while i < n {
+        let v = list_get(mut e, id, i)?
+        let mut_cargs = Vec.new<Value>()
+        mut_cargs.push(v.clone())
+        mut_cargs.push(Value.Number(i.to_f64()))
+        mut_cargs.push(Value.Object(id))
+        let r = call_value(mut e, cb.clone(), this_arg.clone(), mut_cargs)?
+        let truthy = r.is_truthy()
+        if mode == 0 && !truthy { return Value.Bool(false) }
+        if mode == 1 && truthy { return Value.Bool(true) }
+        if mode == 2 && truthy { return v }
+        if mode == 3 && truthy { return Value.Number(i.to_f64()) }
+        i += 1
+    }
+    if mode == 0 { return Value.Bool(true) }
+    if mode == 1 { return Value.Bool(false) }
+    if mode == 2 { return Value.Undefined }
+    Value.Number(-1.0)
+}
+
+fn array_reduce_impl(mut e: Engine, this_val: Value, args: Vec<Value>, backward: bool) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let cb = arg_at(args, 0)
+    if !is_callable(e, cb.clone()) { fail error_exc(mut e, "TypeError", "callback is not a function") }
+    let n = list_len(mut e, id)?
+    let has_init = args.len() > 1
+    let acc = if has_init { arg_at(args, 1) } else { Value.Undefined }
+    if !backward {
+        let mut_i: u64 = 0
+        if !has_init {
+            if n == 0 { fail error_exc(mut e, "TypeError", "Reduce of empty array with no initial value") }
+            acc = list_get(mut e, id, 0)?
+            mut_i = 1
+        }
+        while mut_i < n {
+            let v = list_get(mut e, id, mut_i)?
+            let mut_cargs = Vec.new<Value>()
+            mut_cargs.push(acc.clone())
+            mut_cargs.push(v)
+            mut_cargs.push(Value.Number(mut_i.to_f64()))
+            mut_cargs.push(Value.Object(id))
+            acc = call_value(mut e, cb.clone(), Value.Undefined, mut_cargs)?
+            mut_i += 1
+        }
+        return acc
+    }
+    let mut_k: i64 = n.to_i64() - 1
+    if !has_init {
+        if n == 0 { fail error_exc(mut e, "TypeError", "Reduce of empty array with no initial value") }
+        acc = list_get(mut e, id, n - 1)?
+        mut_k = n.to_i64() - 2
+    }
+    while mut_k >= 0 {
+        let v = list_get(mut e, id, mut_k.to_u64())?
+        let mut_cargs = Vec.new<Value>()
+        mut_cargs.push(acc.clone())
+        mut_cargs.push(v)
+        mut_cargs.push(Value.Number(mut_k.to_f64()))
+        mut_cargs.push(Value.Object(id))
+        acc = call_value(mut e, cb.clone(), Value.Undefined, mut_cargs)?
+        mut_k -= 1
+    }
+    acc
+}
+
+fn default_compare(mut e: Engine, a: Value, b: Value) -> i64 fails { Exception } {
+    let a_undef = a is .Undefined
+    let b_undef = b is .Undefined
+    if a_undef && b_undef { return 0 }
+    if a_undef { return 1 }
+    if b_undef { return -1 }
+    let sa = to_string(mut e, a)?
+    let sb = to_string(mut e, b)?
+    if sa < sb { return -1 }
+    if sa > sb { return 1 }
+    0
+}
+
+fn sort_compare(mut e: Engine, cmp: Value, a: Value, b: Value) -> i64 fails { Exception } {
+    if is_callable(e, cmp.clone()) {
+        let mut_cargs = Vec.new<Value>()
+        mut_cargs.push(a.clone())
+        mut_cargs.push(b.clone())
+        let r = call_value(mut e, cmp, Value.Undefined, mut_cargs)?
+        let n = to_number(mut e, r)?
+        if n.is_nan() || n == 0.0 { return 0 }
+        if n < 0.0 { return -1 }
+        return 1
+    }
+    default_compare(mut e, a, b)?
+}
+
+fn sort_values(mut e: Engine, vals: Vec<Value>, cmp: Value) -> Vec<Value> fails { Exception } {
+    let out = Vec.new<Value>()
+    for v in vals {
+        let pos = out.len()
+        let i: u64 = 0
+        let found = false
+        while i < out.len() && !found {
+            if sort_compare(mut e, cmp.clone(), out[i].clone(), v.clone())? > 0 {
+                pos = i
+                found = true
+            }
+            i += 1
+        }
+        out.push(v.clone())
+        let mut_j = out.len() - 1
+        while mut_j > pos {
+            out.swap(mut_j, mut_j - 1)
+            mut_j -= 1
+        }
+    }
+    out
+}
+
+fn array_sort_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let cmp = arg_at(args, 0)
+    let vals = list_vals(mut e, id)?
+    let sorted = sort_values(mut e, vals, cmp)?
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        e.heap[id.raw].elements = []
+        for v in sorted {
+            e.heap[id.raw].elements.push(v.clone())
+        }
+    } else {
+        let mut_i: u64 = 0
+        for v in sorted {
+            list_set(mut e, id, mut_i, v)?
+            mut_i += 1
+        }
+    }
+    Value.Object(id)
+}
+
+fn array_reverse_impl(mut e: Engine, this_val: Value) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let vals = list_vals(mut e, id)?
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        e.heap[id.raw].elements = []
+        let i = vals.len()
+        while i > 0 {
+            e.heap[id.raw].elements.push(vals[i - 1].clone())
+            i -= 1
+        }
+    } else {
+        let mut_i: u64 = 0
+        let n = vals.len()
+        while mut_i < n {
+            list_set(mut e, id, mut_i, vals[n - 1 - mut_i].clone())?
+            mut_i += 1
+        }
+    }
+    Value.Object(id)
+}
+
+fn array_concat_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let out = Vec.new<Value>()
+    let base = list_vals(mut e, id)?
+    for v in base { out.push(v.clone()) }
+    for a in args {
+        match a {
+            .Object(aid) => {
+                if e.heap[aid.raw].kind == ObjectKind.Array {
+                    let elems = e.heap[aid.raw].elements.clone()
+                    for el in elems { out.push(el.clone()) }
+                } else {
+                    out.push(Value.Object(aid))
+                }
+            },
+            _ => out.push(a.clone()),
+        }
+    }
+    array_values(mut e, out)
+}
+
+fn flatten_into(mut e: Engine, vals: Vec<Value>, depth: i64, mut out: Vec<Value>) -> () fails { Exception } {
+    for v in vals {
+        if depth > 0 {
+            match v.clone() {
+                .Object(id) => {
+                    if e.heap[id.raw].kind == ObjectKind.Array {
+                        let elems = e.heap[id.raw].elements.clone()
+                        flatten_into(mut e, elems, depth - 1, mut out)?
+                        continue
+                    }
+                },
+                _ => {},
+            }
+        }
+        out.push(v.clone())
+    }
+}
+
+fn array_flat_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let dv = arg_at(args, 0)
+    let depth: i64 = if dv is .Undefined { 1 } else { arg_int(mut e, args, 0)? }
+    let vals = list_vals(mut e, id)?
+    let out = Vec.new<Value>()
+    flatten_into(mut e, vals, depth, mut out)?
+    array_values(mut e, out)
+}
+
+fn array_fill_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let len = list_len(mut e, id)?
+    let val = arg_at(args, 0)
+    let sv = arg_at(args, 1)
+    let start: u64 = if sv is .Undefined { 0 } else { clamp_index(arg_int(mut e, args.clone(), 1)?, len) }
+    let ev = arg_at(args, 2)
+    let end: u64 = if ev is .Undefined { len } else { clamp_index(arg_int(mut e, args.clone(), 2)?, len) }
+    let i = start
+    while i < end {
+        list_set(mut e, id, i, val.clone())?
+        i += 1
+    }
+    Value.Object(id)
+}
+
+fn array_at_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let len = list_len(mut e, id)?
+    let mut_i = arg_int(mut e, args, 0)?
+    if mut_i < 0 { mut_i = len.to_i64() + mut_i }
+    if mut_i < 0 || mut_i >= len.to_i64() { return Value.Undefined }
+    list_get(mut e, id, mut_i.to_u64())?
+}

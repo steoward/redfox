@@ -1,5 +1,6 @@
 namespace js
 
+/// Public error type returned by `Engine.run` / `run_source`.
 @derive(Eq, Show)
 pub enum Error {
     Syntax { message: str, at: u64 },
@@ -14,6 +15,8 @@ pub enum TokenKind {
     Ident,
     Keyword,
     Punct,
+    Template,
+    Regex,
     Eof,
 }
 
@@ -23,21 +26,24 @@ pub struct Token {
     pub text: str,
     pub number: f64,
     pub pos: u64,
+    pub newline_before: bool,
+    pub aux: str,
 }
 
-@derive(Eq, Show)
-pub enum Value {
-    Undefined,
-    Null,
-    Bool(bool),
-    Number(f64),
-    Str(str),
-}
-
-fn format_number(n: f64) -> str {
+/// Formats a number using ECMAScript-style rules for the common cases.
+pub fn format_number(n: f64) -> str {
     if n.is_nan() { return "NaN" }
-    let i = n.to_i64()
-    if i.to_f64() == n { std.text.show(i) } else { std.text.show(n) }
+    if n == 0.0 { return "0" }
+    if n.is_infinite() {
+        if n < 0.0 { return "-Infinity" }
+        return "Infinity"
+    }
+    let t = if n < 0.0 { -n } else { n }
+    if t < 9.0e18 {
+        let i = n.to_i64()
+        if i.to_f64() == n { return std.text.show(i) }
+    }
+    std.text.show(n)
 }
 
 pub fn Value.display(v: Value) -> str {
@@ -47,6 +53,7 @@ pub fn Value.display(v: Value) -> str {
         .Bool(b) => if b { "true" } else { "false" },
         .Number(n) => format_number(n),
         .Str(s) => s.clone(),
+        .Object(_) => "[object Object]",
     }
 }
 
@@ -54,551 +61,147 @@ pub fn Value.is_truthy(v: Value) -> bool {
     match v {
         .Undefined | .Null => false,
         .Bool(b) => b,
-        .Number(n) => n != 0.0,
+        .Number(n) => n != 0.0 && !n.is_nan(),
         .Str(s) => !s.is_empty(),
+        .Object(_) => true,
     }
 }
 
-fn to_number(v: Value) -> f64 {
-    match v {
-        .Number(n) => n,
-        .Bool(b) => if b { 1.0 } else { 0.0 },
-        .Null => 0.0,
-        .Undefined => 0.0,
-        .Str(s) => std.num.parse_f64(s.trim()) ?? 0.0,
-    }
-}
-
-fn values_equal(a: Value, b: Value) -> bool {
-    match (a, b) {
-        (.Undefined, .Undefined) => true,
-        (.Null, .Null) => true,
-        (.Bool(x), .Bool(y)) => x == y,
-        (.Number(x), .Number(y)) => x == y,
-        (.Str(x), .Str(y)) => x == y,
-        _ => false,
-    }
-}
-
-fn compare_values(a: Value, b: Value) -> i64 {
-    match (a, b) {
-        (.Str(x), .Str(y)) => {
-            if x < y { -1 } else if x > y { 1 } else { 0 }
-        },
-        _ => {
-            let x = to_number(a)
-            let y = to_number(b)
-            if x < y { -1 } else if x > y { 1 } else { 0 }
-        },
-    }
-}
-
-fn is_keyword(s: str) -> bool {
-    match s {
-        "let" | "const" | "var" | "if" | "else" | "while" | "function" | "return" | "true" | "false" | "null" | "undefined" => true,
-        _ => false,
-    }
-}
-
-fn is_ident_start(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
-}
-
-fn is_ident_part(b: u8) -> bool {
-    is_ident_start(b) || (b >= '0' && b <= '9')
-}
-
-fn is_digit(b: u8) -> bool {
-    b >= '0' && b <= '9'
-}
-
-/// Tokenizes JavaScript source into a flat token vector ending with Eof.
-pub fn tokenize(src: str) -> Vec<Token> fails { Error } {
-    let out = Vec.new<Token>()
-    let n = src.len()
-    let i: u64 = 0
-    while i < n {
-        let b = src.byte(i)
-        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
-            i += 1
-        } else if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
-            let nl = src.find_from("\n", i + 2) ?? u64.MAX
-            i = if nl == u64.MAX { n } else { nl + 1 }
-        } else if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
-            let end = src.find_from("*/", i + 2) ?? u64.MAX
-            if end == u64.MAX { fail .Syntax { message: "unterminated comment", at: i } }
-            i = end + 2
-        } else if is_digit(b) {
-            let start = i
-            while i < n && is_digit(src.byte(i)) { i += 1 }
-            if i + 1 < n && src.byte(i) == '.' && is_digit(src.byte(i + 1)) {
-                i += 1
-                while i < n && is_digit(src.byte(i)) { i += 1 }
-            }
-            let text = src[start..i].clone()
-            let value = std.num.parse_f64(text) ?? -1.0
-            out.push(Token { kind: TokenKind.Number, text, number: value, pos: start })
-        } else if b == '"' || b == '\'' {
-            let quote = b
-            let start = i
-            i += 1
-            let buf = std.bytes.Bytes.new()
-            let closed = false
-            while i < n {
-                let c = src.byte(i)
-                if c == quote {
-                    closed = true
-                    i += 1
-                    break
-                }
-                if c == '\\' {
-                    i += 1
-                    if i >= n { fail .Syntax { message: "unterminated escape", at: start } }
-                    let esc = src.byte(i)
-                    if esc == 'n' { buf.push_byte(10) }
-                    else if esc == 't' { buf.push_byte(9) }
-                    else if esc == 'r' { buf.push_byte(13) }
-                    else { buf.push_byte(esc) }
-                    i += 1
-                } else {
-                    buf.push_byte(c)
-                    i += 1
-                }
-            }
-            if !closed { fail .Syntax { message: "unterminated string", at: start } }
-            let text = buf.to_str() ?? ""
-            out.push(Token { kind: TokenKind.String, text, number: 0.0, pos: start })
-        } else if is_ident_start(b) {
-            let start = i
-            while i < n && is_ident_part(src.byte(i)) { i += 1 }
-            let text = src[start..i].clone()
-            let kind = if is_keyword(text) { TokenKind.Keyword } else { TokenKind.Ident }
-            out.push(Token { kind, text, number: 0.0, pos: start })
-        } else {
-            let start = i
-            let two = if i + 1 < n { src[i..i + 2].clone() } else { "" }
-            let matched = match two {
-                "==" | "!=" | "<=" | ">=" | "&&" | "||" | "+=" | "-=" | "*=" | "/=" | "++" | "--" => true,
-                _ => false,
-            }
-            if matched {
-                out.push(Token { kind: TokenKind.Punct, text: two, number: 0.0, pos: start })
-                i += 2
-            } else {
-                let one = src[i..i + 1].clone()
-                let ok = match one {
-                    "+" | "-" | "*" | "/" | "%" | "(" | ")" | "{" | "}" | "[" | "]" | ";" | "," | "=" | "<" | ">" | "!" | "." | ":" => true,
-                    _ => false,
-                }
-                if !ok { fail .Syntax { message: "unexpected character '$one'", at: start } }
-                out.push(Token { kind: TokenKind.Punct, text: one, number: 0.0, pos: start })
-                i += 1
-            }
-        }
-    }
-    out.push(Token { kind: TokenKind.Eof, text: "", number: 0.0, pos: n })
-    out
-}
-
-@derive(Eq, Show)
-pub enum ExprKind {
-    Number { value: f64 },
-    Str { value: str },
-    Bool { value: bool },
-    Null,
-    Undefined,
-    Ident { name: str },
-    Unary { op: str, operand: u64 },
-    Binary { op: str, left: u64, right: u64 },
-    Assign { name: str, value: u64 },
-    Call { name: str, args: Vec<u64> },
-    Member { object: u64, property: str },
-}
-
-@derive(Eq, Show)
-pub enum StmtKind {
-    Let { name: str, init: u64 },
-    Expr { expr: u64 },
-    If { cond: u64, then_body: Vec<u64>, else_body: Vec<u64> },
-    While { cond: u64, body: Vec<u64> },
-    Function { name: str, params: Vec<str>, body: Vec<u64> },
-    Return { value: u64 },
-    Block { body: Vec<u64> },
-}
-
-@derive(Eq, Show)
-pub struct Program {
-    pub exprs: Vec<ExprKind>,
-    pub stmts: Vec<StmtKind>,
-    pub body: Vec<u64>,
-}
-
-struct Parser {
-    tokens: Vec<Token>,
-    pos: u64,
-    exprs: Vec<ExprKind>,
-    stmts: Vec<StmtKind>,
-}
-
-fn peek(p: Parser) -> Token {
-    p.tokens[p.pos].clone()
-}
-
-fn check(p: Parser, text: str) -> bool {
-    p.tokens[p.pos].text == text
-}
-
-fn check_kind(p: Parser, kind: TokenKind) -> bool {
-    p.tokens[p.pos].kind == kind
-}
-
-fn advance(mut p: Parser) -> Token {
-    let t = p.tokens[p.pos].clone()
-    if p.pos + 1 < p.tokens.len() { p.pos += 1 }
-    t
-}
-
-fn eat(mut p: Parser, text: str) -> bool {
-    if check(p, text) {
-        let _t = advance(mut p)
-        true
-    } else {
-        false
-    }
-}
-
-fn expect(mut p: Parser, text: str) -> () fails { Error } {
-    if !eat(mut p, text) {
-        let t = p.tokens[p.pos]
-        fail .Syntax { message: "expected '$text'", at: t.pos }
-    }
-}
-
-fn push_expr(mut p: Parser, kind: ExprKind) -> u64 {
-    let id = p.exprs.len()
-    p.exprs.push(kind.clone())
-    id
-}
-
-fn push_stmt(mut p: Parser, kind: StmtKind) -> u64 {
-    let id = p.stmts.len()
-    p.stmts.push(kind.clone())
-    id
-}
-
-fn parse_program(src: str) -> Program fails { Error } {
-    let tokens = tokenize(src)?
-    let p = Parser { tokens, pos: 0, exprs: [], stmts: [] }
-    let body = Vec.new<u64>()
-    while !check_kind(p, TokenKind.Eof) {
-        if !eat(mut p, ";") {
-            let sid = parse_statement(mut p)?
-            body.push(sid)
-        }
-    }
-    Program { exprs: p.exprs, stmts: p.stmts, body }
-}
-
-fn parse_block(mut p: Parser) -> Vec<u64> fails { Error } {
-    expect(mut p, "{")?
-    let body = Vec.new<u64>()
-    while !check(p, "}") && !check_kind(p, TokenKind.Eof) {
-        if !eat(mut p, ";") {
-            let sid = parse_statement(mut p)?
-            body.push(sid)
-        }
-    }
-    expect(mut p, "}")?
-    body
-}
-
-fn parse_statement(mut p: Parser) -> u64 fails { Error } {
-    let t = peek(p)
-    if t.kind == TokenKind.Keyword {
-        if t.text == "let" || t.text == "const" || t.text == "var" {
-            let _kw = advance(mut p)
-            let name_tok = advance(mut p)
-            if name_tok.kind != TokenKind.Ident { fail .Syntax { message: "expected variable name", at: name_tok.pos } }
-            let init: u64 = if eat(mut p, "=") { parse_expr(mut p)? } else { push_expr(mut p, ExprKind.Undefined) }
-            let _semi = eat(mut p, ";")
-            return push_stmt(mut p, StmtKind.Let { name: name_tok.text, init })
-        }
-        if t.text == "if" {
-            let _kw = advance(mut p)
-            expect(mut p, "(")?
-            let cond = parse_expr(mut p)?
-            expect(mut p, ")")?
-            let then_body = if check(p, "{") { parse_block(mut p)? } else { let one = Vec.new<u64>(); one.push(parse_statement(mut p)?); one }
-            let else_body = Vec.new<u64>()
-            if eat(mut p, "else") {
-                if check(p, "{") {
-                    else_body = parse_block(mut p)?
-                } else {
-                    else_body.push(parse_statement(mut p)?)
-                }
-            }
-            return push_stmt(mut p, StmtKind.If { cond, then_body, else_body })
-        }
-        if t.text == "while" {
-            let _kw = advance(mut p)
-            expect(mut p, "(")?
-            let cond = parse_expr(mut p)?
-            expect(mut p, ")")?
-            let body = if check(p, "{") { parse_block(mut p)? } else { let one = Vec.new<u64>(); one.push(parse_statement(mut p)?); one }
-            return push_stmt(mut p, StmtKind.While { cond, body })
-        }
-        if t.text == "function" {
-            let _kw = advance(mut p)
-            let name_tok = advance(mut p)
-            if name_tok.kind != TokenKind.Ident { fail .Syntax { message: "expected function name", at: name_tok.pos } }
-            expect(mut p, "(")?
-            let params = Vec.new<str>()
-            if !check(p, ")") {
-                let more = true
-                while more {
-                    let pt = advance(mut p)
-                    if pt.kind != TokenKind.Ident { fail .Syntax { message: "expected parameter", at: pt.pos } }
-                    params.push(pt.text.clone())
-                    more = eat(mut p, ",")
-                }
-            }
-            expect(mut p, ")")?
-            let body = parse_block(mut p)?
-            return push_stmt(mut p, StmtKind.Function { name: name_tok.text, params, body })
-        }
-        if t.text == "return" {
-            let _kw = advance(mut p)
-            let value = if check(p, ";") || check(p, "}") || check_kind(p, TokenKind.Eof) {
-                push_expr(mut p, ExprKind.Undefined)
-            } else {
-                parse_expr(mut p)?
-            }
-            let _semi = eat(mut p, ";")
-            return push_stmt(mut p, StmtKind.Return { value })
-        }
-    }
-    if check(p, "{") {
-        let body = parse_block(mut p)?
-        return push_stmt(mut p, StmtKind.Block { body })
-    }
-    let expr = parse_expr(mut p)?
-    let _semi = eat(mut p, ";")
-    push_stmt(mut p, StmtKind.Expr { expr })
-}
-
-fn parse_expr(mut p: Parser) -> u64 fails { Error } {
-    parse_assignment(mut p)?
-}
-
-fn parse_assignment(mut p: Parser) -> u64 fails { Error } {
-    let left = parse_or(mut p)?
-    if eat(mut p, "=") {
-        let name = match p.exprs[left] {
-            ExprKind.Ident { name } => name.clone(),
-            _ => fail .Syntax { message: "invalid assignment target", at: 0 },
-        }
-        let value = parse_assignment(mut p)?
-        return push_expr(mut p, ExprKind.Assign { name, value })
-    }
-    left
-}
-
-fn parse_or(mut p: Parser) -> u64 fails { Error } {
-    let left = parse_and(mut p)?
-    while check(p, "||") {
-        let op = advance(mut p).text
-        let right = parse_and(mut p)?
-        left = push_expr(mut p, ExprKind.Binary { op, left, right })
-    }
-    left
-}
-
-fn parse_and(mut p: Parser) -> u64 fails { Error } {
-    let left = parse_equality(mut p)?
-    while check(p, "&&") {
-        let op = advance(mut p).text
-        let right = parse_equality(mut p)?
-        left = push_expr(mut p, ExprKind.Binary { op, left, right })
-    }
-    left
-}
-
-fn parse_equality(mut p: Parser) -> u64 fails { Error } {
-    let left = parse_comparison(mut p)?
-    while check(p, "==") || check(p, "!=") {
-        let op = advance(mut p).text
-        let right = parse_comparison(mut p)?
-        left = push_expr(mut p, ExprKind.Binary { op, left, right })
-    }
-    left
-}
-
-fn parse_comparison(mut p: Parser) -> u64 fails { Error } {
-    let left = parse_add(mut p)?
-    while check(p, "<") || check(p, "<=") || check(p, ">") || check(p, ">=") {
-        let op = advance(mut p).text
-        let right = parse_add(mut p)?
-        left = push_expr(mut p, ExprKind.Binary { op, left, right })
-    }
-    left
-}
-
-fn parse_add(mut p: Parser) -> u64 fails { Error } {
-    let left = parse_mul(mut p)?
-    while check(p, "+") || check(p, "-") {
-        let op = advance(mut p).text
-        let right = parse_mul(mut p)?
-        left = push_expr(mut p, ExprKind.Binary { op, left, right })
-    }
-    left
-}
-
-fn parse_mul(mut p: Parser) -> u64 fails { Error } {
-    let left = parse_unary(mut p)?
-    while check(p, "*") || check(p, "/") || check(p, "%") {
-        let op = advance(mut p).text
-        let right = parse_unary(mut p)?
-        left = push_expr(mut p, ExprKind.Binary { op, left, right })
-    }
-    left
-}
-
-fn parse_unary(mut p: Parser) -> u64 fails { Error } {
-    if check(p, "-") || check(p, "!") || check(p, "+") {
-        let op = advance(mut p).text
-        let operand = parse_unary(mut p)?
-        return push_expr(mut p, ExprKind.Unary { op, operand })
-    }
-    parse_postfix(mut p)?
-}
-
-fn parse_args(mut p: Parser) -> Vec<u64> fails { Error } {
-    expect(mut p, "(")?
-    let args = Vec.new<u64>()
-    if !check(p, ")") {
-        let more = true
-        while more {
-            args.push(parse_expr(mut p)?)
-            more = eat(mut p, ",")
-        }
-    }
-    expect(mut p, ")")?
-    args
-}
-
-fn member_call_name(callee: ExprKind, prop: str) -> Option<str> {
-    match callee {
-        ExprKind.Ident { name } => {
-            if name == "console" && prop == "log" { .Some("console.log") } else { .None }
-        },
-        _ => .None,
-    }
-}
-
-fn parse_postfix(mut p: Parser) -> u64 fails { Error } {
-    let base = parse_primary(mut p)?
-    let more = true
-    while more {
-        if eat(mut p, ".") {
-            let prop_tok = advance(mut p)
-            if prop_tok.kind != TokenKind.Ident { fail .Syntax { message: "expected property name", at: prop_tok.pos } }
-            let prop = prop_tok.text
-            if check(p, "(") {
-                let callee = p.exprs[base].clone()
-                let cname = member_call_name(callee, prop)
-                if cname is .None { fail .Unsupported { what: "method call" } }
-                let args = parse_args(mut p)?
-                base = push_expr(mut p, ExprKind.Call { name: cname ?? "", args })
-            } else {
-                base = push_expr(mut p, ExprKind.Member { object: base, property: prop })
-            }
-        } else if check(p, "(") {
-            let callee = p.exprs[base].clone()
-            let cname = match callee {
-                ExprKind.Ident { name } => name.clone(),
-                _ => fail .Unsupported { what: "calling a non-identifier" },
-            }
-            let args = parse_args(mut p)?
-            base = push_expr(mut p, ExprKind.Call { name: cname, args })
-        } else {
-            more = false
-        }
-    }
-    base
-}
-
-fn parse_primary(mut p: Parser) -> u64 fails { Error } {
-    let t = advance(mut p)
-    if t.kind == TokenKind.Number { return push_expr(mut p, ExprKind.Number { value: t.number }) }
-    if t.kind == TokenKind.String { return push_expr(mut p, ExprKind.Str { value: t.text }) }
-    if t.kind == TokenKind.Ident { return push_expr(mut p, ExprKind.Ident { name: t.text }) }
-    if t.kind == TokenKind.Keyword {
-        if t.text == "true" { return push_expr(mut p, ExprKind.Bool { value: true }) }
-        if t.text == "false" { return push_expr(mut p, ExprKind.Bool { value: false }) }
-        if t.text == "null" { return push_expr(mut p, ExprKind.Null) }
-        if t.text == "undefined" { return push_expr(mut p, ExprKind.Undefined) }
-    }
-    if t.text == "(" {
-        let inner = parse_expr(mut p)?
-        expect(mut p, ")")?
-        return inner
-    }
-    fail .Syntax { message: "unexpected token '${t.text}'", at: t.pos }
-}
-
-@derive(Eq, Show)
-pub enum Flow {
-    Normal,
-    Returned { value: Value },
-}
-
-/// Tree-walking JavaScript engine. Skeleton coverage: let/const/var, functions and
-/// recursion, if/else, while, return, console.log, arithmetic/comparison/logical
-/// operators, string concatenation, `length`. The bytecode VM, GC and full builtin
-/// set are the js seam worker's milestone.
-@derive(Eq, Show)
+/// Full JavaScript engine state: heap, environment arena, intrinsics, job queue.
 pub struct Engine {
     pub scopes: Vec<Map<str, Value>>,
     pub output: Vec<str>,
     pub functions: Map<str, u64>,
     pub program: Program,
     pub last_value: Value,
+    pub programs: Vec<Program>,
+    pub heap: Vec<JsObject>,
+    pub free_ids: Vec<u64>,
+    pub envs: Vec<Env>,
+    pub free_envs: Vec<u64>,
+    pub global_obj: ObjectId,
+    pub global_env: u64,
+    pub intrinsics: Map<str, ObjectId>,
+    pub jobs: Vec<Job>,
+    pub roots: Vec<Value>,
+    pub pending_exception: Option<Value>,
+    pub call_depth: u64,
+    pub max_call_depth: u64,
+    pub allocations: u64,
+    pub gc_threshold: u64,
+    pub gc_runs: u64,
+    pub gc_collected: u64,
+    pub rng_state: u64,
+    pub filename: str,
+    pub generator_stack: Vec<Vec<Value>>,
+    pub timer_now: f64,
 }
 
 pub fn Engine.new() -> Engine {
-    let scopes = Vec.new<Map<str, Value>>()
-    scopes.push(Map.new<str, Value>())
-    Engine {
-        scopes,
+    let zero_id = ObjectId { raw: 0 }
+    let e = Engine {
+        scopes: [],
         output: [],
         functions: Map.new<str, u64>(),
-        program: Program { exprs: [], stmts: [], body: [] },
+        program: Program { exprs: [], stmts: [], body: [], funcs: [], classes: [] },
         last_value: Value.Undefined,
+        programs: [],
+        heap: [],
+        free_ids: [],
+        envs: [],
+        free_envs: [],
+        global_obj: zero_id,
+        global_env: 0,
+        intrinsics: Map.new<str, ObjectId>(),
+        jobs: [],
+        roots: [],
+        pending_exception: .None,
+        call_depth: 0,
+        max_call_depth: 2000,
+        allocations: 0,
+        gc_threshold: 4096,
+        gc_runs: 0,
+        gc_collected: 0,
+        rng_state: 0x2545F4914F6CDD1D,
+        filename: "<script>",
+        generator_stack: [],
+        timer_now: 0.0,
+    }
+    setup_builtins(e)
+}
+
+/// Evaluates source in the engine and returns the completion value.
+pub fn Engine.run(mut e: Engine, src: str) -> Value fails { Error } {
+    let program = parse_program(src)?
+    let pid = e.programs.len()
+    e.program = program.clone()
+    e.programs.push(program)
+    let res: Result<Value, Exception> = try { run_program(mut e, pid)? }
+    match res {
+        .Ok(v) => {
+            e.last_value = v.clone()
+            let _jobs = run_jobs(mut e)
+            e.last_value = v.clone()
+            maybe_gc(mut e)
+            v
+        },
+        .Err(ex) => {
+            let msg = exception_message(mut e, exception_value(ex))
+            fail .Runtime { message: msg }
+        },
     }
 }
 
-pub fn Engine.run(mut e: Engine, src: str) -> Value fails { Error } {
-    let program = parse_program(src)?
-    e.program = program
-    e.functions = Map.new<str, u64>()
-    let top = e.program.body.clone()
-    for id in top {
-        let node = e.program.stmts[id].clone()
-        match node {
-            StmtKind.Function { name, .. } => { e.functions.insert(name, id) },
-            _ => {},
-        }
-    }
-    let flow = eval_stmts(mut e, e.program.body.view_of())?
-    match flow {
-        .Returned { value } => { e.last_value = value },
-        .Normal => {},
-    }
-    e.last_value.clone()
+/// Evaluates source with a filename recorded for diagnostics.
+pub fn Engine.evaluate(mut e: Engine, source: str, filename: str) -> Value fails { Error } {
+    e.filename = filename.clone()
+    e.run(source)?
 }
 
 pub fn Engine.output_text(e: Engine) -> str {
     std.text.join(e.output, "\n")
+}
+
+/// Number of live objects in the heap.
+pub fn Engine.live_count(e: Engine) -> u64 {
+    let n: u64 = 0
+    for slot in e.heap {
+        if slot.alive { n += 1 }
+    }
+    n
+}
+
+/// Runs queued microtasks (promise reactions, queueMicrotask callbacks).
+pub fn Engine.run_jobs(mut e: Engine) -> u64 {
+    let count: u64 = 0
+    while e.jobs.len() > 0 && count < 100000 {
+        let job = e.jobs.remove(0) ?? Job {
+            is_reaction: false,
+            callback: Value.Undefined,
+            this_val: Value.Undefined,
+            args: [],
+            on_fulfilled: Value.Undefined,
+            on_rejected: Value.Undefined,
+            result_promise: ObjectId { raw: 0 },
+            value: Value.Undefined,
+            rejected: false,
+        }
+        count += 1
+        let res: Result<Value, Exception> = try { execute_job(mut e, job)? }
+        match res {
+            .Ok(_) => {},
+            .Err(ex) => { e.pending_exception = .Some(exception_value(ex)) },
+        }
+        if count % 256 == 0 {
+            gc_collect(mut e)
+        }
+    }
+    count
+}
+
+/// Runs a mark-sweep garbage collection cycle and returns freed objects.
+pub fn Engine.collect_garbage(mut e: Engine) -> u64 {
+    gc_collect(mut e)
 }
 
 pub fn run_source(src: str) -> (Vec<str>, Value) fails { Error } {
@@ -607,189 +210,76 @@ pub fn run_source(src: str) -> (Vec<str>, Value) fails { Error } {
     (e.output.clone(), value)
 }
 
-fn lookup_var(e: Engine, name: str) -> Value fails { Error } {
-    let n = e.scopes.len()
-    let i: u64 = 0
-    while i < n {
-        let idx = n - 1 - i
-        let found = e.scopes[idx].lookup(name)
-        if found is .Some(v) { return v }
-        i += 1
-    }
-    fail .Runtime { message: "undefined variable '$name'" }
+/// Free-function host API (Engine-based).
+pub fn evaluate(mut e: Engine, source: str, filename: str) -> Value fails { Error } {
+    e.evaluate(source, filename)?
 }
 
-fn set_var(mut e: Engine, name: str, value: Value) {
-    let n = e.scopes.len()
-    let i: u64 = 0
-    while i < n {
-        let idx = n - 1 - i
-        if e.scopes[idx].contains(name) {
-            let v = value.clone()
-            e.scopes[idx].insert(name.clone(), move v)
-            return
-        }
-        i += 1
-    }
-    if n > 0 {
-        let v = value.clone()
-        e.scopes[n - 1].insert(name.clone(), move v)
-    }
+pub fn define_global(mut e: Engine, name: str, value: Value) {
+    set_prop_simple(mut e, e.global_obj, name, value)
 }
 
-fn eval_stmts(mut e: Engine, body: [u64]) -> Flow fails { Error } {
-    for id in body {
-        let flow = eval_stmt(mut e, id)?
-        if flow is .Returned(_) { return flow }
-    }
-    Flow.Normal
+pub fn make_host_object(mut e: Engine, host: HostObject) -> Value {
+    let proto = intrinsic(e, "Object.prototype")
+    let id = alloc_object(mut e, ObjectKind.Host, .Some(proto))
+    e.heap[id.raw].host = .Some(host.clone())
+    Value.Object(id)
 }
 
-fn eval_stmt(mut e: Engine, id: u64) -> Flow fails { Error } {
-    let node = e.program.stmts[id].clone()
-    match node {
-        StmtKind.Let { name, init } => {
-            let v = eval_expr(mut e, init)?
-            e.last_value = v.clone()
-            set_var(mut e, name, v)
-            Flow.Normal
-        },
-        StmtKind.Expr { expr } => {
-            let v = eval_expr(mut e, expr)?
-            e.last_value = v
-            Flow.Normal
-        },
-        StmtKind.If { cond, then_body, else_body } => {
-            let c = eval_expr(mut e, cond)?
-            if c.is_truthy() {
-                return eval_stmts(mut e, then_body.view_of())?
-            } else {
-                return eval_stmts(mut e, else_body.view_of())?
-            }
-        },
-        StmtKind.While { cond, body } => {
-            let guard: u64 = 0
-            while guard < 100000 {
-                let c = eval_expr(mut e, cond)?
-                if !c.is_truthy() { break }
-                let flow = eval_stmts(mut e, body.view_of())?
-                if flow is .Returned(_) { return flow }
-                guard += 1
-            }
-            Flow.Normal
-        },
-        StmtKind.Function { .. } => Flow.Normal,
-        StmtKind.Return { value } => {
-            let v = eval_expr(mut e, value)?
-            Flow.Returned { value: v }
-        },
-        StmtKind.Block { body } => eval_stmts(mut e, body.view_of())?,
-    }
+pub fn make_native_function(mut e: Engine, name: str, length: u64, callback: fn(mut Engine, Value, Vec<Value>) -> Result<Value, Error>) -> Value {
+    let proto = intrinsic(e, "Function.prototype")
+    let id = alloc_object(mut e, ObjectKind.Native, .Some(proto))
+    let nf = NativeFunction { name: name.clone(), length, callback }
+    e.heap[id.raw].native = .Some(nf)
+    let name_val = Value.Str(name.clone())
+    set_own_prop(mut e, id, "name", name_val, false, false, true)
+    set_own_prop(mut e, id, "length", Value.Number(length.to_f64()), false, false, true)
+    Value.Object(id)
 }
 
-fn call_function(mut e: Engine, name: str, args: Vec<Value>) -> Value fails { Error } {
-    let fid = e.functions.lookup(name) ?? u64.MAX
-    if fid == u64.MAX { fail .Runtime { message: "undefined function '$name'" } }
-    let node = e.program.stmts[fid].clone()
-    match node {
-        StmtKind.Function { params, body, .. } => {
-            let scope = Map.new<str, Value>()
-            for i in 0..params.len() {
-                let v = if i < args.len() { args[i].clone() } else { Value.Undefined }
-                scope.insert(params[i].clone(), move v)
-            }
-            e.scopes.push(scope)
-            let flow = eval_stmts(mut e, body.view_of())?
-            let _popped = e.scopes.pop() ?? Map.new<str, Value>()
-            match flow {
-                .Returned { value } => value,
-                .Normal => Value.Undefined,
-            }
-        },
-        _ => fail .Runtime { message: "'$name' is not a function" },
-    }
+pub fn run_jobs(mut e: Engine) -> u64 {
+    e.run_jobs()
 }
 
-fn eval_expr(mut e: Engine, id: u64) -> Value fails { Error } {
-    let node = e.program.exprs[id].clone()
-    match node {
-        ExprKind.Number { value } => Value.Number(value),
-        ExprKind.Str { value } => Value.Str(value),
-        ExprKind.Bool { value } => Value.Bool(value),
-        ExprKind.Null => Value.Null,
-        ExprKind.Undefined => Value.Undefined,
-        ExprKind.Ident { name } => lookup_var(e, name)?,
-        ExprKind.Unary { op, operand } => {
-            let v = eval_expr(mut e, operand)?
-            if op == "-" { Value.Number(-to_number(v)) }
-            else if op == "!" { Value.Bool(!v.is_truthy()) }
-            else { Value.Number(to_number(v)) }
-        },
-        ExprKind.Binary { op, left, right } => {
-            if op == "&&" {
-                let l = eval_expr(mut e, left)?
-                if !l.is_truthy() { return l }
-                return eval_expr(mut e, right)?
-            }
-            if op == "||" {
-                let l = eval_expr(mut e, left)?
-                if l.is_truthy() { return l }
-                return eval_expr(mut e, right)?
-            }
-            let l = eval_expr(mut e, left)?
-            let r = eval_expr(mut e, right)?
-            if op == "+" {
-                let l_str = match l { .Str(_) => true, _ => false }
-                let r_str = match r { .Str(_) => true, _ => false }
-                if l_str || r_str {
-                    return Value.Str("${l.display()}${r.display()}")
-                }
-                return Value.Number(to_number(l) + to_number(r))
-            }
-            if op == "-" { return Value.Number(to_number(l) - to_number(r)) }
-            if op == "*" { return Value.Number(to_number(l) * to_number(r)) }
-            if op == "/" { return Value.Number(to_number(l) / to_number(r)) }
-            if op == "%" { return Value.Number(to_number(l) % to_number(r)) }
-            if op == "==" { return Value.Bool(values_equal(l, r)) }
-            if op == "!=" { return Value.Bool(!values_equal(l, r)) }
-            let cmp = compare_values(l, r)
-            if op == "<" { return Value.Bool(cmp < 0) }
-            if op == "<=" { return Value.Bool(cmp <= 0) }
-            if op == ">" { return Value.Bool(cmp > 0) }
-            if op == ">=" { return Value.Bool(cmp >= 0) }
-            fail .Unsupported { what: "operator $op" }
-        },
-        ExprKind.Assign { name, value } => {
-            let v = eval_expr(mut e, value)?
-            set_var(mut e, name, v.clone())
-            v
-        },
-        ExprKind.Member { object, property } => {
-            let obj = eval_expr(mut e, object)?
-            if property == "length" {
-                match obj {
-                    .Str(s) => return Value.Number(unicode.utf16_len(s).to_f64()),
-                    _ => fail .Runtime { message: "length of non-string" },
-                }
-            }
-            fail .Runtime { message: "unknown property '$property'" }
-        },
-        ExprKind.Call { name, args } => {
-            let vals = Vec.new<Value>()
-            for a in args {
-                let v = eval_expr(mut e, a)?
-                vals.push(v)
-            }
-            if name == "console.log" {
-                let line = std.bytes.Bytes.new()
-                for i in 0..vals.len() {
-                    if i > 0 { line.push_byte(' ') }
-                    line.push_str(vals[i].display())
-                }
-                e.output.push(line.to_str() ?? "")
-                return Value.Undefined
-            }
-            call_function(mut e, name, vals)?
-        },
-    }
+pub fn collect_garbage(mut e: Engine) -> u64 {
+    e.collect_garbage()
+}
+
+/// Realm wrapper matching the architecture-map host contract (`Realm.new()`,
+/// `evaluate(realm, ...)`, `make_host_object`, `define_global`, `run_jobs`,
+/// `collect_garbage`).
+pub struct Realm {
+    pub engine: Engine,
+}
+
+pub fn Realm.new() -> Realm {
+    Realm { engine: Engine.new() }
+}
+
+pub fn Realm.evaluate(mut r: Realm, source: str, filename: str) -> Value fails { Error } {
+    r.engine.evaluate(source, filename)?
+}
+
+pub fn Realm.run(mut r: Realm, source: str) -> Value fails { Error } {
+    r.engine.run(source)?
+}
+
+pub fn Realm.output_text(r: Realm) -> str {
+    r.engine.output_text()
+}
+
+pub fn Realm.define_global(mut r: Realm, name: str, value: Value) {
+    define_global(mut r.engine, name, value)
+}
+
+pub fn Realm.make_host_object(mut r: Realm, host: HostObject) -> Value {
+    make_host_object(mut r.engine, host)
+}
+
+pub fn Realm.run_jobs(mut r: Realm) -> u64 {
+    r.engine.run_jobs()
+}
+
+pub fn Realm.collect_garbage(mut r: Realm) -> u64 {
+    r.engine.collect_garbage()
 }

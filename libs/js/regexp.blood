@@ -1,0 +1,520 @@
+namespace js
+
+/// Match result with byte offsets into the subject string and capture groups.
+pub struct RegexMatch {
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub groups: Vec<Option<(u64, u64)>>,
+}
+
+struct ReFlags {
+    icase: bool,
+    multiline: bool,
+    dotall: bool,
+}
+
+enum ReNode {
+    Empty,
+    Char { c: u32 },
+    Any,
+    Class { negate: bool, ranges: Vec<(u32, u32)>, shorthands: Vec<u8> },
+    AnchorStart,
+    AnchorEnd,
+    WordBoundary { negate: bool },
+    Seq { nodes: Vec<ReNode> },
+    Alt { options: Vec<ReNode> },
+    Repeat { node: Box<ReNode>, min: u64, max: u64, greedy: bool },
+    Group { index: i64, node: Box<ReNode> },
+}
+
+struct ReResult {
+    pos: u64,
+    caps: Vec<Option<(u64, u64)>>,
+}
+
+struct ReParser {
+    pat: str,
+    pos: u64,
+    ngroups: i64,
+}
+
+fn re_ascii_lower(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+}
+
+fn re_is_word(c: u32) -> bool {
+    (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c == 95u32
+}
+
+fn re_is_digit(c: u32) -> bool {
+    c >= 48u32 && c <= 57u32
+}
+
+fn re_is_space(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 12u32 || c == 11u32
+}
+
+fn re_parse_alt(mut e: Engine, mut p: ReParser) -> ReNode fails { Exception } {
+    let options = Vec.new<ReNode>()
+    options.push(re_parse_seq(mut e, mut p)?)
+    while p.pos < p.pat.len() && p.pat.byte(p.pos) == '|' {
+        p.pos += 1
+        options.push(re_parse_seq(mut e, mut p)?)
+    }
+    if options.len() == 1 { return options.remove(0) ?? ReNode.Empty }
+    ReNode.Alt { options }
+}
+
+fn re_parse_seq(mut e: Engine, mut p: ReParser) -> ReNode fails { Exception } {
+    let nodes = Vec.new<ReNode>()
+    while p.pos < p.pat.len() {
+        let b = p.pat.byte(p.pos)
+        if b == '|' || b == ')' { break }
+        let atom = re_parse_atom(mut e, mut p)?
+        let quantified = re_parse_quantifier(mut e, mut p, atom)?
+        nodes.push(quantified)
+    }
+    if nodes.len() == 0 { return ReNode.Empty }
+    if nodes.len() == 1 { return nodes.remove(0) ?? ReNode.Empty }
+    ReNode.Seq { nodes }
+}
+
+fn re_parse_quantifier(mut e: Engine, mut p: ReParser, atom: ReNode) -> ReNode fails { Exception } {
+    if p.pos >= p.pat.len() { return atom.clone() }
+    let b = p.pat.byte(p.pos)
+    let mut_min: u64 = 0
+    let mut_max: u64 = u64.MAX
+    let mut_has = false
+    if b == '*' {
+        p.pos += 1
+        mut_min = 0
+        mut_max = u64.MAX
+        mut_has = true
+    } else if b == '+' {
+        p.pos += 1
+        mut_min = 1
+        mut_max = u64.MAX
+        mut_has = true
+    } else if b == '?' {
+        p.pos += 1
+        mut_min = 0
+        mut_max = 1
+        mut_has = true
+    } else if b == '{' {
+        let save = p.pos
+        p.pos += 1
+        let mut_n1: u64 = 0
+        let mut_d1: u64 = 0
+        while p.pos < p.pat.len() && is_digit(p.pat.byte(p.pos)) {
+            mut_n1 = mut_n1 * 10 + (p.pat.byte(p.pos) - '0').to_u64()
+            mut_d1 += 1
+            p.pos += 1
+        }
+        if mut_d1 > 0 {
+            let mut_n2 = mut_n1
+            if p.pos < p.pat.len() && p.pat.byte(p.pos) == ',' {
+                p.pos += 1
+                if p.pos < p.pat.len() && p.pat.byte(p.pos) == '}' {
+                    mut_n2 = u64.MAX
+                } else {
+                    let mut_n3: u64 = 0
+                    let mut_d3: u64 = 0
+                    while p.pos < p.pat.len() && is_digit(p.pat.byte(p.pos)) {
+                        mut_n3 = mut_n3 * 10 + (p.pat.byte(p.pos) - '0').to_u64()
+                        mut_d3 += 1
+                        p.pos += 1
+                    }
+                    if mut_d3 == 0 {
+                        p.pos = save
+                        return atom.clone()
+                    }
+                    mut_n2 = mut_n3
+                }
+            }
+            if p.pos < p.pat.len() && p.pat.byte(p.pos) == '}' {
+                p.pos += 1
+                mut_min = mut_n1
+                mut_max = mut_n2
+                mut_has = true
+            } else {
+                p.pos = save
+            }
+        } else {
+            p.pos = save
+        }
+    }
+    if !mut_has { return atom.clone() }
+    let greedy = true
+    if p.pos < p.pat.len() && p.pat.byte(p.pos) == '?' {
+        p.pos += 1
+        greedy = false
+    }
+    ReNode.Repeat { node: Box.new(atom.clone()), min: mut_min, max: mut_max, greedy }
+}
+
+fn re_parse_escape_codepoint(mut e: Engine, mut p: ReParser) -> (u32, bool) fails { Exception } {
+    if p.pos >= p.pat.len() { return (92u32, false) }
+    let c = p.pat.byte(p.pos)
+    if c == 'd' { p.pos += 1; return (100u32, true) }
+    if c == 'D' { p.pos += 1; return (68u32, true) }
+    if c == 'w' { p.pos += 1; return (119u32, true) }
+    if c == 'W' { p.pos += 1; return (87u32, true) }
+    if c == 's' { p.pos += 1; return (115u32, true) }
+    if c == 'S' { p.pos += 1; return (83u32, true) }
+    if c == 'n' { p.pos += 1; return (10u32, false) }
+    if c == 'r' { p.pos += 1; return (13u32, false) }
+    if c == 't' { p.pos += 1; return (9u32, false) }
+    if c == 'f' { p.pos += 1; return (12u32, false) }
+    if c == 'v' { p.pos += 1; return (11u32, false) }
+    if c == '0' { p.pos += 1; return (0u32, false) }
+    if c == 'x' && p.pos + 2 < p.pat.len() && is_hex_digit(p.pat.byte(p.pos + 1)) && is_hex_digit(p.pat.byte(p.pos + 2)) {
+        let v = hex_val(p.pat.byte(p.pos + 1)) * 16u32 + hex_val(p.pat.byte(p.pos + 2))
+        p.pos += 3
+        return (v, false)
+    }
+    if c == 'u' && p.pos + 4 < p.pat.len() {
+        let ok = is_hex_digit(p.pat.byte(p.pos + 1)) && is_hex_digit(p.pat.byte(p.pos + 2)) && is_hex_digit(p.pat.byte(p.pos + 3)) && is_hex_digit(p.pat.byte(p.pos + 4))
+        if ok {
+            let v = hex_val(p.pat.byte(p.pos + 1)) * 4096u32 + hex_val(p.pat.byte(p.pos + 2)) * 256u32 + hex_val(p.pat.byte(p.pos + 3)) * 16u32 + hex_val(p.pat.byte(p.pos + 4))
+            p.pos += 5
+            return (v, false)
+        }
+    }
+    let d = decode_scalar(p.pat, p.pos)
+    p.pos += d.1
+    (d.0, false)
+}
+
+fn re_parse_class(mut e: Engine, mut p: ReParser) -> ReNode fails { Exception } {
+    p.pos += 1
+    let negate = false
+    if p.pos < p.pat.len() && p.pat.byte(p.pos) == '^' {
+        negate = true
+        p.pos += 1
+    }
+    let ranges = Vec.new<(u32, u32)>()
+    let shorthands = Vec.new<u8>()
+    let mut_first = true
+    while p.pos < p.pat.len() && (p.pat.byte(p.pos) != ']' || mut_first) {
+        mut_first = false
+        let mut_lo: u32 = 0
+        let mut_is_short = false
+        let mut_short_code: u8 = 0
+        if p.pat.byte(p.pos) == '\\' {
+            p.pos += 1
+            let r = re_parse_escape_codepoint(mut e, mut p)?
+            mut_lo = r.0
+            if r.1 {
+                mut_is_short = true
+                if mut_lo == 100u32 { mut_short_code = 0 }
+                else if mut_lo == 68u32 { mut_short_code = 1 }
+                else if mut_lo == 119u32 { mut_short_code = 2 }
+                else if mut_lo == 87u32 { mut_short_code = 3 }
+                else if mut_lo == 115u32 { mut_short_code = 4 }
+                else { mut_short_code = 5 }
+            }
+        } else {
+            let d = decode_scalar(p.pat, p.pos)
+            mut_lo = d.0
+            p.pos += d.1
+        }
+        if mut_is_short {
+            shorthands.push(mut_short_code)
+        } else if p.pos + 1 < p.pat.len() && p.pat.byte(p.pos) == '-' && p.pat.byte(p.pos + 1) != ']' {
+            p.pos += 1
+            let mut_hi: u32 = 0
+            if p.pat.byte(p.pos) == '\\' {
+                p.pos += 1
+                let r2 = re_parse_escape_codepoint(mut e, mut p)?
+                mut_hi = r2.0
+            } else {
+                let d2 = decode_scalar(p.pat, p.pos)
+                mut_hi = d2.0
+                p.pos += d2.1
+            }
+            ranges.push((mut_lo, mut_hi))
+        } else {
+            ranges.push((mut_lo, mut_lo))
+        }
+    }
+    if p.pos < p.pat.len() && p.pat.byte(p.pos) == ']' { p.pos += 1 }
+    ReNode.Class { negate, ranges, shorthands }
+}
+
+fn re_parse_atom(mut e: Engine, mut p: ReParser) -> ReNode fails { Exception } {
+    let b = p.pat.byte(p.pos)
+    if b == '^' {
+        p.pos += 1
+        return ReNode.AnchorStart
+    }
+    if b == '$' {
+        p.pos += 1
+        return ReNode.AnchorEnd
+    }
+    if b == '.' {
+        p.pos += 1
+        return ReNode.Any
+    }
+    if b == '[' {
+        return re_parse_class(mut e, mut p)?
+    }
+    if b == '(' {
+        p.pos += 1
+        let mut_index: i64 = -1
+        if p.pos + 1 < p.pat.len() && p.pat.byte(p.pos) == '?' && p.pat.byte(p.pos + 1) == ':' {
+            p.pos += 2
+        } else if p.pos < p.pat.len() && p.pat.byte(p.pos) == '?' {
+            p.pos += 1
+            if p.pos < p.pat.len() && p.pat.byte(p.pos) == '<' {
+                while p.pos < p.pat.len() && p.pat.byte(p.pos) != '>' { p.pos += 1 }
+                if p.pos < p.pat.len() { p.pos += 1 }
+            }
+            while p.pos < p.pat.len() && p.pat.byte(p.pos) != ':' { p.pos += 1 }
+            if p.pos < p.pat.len() { p.pos += 1 }
+        } else {
+            p.ngroups += 1
+            mut_index = p.ngroups
+        }
+        let inner = re_parse_alt(mut e, mut p)?
+        if p.pos < p.pat.len() && p.pat.byte(p.pos) == ')' { p.pos += 1 }
+        return ReNode.Group { index: mut_index, node: Box.new(inner.clone()) }
+    }
+    if b == '\\' {
+        p.pos += 1
+        if p.pos >= p.pat.len() { return ReNode.Char { c: 92u32 } }
+        let nb = p.pat.byte(p.pos)
+        if nb == 'b' || nb == 'B' {
+            p.pos += 1
+            return ReNode.WordBoundary { negate: nb == 'B' }
+        }
+        let r = re_parse_escape_codepoint(mut e, mut p)?
+        if r.1 {
+            let ranges = Vec.new<(u32, u32)>()
+            let shorthands = Vec.new<u8>()
+            if r.0 == 100u32 { shorthands.push(0) }
+            else if r.0 == 68u32 { shorthands.push(1) }
+            else if r.0 == 119u32 { shorthands.push(2) }
+            else if r.0 == 87u32 { shorthands.push(3) }
+            else if r.0 == 115u32 { shorthands.push(4) }
+            else { shorthands.push(5) }
+            return ReNode.Class { negate: false, ranges, shorthands }
+        }
+        return ReNode.Char { c: r.0 }
+    }
+    let d = decode_scalar(p.pat, p.pos)
+    p.pos += d.1
+    ReNode.Char { c: d.0 }
+}
+
+fn re_class_matches(node: ReNode, c: u32, flags: ReFlags) -> bool {
+    match node {
+        ReNode.Class { negate, ranges, shorthands } => {
+            let mut_hit = false
+            let cc = if flags.icase { re_ascii_lower(c) } else { c }
+            for r in ranges {
+                let lo = if flags.icase { re_ascii_lower(r.0) } else { r.0 }
+                let hi = if flags.icase { re_ascii_lower(r.1) } else { r.1 }
+                if cc >= lo && cc <= hi { mut_hit = true }
+            }
+            for s in shorthands {
+                if s == 0 && re_is_digit(c) { mut_hit = true }
+                if s == 1 && !re_is_digit(c) { mut_hit = true }
+                if s == 2 && re_is_word(c) { mut_hit = true }
+                if s == 3 && !re_is_word(c) { mut_hit = true }
+                if s == 4 && re_is_space(c) { mut_hit = true }
+                if s == 5 && !re_is_space(c) { mut_hit = true }
+            }
+            if negate { return !mut_hit }
+            mut_hit
+        },
+        _ => false,
+    }
+}
+
+fn re_match_node(node: ReNode, text: Vec<u32>, pos: u64, caps: Vec<Option<(u64, u64)>>, flags: ReFlags, budget: Vec<u64>) -> Vec<ReResult> {
+    let out = Vec.new<ReResult>()
+    let _b = budget[0]
+    let n = text.len()
+    match node {
+        ReNode.Empty => {
+            out.push(ReResult { pos, caps: caps.clone() })
+            out
+        },
+        ReNode.Char { c } => {
+            if pos < n {
+                let tc = text[pos]
+                let eq = if flags.icase { re_ascii_lower(tc) == re_ascii_lower(c) } else { tc == c }
+                if eq {
+                    out.push(ReResult { pos: pos + 1, caps: caps.clone() })
+                }
+            }
+            out
+        },
+        ReNode.Any => {
+            if pos < n {
+                if flags.dotall || text[pos] != 10u32 {
+                    out.push(ReResult { pos: pos + 1, caps: caps.clone() })
+                }
+            }
+            out
+        },
+        ReNode.Class { .. } => {
+            if pos < n {
+                if re_class_matches(node, text[pos], flags) {
+                    out.push(ReResult { pos: pos + 1, caps: caps.clone() })
+                }
+            }
+            out
+        },
+        ReNode.AnchorStart => {
+            if pos == 0 || (flags.multiline && pos > 0 && text[pos - 1] == 10u32) {
+                out.push(ReResult { pos, caps: caps.clone() })
+            }
+            out
+        },
+        ReNode.AnchorEnd => {
+            if pos == n || (flags.multiline && pos < n && text[pos] == 10u32) {
+                out.push(ReResult { pos, caps: caps.clone() })
+            }
+            out
+        },
+        ReNode.WordBoundary { negate } => {
+            let prev_word = pos > 0 && re_is_word(text[pos - 1])
+            let next_word = pos < n && re_is_word(text[pos])
+            let boundary = prev_word != next_word
+            if boundary != negate {
+                out.push(ReResult { pos, caps: caps.clone() })
+            }
+            out
+        },
+        ReNode.Seq { nodes } => {
+            let cur = Vec.new<ReResult>()
+            cur.push(ReResult { pos, caps: caps.clone() })
+            for nd in nodes {
+                let nxt = Vec.new<ReResult>()
+                for cr in cur {
+                    let rs = re_match_node(nd.clone(), text.clone(), cr.pos, cr.caps.clone(), flags, budget.clone())
+                    for r in rs {
+                        if nxt.len() < 64 { nxt.push(r.clone()) }
+                    }
+                }
+                cur = nxt
+                if cur.len() == 0 { break }
+            }
+            cur
+        },
+        ReNode.Alt { options } => {
+            for opt in options {
+                let rs = re_match_node(opt, text.clone(), pos, caps.clone(), flags, budget.clone())
+                for r in rs {
+                    if out.len() < 64 { out.push(r.clone()) }
+                }
+            }
+            out
+        },
+        ReNode.Group { index, node } => {
+            let inner = node.get()
+            let rs = re_match_node(inner, text.clone(), pos, caps.clone(), flags, budget.clone())
+            for r in rs {
+                let mut_caps = r.caps.clone()
+                if index > 0 {
+                    let idx = index.to_u64()
+                    while mut_caps.len() <= idx { mut_caps.push(.None) }
+                    mut_caps[idx] = .Some((pos, r.pos))
+                }
+                out.push(ReResult { pos: r.pos, caps: mut_caps })
+            }
+            out
+        },
+        ReNode.Repeat { node, min, max, greedy } => {
+            let inner_node = node.get()
+            let results = re_repeat(inner_node, min, max, greedy, text.clone(), pos, caps.clone(), flags, budget.clone(), 0)
+            for r in results {
+                if out.len() < 64 { out.push(r.clone()) }
+            }
+            out
+        },
+    }
+}
+
+fn re_repeat(node: ReNode, min: u64, max: u64, greedy: bool, text: Vec<u32>, pos: u64, caps: Vec<Option<(u64, u64)>>, flags: ReFlags, budget: Vec<u64>, count: u64) -> Vec<ReResult> {
+    let out = Vec.new<ReResult>()
+    if budget[0] == 0 || count > 1000 { return out }
+    let mut_more = Vec.new<ReResult>()
+    if count < max {
+        let rs = re_match_node(node.clone(), text.clone(), pos, caps.clone(), flags, budget.clone())
+        for r in rs {
+            if r.pos == pos && count >= min { continue }
+            let sub = re_repeat(node.clone(), min, max, greedy, text.clone(), r.pos, r.caps.clone(), flags, budget.clone(), count + 1)
+            for s in sub {
+                if mut_more.len() < 64 { mut_more.push(s.clone()) }
+            }
+        }
+    }
+    if greedy {
+        for m in mut_more { out.push(m.clone()) }
+        if count >= min { out.push(ReResult { pos, caps: caps.clone() }) }
+    } else {
+        if count >= min { out.push(ReResult { pos, caps: caps.clone() }) }
+        for m in mut_more { out.push(m.clone()) }
+    }
+    out
+}
+
+fn re_scalarize(s: str) -> (Vec<u32>, Vec<u64>) {
+    let chars = Vec.new<u32>()
+    let offsets = Vec.new<u64>()
+    let i: u64 = 0
+    while i < s.len() {
+        offsets.push(i)
+        let d = decode_scalar(s, i)
+        chars.push(d.0)
+        i += d.1
+    }
+    offsets.push(s.len())
+    (chars, offsets)
+}
+
+fn re_byte_to_scalar(offsets: Vec<u64>, b: u64) -> u64 {
+    let i: u64 = 0
+    while i + 1 < offsets.len() {
+        if offsets[i + 1] > b { return i }
+        i += 1
+    }
+    offsets.len() - 1
+}
+
+/// Finds the first regex match at or after `from_byte`; None if no match.
+pub fn regex_find(mut e: Engine, pattern: str, flags_str: str, text: str, from_byte: u64) -> Option<RegexMatch> fails { Exception } {
+    let rp = ReParser { pat: pattern.clone(), pos: 0, ngroups: 0 }
+    let node = re_parse_alt(mut e, mut rp)?
+    let flags = ReFlags { icase: flags_str.contains("i"), multiline: flags_str.contains("m"), dotall: flags_str.contains("s") }
+    let (chars, offsets) = re_scalarize(text)
+    let start_scalar = re_byte_to_scalar(offsets.clone(), from_byte)
+    let budget = Vec.new<u64>()
+    budget.push(200000)
+    let mut_pos = start_scalar
+    while mut_pos <= chars.len() {
+        let caps = Vec.new<Option<(u64, u64)>>()
+        let rs = re_match_node(node.clone(), chars.clone(), mut_pos, caps, flags, budget.clone())
+        if rs.len() > 0 {
+            let best = rs[0].clone()
+            let start_b = offsets[mut_pos]
+            let end_b = offsets[best.pos]
+            let groups = Vec.new<Option<(u64, u64)>>()
+            let gi: u64 = 1
+            while gi < best.caps.len() {
+                let g = best.caps[gi].clone()
+                match g {
+                    .Some(pair) => groups.push(.Some((offsets[pair.0], offsets[pair.1]))),
+                    .None => groups.push(.None),
+                }
+                gi += 1
+            }
+            return .Some(RegexMatch { start_byte: start_b, end_byte: end_b, groups })
+        }
+        if mut_pos == chars.len() { break }
+        mut_pos += 1
+    }
+    .None
+}

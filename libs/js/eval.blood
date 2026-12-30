@@ -1,0 +1,1589 @@
+namespace js
+
+fn nearest_function_env(e: Engine, env: u64) -> u64 {
+    let cur = env
+    let guard: u64 = 0
+    while guard < 10000 {
+        if e.envs[cur].is_function { return cur }
+        if e.envs[cur].parent is .Some(p) {
+            cur = p
+            guard += 1
+        } else {
+            return cur
+        }
+    }
+    cur
+}
+
+fn global_obj_of(e: Engine) -> ObjectId {
+    e.global_obj
+}
+
+fn declare_binding(mut e: Engine, env: u64, name: str, value: Value, is_const: bool) {
+    let n = e.envs[env].vars.len()
+    let i: u64 = 0
+    while i < n {
+        if e.envs[env].vars[i].name == name {
+            e.envs[env].vars[i].value = value.clone()
+            if is_const { e.envs[env].vars[i].is_const = true }
+            return
+        }
+        i += 1
+    }
+    let b = Binding { name: name.clone(), value: value.clone(), is_const }
+    e.envs[env].vars.push(b)
+}
+
+fn declare_var_if_absent(mut e: Engine, env: u64, name: str) {
+    let n = e.envs[env].vars.len()
+    let i: u64 = 0
+    while i < n {
+        if e.envs[env].vars[i].name == name { return }
+        i += 1
+    }
+    let b = Binding { name: name.clone(), value: Value.Undefined, is_const: false }
+    e.envs[env].vars.push(b)
+}
+
+fn env_set(mut e: Engine, env: u64, name: str, value: Value) -> bool fails { Exception } {
+    let cur = env
+    let guard: u64 = 0
+    while guard < 10000 {
+        let n = e.envs[cur].vars.len()
+        let i: u64 = 0
+        while i < n {
+            if e.envs[cur].vars[i].name == name {
+                if e.envs[cur].vars[i].is_const {
+                    fail error_exc(mut e, "TypeError", "Assignment to constant variable.")
+                }
+                e.envs[cur].vars[i].value = value.clone()
+                return true
+            }
+            i += 1
+        }
+        if e.envs[cur].parent is .Some(p) {
+            cur = p
+            guard += 1
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+fn assign_var(mut e: Engine, env: u64, name: str, value: Value) -> () fails { Exception } {
+    let found = env_set(mut e, env, name, value.clone())?
+    if !found {
+        set_prop(mut e, global_obj_of(e), name, value)?
+    }
+}
+
+fn lookup_var_opt(mut e: Engine, env: u64, name: str) -> Option<Value> fails { Exception } {
+    let cur = env
+    let guard: u64 = 0
+    while guard < 10000 {
+        let n = e.envs[cur].vars.len()
+        let i: u64 = 0
+        while i < n {
+            if e.envs[cur].vars[i].name == name {
+                return .Some(e.envs[cur].vars[i].value.clone())
+            }
+            i += 1
+        }
+        if e.envs[cur].parent is .Some(p) {
+            cur = p
+            guard += 1
+        } else {
+            break
+        }
+    }
+    if has_prop(mut e, global_obj_of(e), name) {
+        let gid = e.global_obj
+        return .Some(get_prop(mut e, gid, name)?)
+    }
+    .None
+}
+
+fn lookup_var(mut e: Engine, env: u64, name: str) -> Value fails { Exception } {
+    let opt = lookup_var_opt(mut e, env, name)?
+    match opt {
+        .Some(v) => v,
+        .None => fail error_exc(mut e, "ReferenceError", "${name} is not defined"),
+    }
+}
+
+fn get_this(e: Engine, env: u64) -> Value {
+    let cur = env
+    let guard: u64 = 0
+    while guard < 10000 {
+        if e.envs[cur].has_this { return e.envs[cur].this_val.clone() }
+        if e.envs[cur].parent is .Some(p) {
+            cur = p
+            guard += 1
+        } else {
+            break
+        }
+    }
+    Value.Object(e.global_obj)
+}
+
+fn declare_var(mut e: Engine, env: u64, name: str, value: Value) -> () fails { Exception } {
+    let target = nearest_function_env(e, env)
+    declare_binding(mut e, target, name, value.clone(), false)
+    if target == e.global_env {
+        set_prop(mut e, global_obj_of(e), name, value)?
+    }
+}
+
+fn hoist_vars_stmt(mut e: Engine, pid: u64, node: StmtKind, target: u64) {
+    match node {
+        StmtKind.Let { decl, names, .. } => {
+            if decl == 0 {
+                for name in names {
+                    declare_var_if_absent(mut e, target, name)
+                    if target == e.global_env && !has_own_prop(mut e, global_obj_of(e), name) {
+                        set_prop_simple(mut e, global_obj_of(e), name, Value.Undefined)
+                    }
+                }
+            }
+        },
+        StmtKind.For { init, body, .. } => {
+            if init != u64.MAX {
+                let inode = e.programs[pid].stmts[init].clone()
+                hoist_vars_stmt(mut e, pid, inode, target)
+            }
+            hoist_vars(mut e, pid, body, target)
+        },
+        StmtKind.ForIn { decl, name, body, .. } => {
+            if decl == 0 {
+                declare_var_if_absent(mut e, target, name)
+                if target == e.global_env && !has_own_prop(mut e, global_obj_of(e), name) {
+                    set_prop_simple(mut e, global_obj_of(e), name, Value.Undefined)
+                }
+            }
+            hoist_vars(mut e, pid, body, target)
+        },
+        StmtKind.ForOf { decl, name, body, .. } => {
+            if decl == 0 {
+                declare_var_if_absent(mut e, target, name)
+                if target == e.global_env && !has_own_prop(mut e, global_obj_of(e), name) {
+                    set_prop_simple(mut e, global_obj_of(e), name, Value.Undefined)
+                }
+            }
+            hoist_vars(mut e, pid, body, target)
+        },
+        StmtKind.If { then_body, else_body, .. } => {
+            hoist_vars(mut e, pid, then_body, target)
+            hoist_vars(mut e, pid, else_body, target)
+        },
+        StmtKind.While { body, .. } => { hoist_vars(mut e, pid, body, target) },
+        StmtKind.DoWhile { body, .. } => { hoist_vars(mut e, pid, body, target) },
+        StmtKind.Block { body } => { hoist_vars(mut e, pid, body, target) },
+        StmtKind.Labeled { body, .. } => {
+            let b = e.programs[pid].stmts[body].clone()
+            hoist_vars_stmt(mut e, pid, b, target)
+        },
+        StmtKind.Switch { cases, .. } => {
+            for c in cases {
+                hoist_vars(mut e, pid, c.body, target)
+            }
+        },
+        StmtKind.Try { block, catch_body, finally_body, .. } => {
+            hoist_vars(mut e, pid, block, target)
+            hoist_vars(mut e, pid, catch_body, target)
+            hoist_vars(mut e, pid, finally_body, target)
+        },
+        _ => {},
+    }
+}
+
+fn hoist_vars(mut e: Engine, pid: u64, body: Vec<u64>, env: u64) {
+    let target = nearest_function_env(e, env)
+    for sid in body {
+        let node = e.programs[pid].stmts[sid].clone()
+        hoist_vars_stmt(mut e, pid, node, target)
+    }
+}
+
+fn hoist_functions(mut e: Engine, pid: u64, body: Vec<u64>, env: u64) fails { Exception } {
+    for sid in body {
+        let node = e.programs[pid].stmts[sid].clone()
+        match node {
+            StmtKind.Function { name, func } => {
+                let fv = make_closure(mut e, pid, func, env)?
+                declare_binding(mut e, env, name.clone(), fv.clone(), false)
+                if env == e.global_env {
+                    set_prop(mut e, global_obj_of(e), name, fv)?
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn make_closure(mut e: Engine, pid: u64, fid: u64, env: u64) -> Value fails { Exception } {
+    let fa = e.programs[pid].funcs[fid].clone()
+    let fproto = intrinsic(e, "Function.prototype")
+    let id = alloc_object(mut e, ObjectKind.Function, .Some(fproto))
+    let fd = FuncData {
+        name: fa.name.clone(),
+        program: pid,
+        func_id: fid,
+        env,
+        is_arrow: fa.is_arrow,
+        is_async: fa.is_async,
+        is_generator: fa.is_generator,
+        is_strict: fa.is_strict,
+        home: .None,
+    }
+    e.heap[id.raw].func = .Some(fd)
+    let name_prop = fa.name.clone()
+    set_own_prop(mut e, id, "name", Value.Str(name_prop), false, false, true)
+    set_own_prop(mut e, id, "length", Value.Number(fa.params.len().to_f64()), false, false, true)
+    if !fa.is_arrow && !fa.is_async {
+        let oproto = intrinsic(e, "Object.prototype")
+        let pobj = alloc_object(mut e, ObjectKind.Ordinary, .Some(oproto))
+        set_own_prop(mut e, pobj, "constructor", Value.Object(id), true, false, true)
+        set_own_prop(mut e, id, "prototype", Value.Object(pobj), true, false, false)
+    }
+    Value.Object(id)
+}
+
+fn run_program(mut e: Engine, pid: u64) -> Value fails { Exception } {
+    let env = e.global_env
+    let body = e.programs[pid].body.clone()
+    hoist_vars(mut e, pid, body.clone(), env)
+    hoist_functions(mut e, pid, body.clone(), env)?
+    let flow = eval_stmts(mut e, pid, body, env)?
+    match flow {
+        .Returned { value } => value.clone(),
+        .Normal => e.last_value.clone(),
+        .Broken { .. } => e.last_value.clone(),
+        .Continued { .. } => e.last_value.clone(),
+    }
+}
+
+fn eval_stmts(mut e: Engine, pid: u64, body: Vec<u64>, env: u64) -> Flow fails { Exception } {
+    for id in body {
+        let flow = eval_stmt(mut e, pid, id, env)?
+        match flow {
+            .Normal => {},
+            _ => return flow,
+        }
+    }
+    Flow.Normal
+}
+
+fn clone_env(mut e: Engine, src: u64) -> u64 {
+    let parent = e.envs[src].parent
+    let is_fn = e.envs[src].is_function
+    let ne = alloc_env(mut e, parent, false, Value.Undefined, is_fn)
+    let vars = e.envs[src].vars.clone()
+    for b in vars {
+        e.envs[ne].vars.push(b.clone())
+    }
+    ne
+}
+
+fn eval_labeled_stmt(mut e: Engine, pid: u64, sid: u64, env: u64, label: str) -> Flow fails { Exception } {
+    let node = e.programs[pid].stmts[sid].clone()
+    match node {
+        StmtKind.While { .. } | StmtKind.DoWhile { .. } | StmtKind.For { .. } | StmtKind.ForIn { .. } | StmtKind.ForOf { .. } => {
+            eval_loop_stmt(mut e, pid, sid, env, label)?
+        },
+        _ => {
+            let flow = eval_stmt(mut e, pid, sid, env)?
+            match flow {
+                .Broken { label: l } => {
+                    if l == label { Flow.Normal } else { Flow.Broken { label: l.clone() } }
+                },
+                .Returned { value } => Flow.Returned { value: value.clone() },
+                .Continued { label: l } => Flow.Continued { label: l.clone() },
+                .Normal => Flow.Normal,
+            }
+        },
+    }
+}
+
+fn eval_loop_stmt(mut e: Engine, pid: u64, sid: u64, env: u64, loop_label: str) -> Flow fails { Exception } {
+    let node = e.programs[pid].stmts[sid].clone()
+    match node {
+        StmtKind.While { cond, body } => {
+            let guard: u64 = 0
+            while guard < 5000000 {
+                let c = eval_expr(mut e, pid, cond, env)?
+                if !c.is_truthy() { break }
+                let flow = eval_stmts(mut e, pid, body.clone(), env)?
+                match flow {
+                    .Normal => {},
+                    .Returned { value } => { return Flow.Returned { value: value.clone() } },
+                    .Broken { label } => {
+                        if label == "" || label == loop_label { break }
+                        return Flow.Broken { label: label.clone() }
+                    },
+                    .Continued { label } => {
+                        if !(label == "" || label == loop_label) { return Flow.Continued { label: label.clone() } }
+                    },
+                }
+                guard += 1
+            }
+            Flow.Normal
+        },
+        StmtKind.DoWhile { body, cond } => {
+            let guard: u64 = 0
+            while guard < 5000000 {
+                let flow = eval_stmts(mut e, pid, body.clone(), env)?
+                match flow {
+                    .Normal => {},
+                    .Returned { value } => { return Flow.Returned { value: value.clone() } },
+                    .Broken { label } => {
+                        if label == "" || label == loop_label { break }
+                        return Flow.Broken { label: label.clone() }
+                    },
+                    .Continued { label } => {
+                        if !(label == "" || label == loop_label) { return Flow.Continued { label: label.clone() } }
+                    },
+                }
+                let c = eval_expr(mut e, pid, cond, env)?
+                if !c.is_truthy() { break }
+                guard += 1
+            }
+            Flow.Normal
+        },
+        StmtKind.For { init, cond, update, body } => {
+            let loop_env = alloc_env(mut e, .Some(env), false, Value.Undefined, false)
+            let mut_lexical = false
+            if init != u64.MAX {
+                let inode = e.programs[pid].stmts[init].clone()
+                match inode {
+                    StmtKind.Let { decl, .. } => { if decl != 0 { mut_lexical = true } },
+                    _ => {},
+                }
+                let _f = eval_stmt(mut e, pid, init, loop_env)?
+            }
+            let guard: u64 = 0
+            while guard < 5000000 {
+                let iter_env = if mut_lexical { clone_env(mut e, loop_env) } else { loop_env }
+                if cond != u64.MAX {
+                    let c = eval_expr(mut e, pid, cond, iter_env)?
+                    if !c.is_truthy() { break }
+                }
+                let flow = eval_stmts(mut e, pid, body.clone(), iter_env)?
+                match flow {
+                    .Normal => {},
+                    .Returned { value } => { return Flow.Returned { value: value.clone() } },
+                    .Broken { label } => {
+                        if label == "" || label == loop_label { break }
+                        return Flow.Broken { label: label.clone() }
+                    },
+                    .Continued { label } => {
+                        if !(label == "" || label == loop_label) { return Flow.Continued { label: label.clone() } }
+                    },
+                }
+                if mut_lexical {
+                    let next_env = clone_env(mut e, iter_env)
+                    if update != u64.MAX {
+                        let _u = eval_expr(mut e, pid, update, next_env)?
+                    }
+                    loop_env = next_env
+                } else {
+                    if update != u64.MAX {
+                        let _u = eval_expr(mut e, pid, update, iter_env)?
+                    }
+                }
+                guard += 1
+            }
+            Flow.Normal
+        },
+        StmtKind.ForIn { decl, name, object, body } => {
+            let objv = eval_expr(mut e, pid, object, env)?
+            let keys = Vec.new<str>()
+            match objv {
+                .Object(id) => {
+                    keys = own_keys(mut e, id, true)
+                },
+                .Str(s) => {
+                    let i: u64 = 0
+                    while i < s.len() {
+                        keys.push(std.text.show(i))
+                        i += 1
+                    }
+                },
+                _ => {},
+            }
+            for key in keys {
+                let iter_env = alloc_env(mut e, .Some(env), false, Value.Undefined, false)
+                let target_env = if decl == 0 { nearest_function_env(e, env) } else { iter_env }
+                declare_binding(mut e, target_env, name.clone(), Value.Str(key.clone()), decl == 2)
+                if decl == 0 && target_env == e.global_env {
+                    set_prop(mut e, global_obj_of(e), name.clone(), Value.Str(key.clone()))?
+                }
+                let flow = eval_stmts(mut e, pid, body.clone(), iter_env)?
+                match flow {
+                    .Normal => {},
+                    .Returned { value } => { return Flow.Returned { value: value.clone() } },
+                    .Broken { label } => {
+                        if label == "" || label == loop_label { break }
+                        return Flow.Broken { label: label.clone() }
+                    },
+                    .Continued { label } => {
+                        if !(label == "" || label == loop_label) { return Flow.Continued { label: label.clone() } }
+                    },
+                }
+            }
+            Flow.Normal
+        },
+        StmtKind.ForOf { decl, name, iterable, body } => {
+            let itv = eval_expr(mut e, pid, iterable, env)?
+            let values = iter_values(mut e, itv)?
+            for item in values {
+                let iter_env = alloc_env(mut e, .Some(env), false, Value.Undefined, false)
+                let target_env = if decl == 0 { nearest_function_env(e, env) } else { iter_env }
+                declare_binding(mut e, target_env, name.clone(), item.clone(), decl == 2)
+                if decl == 0 && target_env == e.global_env {
+                    set_prop(mut e, global_obj_of(e), name.clone(), item.clone())?
+                }
+                let flow = eval_stmts(mut e, pid, body.clone(), iter_env)?
+                match flow {
+                    .Normal => {},
+                    .Returned { value } => { return Flow.Returned { value: value.clone() } },
+                    .Broken { label } => {
+                        if label == "" || label == loop_label { break }
+                        return Flow.Broken { label: label.clone() }
+                    },
+                    .Continued { label } => {
+                        if !(label == "" || label == loop_label) { return Flow.Continued { label: label.clone() } }
+                    },
+                }
+            }
+            Flow.Normal
+        },
+        _ => eval_stmt(mut e, pid, sid, env)?,
+    }
+}
+
+fn eval_stmt(mut e: Engine, pid: u64, sid: u64, env: u64) -> Flow fails { Exception } {
+    let node = e.programs[pid].stmts[sid].clone()
+    match node {
+        StmtKind.Empty => Flow.Normal,
+        StmtKind.Expr { expr } => {
+            let v = eval_expr(mut e, pid, expr, env)?
+            e.last_value = v
+            Flow.Normal
+        },
+        StmtKind.Let { decl, names, inits } => {
+            let i: u64 = 0
+            while i < names.len() {
+                let init_id = inits[i]
+                let v: Value = if init_id == u64.MAX { Value.Undefined } else { eval_expr(mut e, pid, init_id, env)? }
+                let name = names[i].clone()
+                if decl == 0 {
+                    declare_var(mut e, env, name, v.clone())?
+                } else {
+                    declare_binding(mut e, env, name, v.clone(), decl == 2)
+                }
+                e.last_value = v
+                i += 1
+            }
+            Flow.Normal
+        },
+        StmtKind.Block { body } => {
+            let child = alloc_env(mut e, .Some(env), false, Value.Undefined, false)
+            hoist_functions(mut e, pid, body.clone(), child)?
+            eval_stmts(mut e, pid, body, child)?
+        },
+        StmtKind.If { cond, then_body, else_body } => {
+            let c = eval_expr(mut e, pid, cond, env)?
+            if c.is_truthy() {
+                eval_stmts(mut e, pid, then_body, env)?
+            } else {
+                eval_stmts(mut e, pid, else_body, env)?
+            }
+        },
+        StmtKind.While { .. } | StmtKind.DoWhile { .. } | StmtKind.For { .. } | StmtKind.ForIn { .. } | StmtKind.ForOf { .. } => {
+            eval_loop_stmt(mut e, pid, sid, env, "")?
+        },
+        StmtKind.Switch { discriminant, cases } => {
+            let disc = eval_expr(mut e, pid, discriminant, env)?
+            let child = alloc_env(mut e, .Some(env), false, Value.Undefined, false)
+            let start: i64 = -1
+            let default_idx: i64 = -1
+            let ci: u64 = 0
+            while ci < cases.len() {
+                let c = cases[ci].clone()
+                if c.match_test == u64.MAX {
+                    default_idx = ci.to_i64()
+                } else if start < 0 {
+                    let tv = eval_expr(mut e, pid, c.match_test, child)?
+                    if strict_equal(disc.clone(), tv) { start = ci.to_i64() }
+                }
+                ci += 1
+            }
+            if start < 0 { start = default_idx }
+            if start >= 0 {
+                let j = start.to_u64()
+                while j < cases.len() {
+                    let c = cases[j].clone()
+                    let flow = eval_stmts(mut e, pid, c.body, child)?
+                    match flow {
+                        .Normal => {},
+                        .Broken { label } => {
+                            if label == "" { return Flow.Normal }
+                            return Flow.Broken { label: label.clone() }
+                        },
+                        .Returned { value } => return Flow.Returned { value: value.clone() },
+                        .Continued { label } => return Flow.Continued { label: label.clone() },
+                    }
+                    j += 1
+                }
+            }
+            Flow.Normal
+        },
+        StmtKind.Break { label } => Flow.Broken { label },
+        StmtKind.Continue { label } => Flow.Continued { label },
+        StmtKind.Labeled { label, body } => eval_labeled_stmt(mut e, pid, body, env, label)?,
+        StmtKind.Throw { value } => {
+            let v = eval_expr(mut e, pid, value, env)?
+            fail .Thrown { value: v }
+        },
+        StmtKind.Return { value } => {
+            let v = eval_expr(mut e, pid, value, env)?
+            Flow.Returned { value: v }
+        },
+        StmtKind.Try { block, has_catch, catch_name, catch_body, finally_body } => {
+            let block_env = alloc_env(mut e, .Some(env), false, Value.Undefined, false)
+            let res: Result<Flow, Exception> = try { eval_stmts(mut e, pid, block, block_env)? }
+            let flow = Flow.Normal
+            let pending: Option<Exception> = .None
+            match res {
+                .Ok(f) => { flow = f.clone() },
+                .Err(ex) => {
+                    if has_catch {
+                        let catch_env = alloc_env(mut e, .Some(env), false, Value.Undefined, false)
+                        if !catch_name.is_empty() {
+                            let exv = exception_value(ex)
+                            declare_binding(mut e, catch_env, catch_name.clone(), exv, false)
+                        }
+                        let cres: Result<Flow, Exception> = try { eval_stmts(mut e, pid, catch_body, catch_env)? }
+                        match cres {
+                            .Ok(f) => { flow = f.clone() },
+                            .Err(ex2) => { pending = .Some(ex2) },
+                        }
+                    } else {
+                        pending = .Some(ex)
+                    }
+                },
+            }
+            let fin_override = false
+            let fin_flow = Flow.Normal
+            let fin_pending: Option<Exception> = .None
+            if finally_body.len() > 0 {
+                let fenv = alloc_env(mut e, .Some(env), false, Value.Undefined, false)
+                let fres: Result<Flow, Exception> = try { eval_stmts(mut e, pid, finally_body, fenv)? }
+                match fres {
+                    .Ok(f) => {
+                        match f {
+                            .Returned { value } => { fin_override = true; fin_flow = Flow.Returned { value: value.clone() } },
+                            .Broken { label } => { fin_override = true; fin_flow = Flow.Broken { label: label.clone() } },
+                            .Continued { label } => { fin_override = true; fin_flow = Flow.Continued { label: label.clone() } },
+                            .Normal => {},
+                        }
+                    },
+                    .Err(exf) => { fin_pending = .Some(exf) },
+                }
+            }
+            if fin_pending is .Some(exf) {
+                let exfv = exception_value(exf.clone())
+                fail .Thrown { value: exfv }
+            }
+            if fin_override {
+                return fin_flow
+            }
+            if pending is .Some(ex) {
+                let exv = exception_value(ex.clone())
+                fail .Thrown { value: exv }
+            }
+            return flow
+        },
+        StmtKind.Function { .. } => Flow.Normal,
+        StmtKind.Class { name, class } => {
+            let cv = eval_class(mut e, pid, class, env)?
+            declare_binding(mut e, env, name.clone(), cv.clone(), false)
+            if env == e.global_env {
+                set_prop(mut e, global_obj_of(e), name, cv)?
+            }
+            Flow.Normal
+        },
+    }
+}
+
+fn spread_copy(mut e: Engine, target: ObjectId, v: Value) -> () fails { Exception } {
+    match v {
+        .Object(src) => {
+            let keys = own_keys(mut e, src, true)
+            for k in keys {
+                let val = get_prop(mut e, src, k.clone())?
+                set_own_prop(mut e, target, k.clone(), val, true, true, true)
+            }
+        },
+        .Str(s) => {
+            let i: u64 = 0
+            while i < s.len() {
+                let ch = s[i..i + 1].clone()
+                set_own_prop(mut e, target, std.text.show(i), Value.Str(ch), true, true, true)
+                i += 1
+            }
+        },
+        _ => {},
+    }
+}
+
+fn eval_args(mut e: Engine, pid: u64, arg_ids: Vec<u64>, env: u64) -> Vec<Value> fails { Exception } {
+    let out = Vec.new<Value>()
+    for aid in arg_ids {
+        let ak = e.programs[pid].exprs[aid].clone()
+        match ak {
+            ExprKind.Spread { expr } => {
+                let v = eval_expr(mut e, pid, expr, env)?
+                let items = iter_values(mut e, v)?
+                for it in items { out.push(it.clone()) }
+            },
+            _ => {
+                let v = eval_expr(mut e, pid, aid, env)?
+                out.push(v)
+            },
+        }
+    }
+    out
+}
+
+fn type_of(mut e: Engine, v: Value) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "object",
+        .Bool(_) => "boolean",
+        .Number(_) => "number",
+        .Str(_) => "string",
+        .Object(_) => {
+            if is_callable(e, v) { return "function" }
+            "object"
+        },
+    }
+}
+
+fn apply_binary(mut e: Engine, op: str, l: Value, r: Value) -> Value fails { Exception } {
+    if op == "+" {
+        let lp: Value = if l is .Object(_) { to_primitive(mut e, l, "default")? } else { l.clone() }
+        let rp: Value = if r is .Object(_) { to_primitive(mut e, r, "default")? } else { r.clone() }
+        let l_str = lp is .Str(_)
+        let r_str = rp is .Str(_)
+        if l_str || r_str {
+            let ls = to_string(mut e, lp)?
+            let rs = to_string(mut e, rp)?
+            let out = ls.clone()
+            std.text.push(mut out, rs)
+            return Value.Str(out)
+        }
+        return Value.Number(to_number(mut e, lp)? + to_number(mut e, rp)?)
+    }
+    if op == "==" { return Value.Bool(loose_equal(mut e, l, r)?) }
+    if op == "!=" { return Value.Bool(!loose_equal(mut e, l, r)?) }
+    if op == "===" { return Value.Bool(strict_equal(l, r)) }
+    if op == "!==" { return Value.Bool(!strict_equal(l, r)) }
+    if op == "in" {
+        match r {
+            .Object(id) => {
+                let key = to_string(mut e, l)?
+                return Value.Bool(has_prop(mut e, id, key))
+            },
+            _ => fail error_exc(mut e, "TypeError", "Cannot use 'in' operator on non-object"),
+        }
+    }
+    if op == "instanceof" {
+        match r {
+            .Object(rid) => {
+                if !is_callable(e, r) { fail error_exc(mut e, "TypeError", "Right-hand side of 'instanceof' is not callable") }
+                let proto = get_prop(mut e, rid, "prototype")?
+                match (l, proto) {
+                    (.Object(lid), .Object(pid)) => {
+                        let cur = lid
+                        let guard: u64 = 0
+                        while guard < 512 {
+                            let p = e.heap[cur.raw].proto
+                            if p is .Some(x) {
+                                if x.raw == pid.raw { return Value.Bool(true) }
+                                cur = x
+                                guard += 1
+                            } else {
+                                break
+                            }
+                        }
+                        return Value.Bool(false)
+                    },
+                    _ => return Value.Bool(false),
+                }
+            },
+            _ => fail error_exc(mut e, "TypeError", "Right-hand side of 'instanceof' is not an object"),
+        }
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        let lp: Value = if l is .Object(_) { to_primitive(mut e, l, "number")? } else { l.clone() }
+        let rp: Value = if r is .Object(_) { to_primitive(mut e, r, "number")? } else { r.clone() }
+        if lp is .Str(_) && rp is .Str(_) {
+            let ls = match lp { .Str(s) => s.clone(), _ => "" }
+            let rs = match rp { .Str(s) => s.clone(), _ => "" }
+            if op == "<" { return Value.Bool(ls < rs) }
+            if op == "<=" { return Value.Bool(ls <= rs) }
+            if op == ">" { return Value.Bool(ls > rs) }
+            return Value.Bool(ls >= rs)
+        }
+        let a = to_number(mut e, lp)?
+        let b = to_number(mut e, rp)?
+        if op == "<" { return Value.Bool(a < b) }
+        if op == "<=" { return Value.Bool(a <= b) }
+        if op == ">" { return Value.Bool(a > b) }
+        return Value.Bool(a >= b)
+    }
+    let a = to_number(mut e, l)?
+    let b = to_number(mut e, r)?
+    if op == "-" { return Value.Number(a - b) }
+    if op == "*" { return Value.Number(a * b) }
+    if op == "/" { return Value.Number(a / b) }
+    if op == "%" { return Value.Number(a % b) }
+    if op == "**" { return Value.Number(std.f64.pow(a, b)) }
+    if op == "&" {
+        let ua = to_int32(a)
+        let ub = to_int32(b)
+        return Value.Number(signed32((ua & ub) & 0xFFFFFFFF).to_f64())
+    }
+    if op == "|" {
+        let ua = to_int32(a)
+        let ub = to_int32(b)
+        return Value.Number(signed32((ua | ub) & 0xFFFFFFFF).to_f64())
+    }
+    if op == "^" {
+        let ua = to_int32(a)
+        let ub = to_int32(b)
+        return Value.Number(signed32((ua ^ ub) & 0xFFFFFFFF).to_f64())
+    }
+    if op == "<<" {
+        let ua = to_int32(a)
+        let sh = to_uint32(b) & 31
+        return Value.Number(signed32((ua << sh) & 0xFFFFFFFF).to_f64())
+    }
+    if op == ">>" {
+        let ua = signed32(to_int32(a))
+        let sh = to_uint32(b) & 31
+        return Value.Number((ua >> sh).to_f64())
+    }
+    if op == ">>>" {
+        let ua = to_uint32(a)
+        let sh = to_uint32(b) & 31
+        return Value.Number((ua >> sh).to_f64())
+    }
+    fail error_exc(mut e, "Error", "unsupported operator ${op}")
+}
+
+fn apply_compound(mut e: Engine, op: str, old: Value, rhs: Value) -> Value fails { Exception } {
+    if op == "+=" { return apply_binary(mut e, "+", old, rhs)? }
+    if op == "-=" { return apply_binary(mut e, "-", old, rhs)? }
+    if op == "*=" { return apply_binary(mut e, "*", old, rhs)? }
+    if op == "/=" { return apply_binary(mut e, "/", old, rhs)? }
+    if op == "%=" { return apply_binary(mut e, "%", old, rhs)? }
+    if op == "**=" { return apply_binary(mut e, "**", old, rhs)? }
+    if op == "<<=" { return apply_binary(mut e, "<<", old, rhs)? }
+    if op == ">>=" { return apply_binary(mut e, ">>", old, rhs)? }
+    if op == ">>>=" { return apply_binary(mut e, ">>>", old, rhs)? }
+    if op == "&=" { return apply_binary(mut e, "&", old, rhs)? }
+    if op == "|=" { return apply_binary(mut e, "|", old, rhs)? }
+    if op == "^=" { return apply_binary(mut e, "^", old, rhs)? }
+    fail error_exc(mut e, "Error", "unsupported assignment operator ${op}")
+}
+
+fn eval_class(mut e: Engine, pid: u64, cid: u64, env: u64) -> Value fails { Exception } {
+    let ca = e.programs[pid].classes[cid].clone()
+    let oproto = intrinsic(e, "Object.prototype")
+    let parent_proto: Option<ObjectId> = .Some(oproto)
+    let parent_val: Value = Value.Undefined
+    if ca.parent != u64.MAX {
+        parent_val = eval_expr(mut e, pid, ca.parent, env)?
+        match parent_val {
+            .Object(parid) => {
+                let pp = get_prop(mut e, parid, "prototype")?
+                match pp {
+                    .Object(ppid) => { parent_proto = .Some(ppid) },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    let proto = alloc_object(mut e, ObjectKind.Ordinary, parent_proto)
+    let ctor_val: Value = if ca.ctor != u64.MAX {
+        eval_expr(mut e, pid, ca.ctor, env)?
+    } else {
+        let f = FuncAst {
+            name: ca.name.clone(),
+            params: [],
+            defaults: [],
+            rest: "",
+            body: [],
+            is_arrow: false,
+            is_async: false,
+            is_generator: false,
+            is_strict: false,
+        }
+        let nfid = push_ast_func(mut e, pid, f)
+        make_closure(mut e, pid, nfid, env)?
+    }
+    let ctor_id = match ctor_val.clone() { .Object(x) => x, _ => ObjectId { raw: 0 } }
+    set_own_prop(mut e, ctor_id, "name", Value.Str(ca.name.clone()), false, false, true)
+    set_own_prop(mut e, ctor_id, "prototype", Value.Object(proto), false, false, false)
+    if ca.ctor == u64.MAX {
+        set_own_prop(mut e, ctor_id, "__default_ctor__", Value.Bool(true), false, false, false)
+        if parent_val is .Object(_) {
+            set_own_prop(mut e, ctor_id, "__parent__", parent_val.clone(), false, false, false)
+        }
+    }
+    set_own_prop(mut e, proto, "constructor", Value.Object(ctor_id), true, false, true)
+    for m in ca.methods {
+        let mv = eval_expr(mut e, pid, m.func, env)?
+        let target = if m.is_static { ctor_id } else { proto }
+        if m.kind == 0 {
+            set_own_prop(mut e, target, m.name.clone(), mv, true, false, true)
+        } else {
+            let idx = find_prop_index(e.heap[target.raw], m.name)
+            if idx >= 0 {
+                if m.kind == 1 { e.heap[target.raw].props[idx.to_u64()].getter = .Some(mv) }
+                else { e.heap[target.raw].props[idx.to_u64()].setter = .Some(mv) }
+            } else {
+                let p = Prop {
+                    key: m.name.clone(),
+                    value: Value.Undefined,
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                    getter: .None,
+                    setter: .None,
+                }
+                if m.kind == 1 { p.getter = .Some(mv) } else { p.setter = .Some(mv) }
+                e.heap[target.raw].props.push(p)
+            }
+        }
+    }
+    for f in ca.fields {
+        if f.is_static {
+            let v: Value = if f.init != u64.MAX { eval_expr(mut e, pid, f.init, env)? } else { Value.Undefined }
+            set_own_prop(mut e, ctor_id, f.name.clone(), v, true, true, true)
+        }
+    }
+    ctor_val
+}
+
+fn push_ast_func(mut e: Engine, pid: u64, f: FuncAst) -> u64 {
+    let id = e.programs[pid].funcs.len()
+    e.programs[pid].funcs.push(f.clone())
+    id
+}
+
+fn await_value(mut e: Engine, v: Value) -> Value fails { Exception } {
+    match v {
+        .Object(id) => {
+            if id.raw < e.heap.len() && e.heap[id.raw].alive && e.heap[id.raw].kind == ObjectKind.Promise {
+                let state = e.heap[id.raw].promise_state
+                if state == 0 {
+                    let _n = run_jobs(mut e)
+                }
+                let state2 = e.heap[id.raw].promise_state
+                if state2 == 1 {
+                    return e.heap[id.raw].promise_result.clone()
+                }
+                if state2 == 2 {
+                    let rv = e.heap[id.raw].promise_result.clone()
+                    fail .Thrown { value: rv }
+                }
+                fail error_exc(mut e, "TypeError", "await on a pending promise is not supported without timers")
+            }
+            v.clone()
+        },
+        _ => v.clone(),
+    }
+}
+
+fn iter_values(mut e: Engine, v: Value) -> Vec<Value> fails { Exception } {
+    let out = Vec.new<Value>()
+    match v {
+        .Object(id) => {
+            if id.raw >= e.heap.len() || !e.heap[id.raw].alive {
+                fail error_exc(mut e, "TypeError", "value is not iterable")
+            }
+            let kind = e.heap[id.raw].kind
+            if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+                let elems = e.heap[id.raw].elements.clone()
+                for el in elems { out.push(el.clone()) }
+                return out
+            }
+            if kind == ObjectKind.Set {
+                let elems = e.heap[id.raw].elements.clone()
+                for el in elems { out.push(el.clone()) }
+                return out
+            }
+            if kind == ObjectKind.Map {
+                let entries = e.heap[id.raw].map_entries.clone()
+                for entry in entries {
+                    let pair = alloc_object(mut e, ObjectKind.Array, .Some(intrinsic(e, "Array.prototype")))
+                    e.heap[pair.raw].elements.push(entry.0.clone())
+                    e.heap[pair.raw].elements.push(entry.1.clone())
+                    out.push(Value.Object(pair))
+                }
+                return out
+            }
+            if has_own_prop(mut e, id, "__iterator_values__") {
+                let elems = e.heap[id.raw].elements.clone()
+                for el in elems { out.push(el.clone()) }
+                return out
+            }
+            if has_own_prop(mut e, id, "next") {
+                let next_fn = get_prop(mut e, id, "next")?
+                let guard: u64 = 0
+                while guard < 1000000 {
+                    let res = call_value(mut e, next_fn.clone(), Value.Object(id), Vec.new<Value>())?
+                    match res {
+                        .Object(rid) => {
+                            let done_v = get_prop(mut e, rid, "done")?
+                            if done_v.is_truthy() { break }
+                            let val = get_prop(mut e, rid, "value")?
+                            out.push(val)
+                        },
+                        _ => break,
+                    }
+                    guard += 1
+                }
+                return out
+            }
+            fail error_exc(mut e, "TypeError", "value is not iterable")
+        },
+        .Str(s) => {
+            let i: u64 = 0
+            while i < s.len() {
+                let d = decode_scalar(s, i)
+                let l = d.1
+                out.push(Value.Str(s[i..i + l].clone()))
+                i += l
+            }
+            out
+        },
+        _ => fail error_exc(mut e, "TypeError", "value is not iterable"),
+    }
+}
+
+fn eval_expr(mut e: Engine, pid: u64, eid: u64, env: u64) -> Value fails { Exception } {
+    let node = e.programs[pid].exprs[eid].clone()
+    match node {
+        ExprKind.Number { value } => Value.Number(value),
+        ExprKind.Str { value } => Value.Str(value),
+        ExprKind.Bool { value } => Value.Bool(value),
+        ExprKind.Null => Value.Null,
+        ExprKind.Undefined => Value.Undefined,
+        ExprKind.Regex { pattern, flags } => make_regexp(mut e, pattern, flags)?,
+        ExprKind.Template { quasis, exprs } => {
+            let out = ""
+            if quasis.len() > 0 { std.text.push(mut out, quasis[0].clone()) }
+            let i: u64 = 0
+            while i < exprs.len() {
+                let v = eval_expr(mut e, pid, exprs[i], env)?
+                let s = to_string(mut e, v)?
+                std.text.push(mut out, s)
+                if i + 1 < quasis.len() { std.text.push(mut out, quasis[i + 1].clone()) }
+                i += 1
+            }
+            Value.Str(out)
+        },
+        ExprKind.Ident { name } => lookup_var(mut e, env, name)?,
+        ExprKind.This => get_this(e, env),
+        ExprKind.Array { elements } => {
+            let proto = intrinsic(e, "Array.prototype")
+            let id = alloc_object(mut e, ObjectKind.Array, .Some(proto))
+            for el in elements {
+                let ek = e.programs[pid].exprs[el].clone()
+                match ek {
+                    ExprKind.Spread { expr } => {
+                        let v = eval_expr(mut e, pid, expr, env)?
+                        let items = iter_values(mut e, v)?
+                        for it in items { e.heap[id.raw].elements.push(it.clone()) }
+                    },
+                    _ => {
+                        let v = eval_expr(mut e, pid, el, env)?
+                        e.heap[id.raw].elements.push(v)
+                    },
+                }
+            }
+            Value.Object(id)
+        },
+        ExprKind.Object { props } => {
+            let proto = intrinsic(e, "Object.prototype")
+            let id = alloc_object(mut e, ObjectKind.Ordinary, .Some(proto))
+            for prop in props {
+                if prop.kind == 1 {
+                    let v = eval_expr(mut e, pid, prop.value, env)?
+                    spread_copy(mut e, id, v)?
+                } else if prop.kind == 2 {
+                    let kv = eval_expr(mut e, pid, prop.key_expr, env)?
+                    let key = to_string(mut e, kv)?
+                    let v = eval_expr(mut e, pid, prop.value, env)?
+                    set_own_prop(mut e, id, key, v, true, true, true)
+                } else if prop.kind == 3 || prop.kind == 4 {
+                    let fv = eval_expr(mut e, pid, prop.value, env)?
+                    let idx = find_prop_index(e.heap[id.raw], prop.key)
+                    if idx >= 0 {
+                        if prop.kind == 3 { e.heap[id.raw].props[idx.to_u64()].getter = .Some(fv) }
+                        else { e.heap[id.raw].props[idx.to_u64()].setter = .Some(fv) }
+                    } else {
+                        let p = Prop {
+                            key: prop.key.clone(),
+                            value: Value.Undefined,
+                            writable: false,
+                            enumerable: true,
+                            configurable: true,
+                            getter: .None,
+                            setter: .None,
+                        }
+                        if prop.kind == 3 { p.getter = .Some(fv) } else { p.setter = .Some(fv) }
+                        e.heap[id.raw].props.push(p)
+                    }
+                } else if prop.kind == 5 {
+                    let fv = eval_expr(mut e, pid, prop.value, env)?
+                    match fv.clone() {
+                        .Object(fid) => {
+                            let fo = e.heap[fid.raw].func.clone()
+                            if fo is .Some(fd) {
+                                let fdm = fd
+                                fdm.home = .Some(id)
+                                e.heap[fid.raw].func = .Some(fdm)
+                            }
+                        },
+                        _ => {},
+                    }
+                    set_own_prop(mut e, id, prop.key.clone(), fv, true, true, true)
+                } else {
+                    let v = eval_expr(mut e, pid, prop.value, env)?
+                    set_own_prop(mut e, id, prop.key.clone(), v, true, true, true)
+                }
+            }
+            Value.Object(id)
+        },
+        ExprKind.Function { func } => make_closure(mut e, pid, func, env)?,
+        ExprKind.Class { class } => eval_class(mut e, pid, class, env)?,
+        ExprKind.Unary { op, operand } => {
+            if op == "typeof" {
+                let ok = e.programs[pid].exprs[operand].clone()
+                match ok {
+                    ExprKind.Ident { name } => {
+                        let opt = lookup_var_opt(mut e, env, name)?
+                        match opt {
+                            .Some(v) => return Value.Str(type_of(mut e, v)),
+                            .None => return Value.Str("undefined"),
+                        }
+                    },
+                    _ => {
+                        let v = eval_expr(mut e, pid, operand, env)?
+                        return Value.Str(type_of(mut e, v))
+                    },
+                }
+            }
+            if op == "delete" {
+                let ok = e.programs[pid].exprs[operand].clone()
+                match ok {
+                    ExprKind.Member { object, property } => {
+                        let ov = eval_expr(mut e, pid, object, env)?
+                        match ov {
+                            .Object(id) => {
+                                let r = delete_prop(mut e, id, property)?
+                                return Value.Bool(r)
+                            },
+                            _ => return Value.Bool(true),
+                        }
+                    },
+                    ExprKind.Index { object, index } => {
+                        let ov = eval_expr(mut e, pid, object, env)?
+                        let iv = eval_expr(mut e, pid, index, env)?
+                        let key = to_string(mut e, iv)?
+                        match ov {
+                            .Object(id) => {
+                                let r = delete_prop(mut e, id, key)?
+                                return Value.Bool(r)
+                            },
+                            _ => return Value.Bool(true),
+                        }
+                    },
+                    _ => {
+                        let _v = eval_expr(mut e, pid, operand, env)?
+                        return Value.Bool(true)
+                    },
+                }
+            }
+            let v = eval_expr(mut e, pid, operand, env)?
+            if op == "void" { return Value.Undefined }
+            if op == "!" { return Value.Bool(!v.is_truthy()) }
+            if op == "-" { return Value.Number(-to_number(mut e, v)?) }
+            if op == "+" { return Value.Number(to_number(mut e, v)?) }
+            if op == "~" {
+                let u = to_int32(to_number(mut e, v)?)
+                return Value.Number(signed32((~u) & 0xFFFFFFFF).to_f64())
+            }
+            fail error_exc(mut e, "Error", "unsupported unary ${op}")
+        },
+        ExprKind.Update { op, operand, prefix } => {
+            let delta: f64 = if op == "++" { 1.0 } else { -1.0 }
+            let tk = e.programs[pid].exprs[operand].clone()
+            match tk {
+                ExprKind.Ident { name } => {
+                    let oldv = lookup_var(mut e, env, name.clone())?
+                    let oldn = to_number(mut e, oldv)?
+                    let newn = oldn + delta
+                    assign_var(mut e, env, name, Value.Number(newn))?
+                    if prefix { Value.Number(newn) } else { Value.Number(oldn) }
+                },
+                ExprKind.Member { object, property } => {
+                    let ov = eval_expr(mut e, pid, object, env)?
+                    let oldv = get_value_prop(mut e, ov.clone(), property.clone())?
+                    let oldn = to_number(mut e, oldv)?
+                    let newn = oldn + delta
+                    set_value_prop(mut e, ov, property, Value.Number(newn))?
+                    if prefix { Value.Number(newn) } else { Value.Number(oldn) }
+                },
+                ExprKind.Index { object, index } => {
+                    let ov = eval_expr(mut e, pid, object, env)?
+                    let iv = eval_expr(mut e, pid, index, env)?
+                    let key = to_string(mut e, iv)?
+                    let oldv = get_value_prop(mut e, ov.clone(), key.clone())?
+                    let oldn = to_number(mut e, oldv)?
+                    let newn = oldn + delta
+                    set_value_prop(mut e, ov, key, Value.Number(newn))?
+                    if prefix { Value.Number(newn) } else { Value.Number(oldn) }
+                },
+                _ => fail error_exc(mut e, "Error", "invalid update target"),
+            }
+        },
+        ExprKind.Binary { op, left, right } => {
+            if op == "&&" {
+                let l = eval_expr(mut e, pid, left, env)?
+                if !l.is_truthy() { return l }
+                return eval_expr(mut e, pid, right, env)?
+            }
+            if op == "||" {
+                let l = eval_expr(mut e, pid, left, env)?
+                if l.is_truthy() { return l }
+                return eval_expr(mut e, pid, right, env)?
+            }
+            if op == "??" {
+                let l = eval_expr(mut e, pid, left, env)?
+                match l {
+                    .Undefined | .Null => return eval_expr(mut e, pid, right, env)?,
+                    _ => return l,
+                }
+            }
+            let l = eval_expr(mut e, pid, left, env)?
+            let r = eval_expr(mut e, pid, right, env)?
+            apply_binary(mut e, op, l, r)?
+        },
+        ExprKind.Conditional { cond, then_expr, else_expr } => {
+            let c = eval_expr(mut e, pid, cond, env)?
+            if c.is_truthy() {
+                eval_expr(mut e, pid, then_expr, env)?
+            } else {
+                eval_expr(mut e, pid, else_expr, env)?
+            }
+        },
+        ExprKind.Assign { target, op, value } => {
+            let tk = e.programs[pid].exprs[target].clone()
+            match tk {
+                ExprKind.Ident { name } => {
+                    if op == "=" {
+                        let v = eval_expr(mut e, pid, value, env)?
+                        assign_var(mut e, env, name, v.clone())?
+                        v
+                    } else if op == "&&=" || op == "||=" || op == "??=" {
+                        let oldv = lookup_var(mut e, env, name.clone())?
+                        let should = if op == "&&=" { oldv.is_truthy() } else if op == "||=" { !oldv.is_truthy() } else { match oldv { .Undefined | .Null => true, _ => false } }
+                        if should {
+                            let v = eval_expr(mut e, pid, value, env)?
+                            assign_var(mut e, env, name, v.clone())?
+                            v
+                        } else {
+                            oldv
+                        }
+                    } else {
+                        let oldv = lookup_var(mut e, env, name.clone())?
+                        let rv = eval_expr(mut e, pid, value, env)?
+                        let nv = apply_compound(mut e, op, oldv, rv)?
+                        assign_var(mut e, env, name, nv.clone())?
+                        nv
+                    }
+                },
+                ExprKind.Member { object, property } => {
+                    let ov = eval_expr(mut e, pid, object, env)?
+                    if op == "=" {
+                        let v = eval_expr(mut e, pid, value, env)?
+                        set_value_prop(mut e, ov, property, v.clone())?
+                        v
+                    } else if op == "&&=" || op == "||=" || op == "??=" {
+                        let oldv = get_value_prop(mut e, ov.clone(), property.clone())?
+                        let should = if op == "&&=" { oldv.is_truthy() } else if op == "||=" { !oldv.is_truthy() } else { match oldv { .Undefined | .Null => true, _ => false } }
+                        if should {
+                            let v = eval_expr(mut e, pid, value, env)?
+                            set_value_prop(mut e, ov, property, v.clone())?
+                            v
+                        } else {
+                            oldv
+                        }
+                    } else {
+                        let oldv = get_value_prop(mut e, ov.clone(), property.clone())?
+                        let rv = eval_expr(mut e, pid, value, env)?
+                        let nv = apply_compound(mut e, op, oldv, rv)?
+                        set_value_prop(mut e, ov, property, nv.clone())?
+                        nv
+                    }
+                },
+                ExprKind.Index { object, index } => {
+                    let ov = eval_expr(mut e, pid, object, env)?
+                    let iv = eval_expr(mut e, pid, index, env)?
+                    let key = to_string(mut e, iv)?
+                    if op == "=" {
+                        let v = eval_expr(mut e, pid, value, env)?
+                        set_value_prop(mut e, ov, key, v.clone())?
+                        v
+                    } else if op == "&&=" || op == "||=" || op == "??=" {
+                        let oldv = get_value_prop(mut e, ov.clone(), key.clone())?
+                        let should = if op == "&&=" { oldv.is_truthy() } else if op == "||=" { !oldv.is_truthy() } else { match oldv { .Undefined | .Null => true, _ => false } }
+                        if should {
+                            let v = eval_expr(mut e, pid, value, env)?
+                            set_value_prop(mut e, ov, key, v.clone())?
+                            v
+                        } else {
+                            oldv
+                        }
+                    } else {
+                        let oldv = get_value_prop(mut e, ov.clone(), key.clone())?
+                        let rv = eval_expr(mut e, pid, value, env)?
+                        let nv = apply_compound(mut e, op, oldv, rv)?
+                        set_value_prop(mut e, ov, key, nv.clone())?
+                        nv
+                    }
+                },
+                _ => fail error_exc(mut e, "Error", "invalid assignment target"),
+            }
+        },
+        ExprKind.Sequence { exprs } => {
+            let last = Value.Undefined
+            for x in exprs {
+                last = eval_expr(mut e, pid, x, env)?
+            }
+            last
+        },
+        ExprKind.Member { object, property } => {
+            let ov = eval_expr(mut e, pid, object, env)?
+            get_value_prop(mut e, ov, property)?
+        },
+        ExprKind.Index { object, index } => {
+            let ov = eval_expr(mut e, pid, object, env)?
+            let iv = eval_expr(mut e, pid, index, env)?
+            let key = to_string(mut e, iv)?
+            get_value_prop(mut e, ov, key)?
+        },
+        ExprKind.Call { callee, args } => {
+            let ck = e.programs[pid].exprs[callee].clone()
+            match ck {
+                ExprKind.Member { object, property } => {
+                    let ov = eval_expr(mut e, pid, object, env)?
+                    let fv = get_value_prop(mut e, ov.clone(), property)?
+                    let argv = eval_args(mut e, pid, args, env)?
+                    call_value(mut e, fv, ov, argv)?
+                },
+                ExprKind.Index { object, index } => {
+                    let ov = eval_expr(mut e, pid, object, env)?
+                    let iv = eval_expr(mut e, pid, index, env)?
+                    let key = to_string(mut e, iv)?
+                    let fv = get_value_prop(mut e, ov.clone(), key)?
+                    let argv = eval_args(mut e, pid, args, env)?
+                    call_value(mut e, fv, ov, argv)?
+                },
+                _ => {
+                    let fv = eval_expr(mut e, pid, callee, env)?
+                    let argv = eval_args(mut e, pid, args, env)?
+                    call_value(mut e, fv, Value.Undefined, argv)?
+                },
+            }
+        },
+        ExprKind.New { callee, args } => {
+            let fv = eval_expr(mut e, pid, callee, env)?
+            let argv = eval_args(mut e, pid, args, env)?
+            construct_value(mut e, fv, argv)?
+        },
+        ExprKind.Spread { expr } => eval_expr(mut e, pid, expr, env)?,
+        ExprKind.Await { expr } => {
+            let v = eval_expr(mut e, pid, expr, env)?
+            await_value(mut e, v)?
+        },
+        ExprKind.Yield { expr, delegate } => {
+            let v = eval_expr(mut e, pid, expr, env)?
+            if e.generator_stack.len() > 0 {
+                if delegate {
+                    let items = iter_values(mut e, v)?
+                    let idx = e.generator_stack.len() - 1
+                    for it in items { e.generator_stack[idx].push(it.clone()) }
+                } else {
+                    let idx = e.generator_stack.len() - 1
+                    e.generator_stack[idx].push(v)
+                }
+            }
+            Value.Undefined
+        },
+    }
+}
+
+fn call_value(mut e: Engine, callee: Value, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    match callee {
+        .Object(id) => {
+            if id.raw >= e.heap.len() || !e.heap[id.raw].alive {
+                fail error_exc(mut e, "TypeError", "value is not a function")
+            }
+            let kind = e.heap[id.raw].kind
+            if kind == ObjectKind.Function {
+                return call_closure(mut e, id, this_val, args)?
+            }
+            if kind == ObjectKind.Native {
+                let nf_opt = e.heap[id.raw].native.clone()
+                if nf_opt is .Some(nf) {
+                    let cb = nf.callback
+                    let r = cb(mut e, this_val, args)
+                    let r2: Result<Value, Error> = r.clone()
+                    match r2 {
+                        .Ok(v) => { return v.clone() },
+                        .Err(err) => { fail throw_from_error(mut e, err.clone()) },
+                    }
+                }
+                fail error_exc(mut e, "TypeError", "native function without callback")
+            }
+            if kind == ObjectKind.Bound {
+                let bt = e.heap[id.raw].bound_target.clone()
+                let bthis = e.heap[id.raw].bound_this.clone()
+                let bargs = e.heap[id.raw].bound_args.clone()
+                let mut_combined = Vec.new<Value>()
+                for ba in bargs { mut_combined.push(ba.clone()) }
+                for aa in args { mut_combined.push(aa.clone()) }
+                return call_value(mut e, bt, bthis, mut_combined)?
+            }
+            if kind == ObjectKind.Builtin {
+                let bid = e.heap[id.raw].builtin
+                return call_builtin(mut e, bid, this_val, args, false)?
+            }
+            if kind == ObjectKind.Host {
+                let host_opt = e.heap[id.raw].host.clone()
+                if host_opt is .Some(h) {
+                    let data = h.data
+                    if h.call is .Some(cb) {
+                        let r = cb(mut e, data, this_val, args)
+                        let r2: Result<Value, Error> = r.clone()
+                        match r2 {
+                            .Ok(v) => { return v.clone() },
+                            .Err(err) => { fail throw_from_error(mut e, err.clone()) },
+                        }
+                    }
+                }
+                fail error_exc(mut e, "TypeError", "object is not a function")
+            }
+            fail error_exc(mut e, "TypeError", "${type_of(mut e, callee)} is not a function")
+        },
+        _ => fail error_exc(mut e, "TypeError", "${type_of(mut e, callee)} is not a function"),
+    }
+}
+
+fn call_closure(mut e: Engine, id: ObjectId, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let fd_opt = e.heap[id.raw].func.clone()
+    if fd_opt is .None { fail error_exc(mut e, "TypeError", "function has no body") }
+    let fd = match fd_opt { .Some(f) => f, .None => FuncData { name: "", program: 0, func_id: 0, env: 0, is_arrow: false, is_async: false, is_generator: false, is_strict: false, home: .None } }
+    let fa = e.programs[fd.program].funcs[fd.func_id].clone()
+    let bound_this: Value = if fd.is_arrow {
+        Value.Undefined
+    } else if !fd.is_strict && (this_val is .Undefined || this_val is .Null) {
+        Value.Object(e.global_obj)
+    } else {
+        this_val.clone()
+    }
+    let env = alloc_env(mut e, .Some(fd.env), !fd.is_arrow, bound_this, true)
+    let i: u64 = 0
+    while i < fa.params.len() {
+        let v: Value = if i < args.len() {
+            args[i].clone()
+        } else if fa.defaults[i] != u64.MAX {
+            eval_expr(mut e, fd.program, fa.defaults[i], env)?
+        } else {
+            Value.Undefined
+        }
+        declare_binding(mut e, env, fa.params[i].clone(), v, false)
+        i += 1
+    }
+    if !fa.rest.is_empty() {
+        let rest_arr = alloc_object(mut e, ObjectKind.Array, .Some(intrinsic(e, "Array.prototype")))
+        let j = fa.params.len()
+        while j < args.len() {
+            e.heap[rest_arr.raw].elements.push(args[j].clone())
+            j += 1
+        }
+        declare_binding(mut e, env, fa.rest.clone(), Value.Object(rest_arr), false)
+    }
+    if !fd.is_arrow {
+        let aobj = alloc_object(mut e, ObjectKind.Arguments, .Some(intrinsic(e, "Object.prototype")))
+        for a in args {
+            e.heap[aobj.raw].elements.push(a.clone())
+        }
+        declare_binding(mut e, env, "arguments", Value.Object(aobj), false)
+    }
+    if !fa.name.is_empty() && !fd.is_arrow {
+        declare_binding(mut e, env, fa.name.clone(), Value.Object(id), false)
+    }
+    if fd.is_generator {
+        e.generator_stack.push(Vec.new<Value>())
+        hoist_vars(mut e, fd.program, fa.body.clone(), env)
+        let res: Result<Flow, Exception> = try { run_function_body(mut e, fd.program, fa.body.clone(), env)? }
+        let yielded = e.generator_stack.pop() ?? Vec.new<Value>()
+        match res {
+            .Ok(_) => {},
+            .Err(ex) => {
+                fail .Thrown { value: exception_value(ex) }
+            },
+        }
+        let it = alloc_object(mut e, ObjectKind.Ordinary, .Some(intrinsic(e, "Object.prototype")))
+        for y in yielded {
+            e.heap[it.raw].elements.push(y.clone())
+        }
+        set_own_prop(mut e, it, "__iterator_values__", Value.Bool(true), false, false, false)
+        set_own_prop(mut e, it, "__idx__", Value.Number(0.0), true, false, false)
+        let next_id = make_builtin_object(mut e, BuiltinId.IteratorNext, "next", 0)
+        set_own_prop(mut e, it, "next", Value.Object(next_id), true, false, true)
+        return Value.Object(it)
+    }
+    if fd.is_async {
+        e.call_depth += 1
+        if e.call_depth > e.max_call_depth {
+            e.call_depth -= 1
+            fail error_exc(mut e, "RangeError", "Maximum call stack size exceeded")
+        }
+        let res: Result<Flow, Exception> = try { run_function_body(mut e, fd.program, fa.body.clone(), env)? }
+        e.call_depth -= 1
+        let proto = intrinsic(e, "Promise.prototype")
+        let p = alloc_object(mut e, ObjectKind.Promise, .Some(proto))
+        match res {
+            .Ok(flow) => {
+                let v = match flow { .Returned { value } => value.clone(), _ => Value.Undefined }
+                promise_resolve(mut e, p, v)
+            },
+            .Err(ex) => {
+                let exv = exception_value(ex)
+                promise_reject(mut e, p, exv)
+            },
+        }
+        return Value.Object(p)
+    }
+    e.call_depth += 1
+    if e.call_depth > e.max_call_depth {
+        e.call_depth -= 1
+        fail error_exc(mut e, "RangeError", "Maximum call stack size exceeded")
+    }
+    let res: Result<Flow, Exception> = try { run_function_body(mut e, fd.program, fa.body.clone(), env)? }
+    e.call_depth -= 1
+    match res {
+        .Ok(flow) => {
+            match flow {
+                .Returned { value } => value.clone(),
+                _ => Value.Undefined,
+            }
+        },
+        .Err(ex) => {
+            fail .Thrown { value: exception_value(ex) }
+        },
+    }
+}
+
+fn run_function_body(mut e: Engine, pid: u64, body: Vec<u64>, env: u64) -> Flow fails { Exception } {
+    hoist_vars(mut e, pid, body.clone(), env)
+    hoist_functions(mut e, pid, body.clone(), env)?
+    eval_stmts(mut e, pid, body, env)?
+}
+
+fn construct_value(mut e: Engine, callee: Value, args: Vec<Value>) -> Value fails { Exception } {
+    match callee {
+        .Object(id) => {
+            if id.raw >= e.heap.len() || !e.heap[id.raw].alive {
+                fail error_exc(mut e, "TypeError", "value is not a constructor")
+            }
+            let kind = e.heap[id.raw].kind
+            if kind == ObjectKind.Function {
+                let fd_opt = e.heap[id.raw].func.clone()
+                if fd_opt is .Some(fd) {
+                    if fd.is_arrow {
+                        fail error_exc(mut e, "TypeError", "arrow function is not a constructor")
+                    }
+                }
+                let proto_v = get_prop(mut e, id, "prototype")?
+                let new_proto: Option<ObjectId> = match proto_v {
+                    .Object(pid) => .Some(pid),
+                    _ => .Some(intrinsic(e, "Object.prototype")),
+                }
+                let obj = alloc_object(mut e, ObjectKind.Ordinary, new_proto)
+                let is_default = match get_own_prop(e, id, "__default_ctor__") { .Some(p) => p.value.is_truthy(), .None => false }
+                if is_default {
+                    let pv = get_own_prop(e, id, "__parent__")
+                    if pv is .Some(pp) {
+                        if is_callable(e, pp.value.clone()) {
+                            let _pr = call_value(mut e, pp.value.clone(), Value.Object(obj), args.clone())?
+                        }
+                    }
+                }
+                let rv = call_closure(mut e, id, Value.Object(obj), args)?
+                match rv {
+                    .Object(_) => return rv,
+                    _ => return Value.Object(obj),
+                }
+            }
+            if kind == ObjectKind.Bound {
+                let bt = e.heap[id.raw].bound_target.clone()
+                let bargs = e.heap[id.raw].bound_args.clone()
+                let mut_combined = Vec.new<Value>()
+                for ba in bargs { mut_combined.push(ba.clone()) }
+                for aa in args { mut_combined.push(aa.clone()) }
+                return construct_value(mut e, bt, mut_combined)?
+            }
+            if kind == ObjectKind.Builtin {
+                let bid = e.heap[id.raw].builtin
+                return call_builtin(mut e, bid, Value.Undefined, args, true)?
+            }
+            if kind == ObjectKind.Native {
+                let obj = alloc_object(mut e, ObjectKind.Ordinary, .Some(intrinsic(e, "Object.prototype")))
+                let rv = call_value(mut e, callee, Value.Object(obj), args)?
+                match rv {
+                    .Object(_) => return rv,
+                    _ => return Value.Object(obj),
+                }
+            }
+            if kind == ObjectKind.Host {
+                let host_opt = e.heap[id.raw].host.clone()
+                if host_opt is .Some(h) {
+                    let data = h.data
+                    if h.construct is .Some(cb) {
+                        let r = cb(mut e, data, args)
+                        let r2: Result<Value, Error> = r.clone()
+                        match r2 {
+                            .Ok(v) => { return v.clone() },
+                            .Err(err) => { fail throw_from_error(mut e, err.clone()) },
+                        }
+                    }
+                }
+                fail error_exc(mut e, "TypeError", "object is not a constructor")
+            }
+            fail error_exc(mut e, "TypeError", "object is not a constructor")
+        },
+        _ => fail error_exc(mut e, "TypeError", "value is not a constructor"),
+    }
+}

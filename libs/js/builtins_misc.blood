@@ -1,0 +1,1271 @@
+namespace js
+
+// ---- JSON ----
+
+struct JsonCursor {
+    src: str,
+    pos: u64,
+}
+
+fn json_skip_ws(mut c: JsonCursor) {
+    while c.pos < c.src.len() {
+        let b = c.src.byte(c.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { c.pos += 1 } else { break }
+    }
+}
+
+fn json_parse_builtin(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let text = to_string(mut e, arg_at(args, 0))?
+    let c = JsonCursor { src: text.clone(), pos: 0 }
+    let v = json_parse_value(mut e, mut c)?
+    json_skip_ws(mut c)
+    if c.pos < c.src.len() { fail error_exc(mut e, "SyntaxError", "Unexpected token in JSON") }
+    v
+}
+
+fn json_parse_value(mut e: Engine, mut c: JsonCursor) -> Value fails { Exception } {
+    json_skip_ws(mut c)
+    if c.pos >= c.src.len() { fail error_exc(mut e, "SyntaxError", "Unexpected end of JSON input") }
+    let b = c.src.byte(c.pos)
+    if b == '{' {
+        c.pos += 1
+        let id = alloc_object(mut e, ObjectKind.Ordinary, .Some(intrinsic(e, "Object.prototype")))
+        json_skip_ws(mut c)
+        if c.pos < c.src.len() && c.src.byte(c.pos) == '}' {
+            c.pos += 1
+            return Value.Object(id)
+        }
+        let mut_go = true
+        while mut_go {
+            json_skip_ws(mut c)
+            if c.pos >= c.src.len() || c.src.byte(c.pos) != '"' { fail error_exc(mut e, "SyntaxError", "Expected property name in JSON") }
+            let key = json_parse_string(mut e, mut c)?
+            json_skip_ws(mut c)
+            if c.pos >= c.src.len() || c.src.byte(c.pos) != ':' { fail error_exc(mut e, "SyntaxError", "Expected ':' in JSON") }
+            c.pos += 1
+            let val = json_parse_value(mut e, mut c)?
+            set_own_prop(mut e, id, key, val, true, true, true)
+            json_skip_ws(mut c)
+            if c.pos >= c.src.len() { fail error_exc(mut e, "SyntaxError", "Unterminated object in JSON") }
+            let nb = c.src.byte(c.pos)
+            if nb == ',' {
+                c.pos += 1
+            } else if nb == '}' {
+                c.pos += 1
+                mut_go = false
+            } else {
+                fail error_exc(mut e, "SyntaxError", "Expected ',' or '}' in JSON")
+            }
+        }
+        return Value.Object(id)
+    }
+    if b == '[' {
+        c.pos += 1
+        let id = new_array(mut e)
+        json_skip_ws(mut c)
+        if c.pos < c.src.len() && c.src.byte(c.pos) == ']' {
+            c.pos += 1
+            return Value.Object(id)
+        }
+        let mut_go = true
+        while mut_go {
+            let val = json_parse_value(mut e, mut c)?
+            e.heap[id.raw].elements.push(val)
+            json_skip_ws(mut c)
+            if c.pos >= c.src.len() { fail error_exc(mut e, "SyntaxError", "Unterminated array in JSON") }
+            let nb = c.src.byte(c.pos)
+            if nb == ',' {
+                c.pos += 1
+            } else if nb == ']' {
+                c.pos += 1
+                mut_go = false
+            } else {
+                fail error_exc(mut e, "SyntaxError", "Expected ',' or ']' in JSON")
+            }
+        }
+        return Value.Object(id)
+    }
+    if b == '"' {
+        return Value.Str(json_parse_string(mut e, mut c)?)
+    }
+    if b == 't' {
+        if c.pos + 4 <= c.src.len() && c.src[c.pos..c.pos + 4].clone() == "true" {
+            c.pos += 4
+            return Value.Bool(true)
+        }
+        fail error_exc(mut e, "SyntaxError", "Unexpected token in JSON")
+    }
+    if b == 'f' {
+        if c.pos + 5 <= c.src.len() && c.src[c.pos..c.pos + 5].clone() == "false" {
+            c.pos += 5
+            return Value.Bool(false)
+        }
+        fail error_exc(mut e, "SyntaxError", "Unexpected token in JSON")
+    }
+    if b == 'n' {
+        if c.pos + 4 <= c.src.len() && c.src[c.pos..c.pos + 4].clone() == "null" {
+            c.pos += 4
+            return Value.Null
+        }
+        fail error_exc(mut e, "SyntaxError", "Unexpected token in JSON")
+    }
+    if b == '-' || is_digit(b) {
+        let start = c.pos
+        if b == '-' { c.pos += 1 }
+        if c.pos >= c.src.len() || !is_digit(c.src.byte(c.pos)) { fail error_exc(mut e, "SyntaxError", "Invalid number in JSON") }
+        if c.src.byte(c.pos) == '0' {
+            c.pos += 1
+        } else {
+            while c.pos < c.src.len() && is_digit(c.src.byte(c.pos)) { c.pos += 1 }
+        }
+        if c.pos < c.src.len() && c.src.byte(c.pos) == '.' {
+            c.pos += 1
+            if c.pos >= c.src.len() || !is_digit(c.src.byte(c.pos)) { fail error_exc(mut e, "SyntaxError", "Invalid number in JSON") }
+            while c.pos < c.src.len() && is_digit(c.src.byte(c.pos)) { c.pos += 1 }
+        }
+        if c.pos < c.src.len() && (c.src.byte(c.pos) == 'e' || c.src.byte(c.pos) == 'E') {
+            c.pos += 1
+            if c.pos < c.src.len() && (c.src.byte(c.pos) == '+' || c.src.byte(c.pos) == '-') { c.pos += 1 }
+            if c.pos >= c.src.len() || !is_digit(c.src.byte(c.pos)) { fail error_exc(mut e, "SyntaxError", "Invalid number in JSON") }
+            while c.pos < c.src.len() && is_digit(c.src.byte(c.pos)) { c.pos += 1 }
+        }
+        let numtext = c.src[start..c.pos].clone()
+        return Value.Number(std.num.parse_f64(numtext) ?? std.f64.NAN)
+    }
+    fail error_exc(mut e, "SyntaxError", "Unexpected token in JSON")
+}
+
+fn json_parse_string(mut e: Engine, mut c: JsonCursor) -> str fails { Exception } {
+    c.pos += 1
+    let out = ""
+    while c.pos < c.src.len() {
+        let b = c.src.byte(c.pos)
+        if b == '"' {
+            c.pos += 1
+            return out
+        }
+        if b == '\\' {
+            c.pos += 1
+            if c.pos >= c.src.len() { fail error_exc(mut e, "SyntaxError", "Unterminated string in JSON") }
+            let esc = c.src.byte(c.pos)
+            if esc == '"' { std.text.push(mut out, "\""); c.pos += 1 }
+            else if esc == '\\' { std.text.push(mut out, "\\"); c.pos += 1 }
+            else if esc == '/' { std.text.push(mut out, "/"); c.pos += 1 }
+            else if esc == 'b' { std.text.push(mut out, "\u{0008}"); c.pos += 1 }
+            else if esc == 'f' { std.text.push(mut out, "\u{000C}"); c.pos += 1 }
+            else if esc == 'n' { std.text.push(mut out, "\n"); c.pos += 1 }
+            else if esc == 'r' { std.text.push(mut out, "\r"); c.pos += 1 }
+            else if esc == 't' { std.text.push(mut out, "\t"); c.pos += 1 }
+            else if esc == 'u' {
+                c.pos += 1
+                if c.pos + 4 > c.src.len() { fail error_exc(mut e, "SyntaxError", "Invalid unicode escape in JSON") }
+                let ok = is_hex_digit(c.src.byte(c.pos)) && is_hex_digit(c.src.byte(c.pos + 1)) && is_hex_digit(c.src.byte(c.pos + 2)) && is_hex_digit(c.src.byte(c.pos + 3))
+                if !ok { fail error_exc(mut e, "SyntaxError", "Invalid unicode escape in JSON") }
+                let v = hex_val(c.src.byte(c.pos)) * 4096u32 + hex_val(c.src.byte(c.pos + 1)) * 256u32 + hex_val(c.src.byte(c.pos + 2)) * 16u32 + hex_val(c.src.byte(c.pos + 3))
+                c.pos += 4
+                if v >= 0xD800u32 && v <= 0xDBFFu32 && c.pos + 6 <= c.src.len() && c.src.byte(c.pos) == '\\' && c.src.byte(c.pos + 1) == 'u' {
+                    let lo = hex_val(c.src.byte(c.pos + 2)) * 4096u32 + hex_val(c.src.byte(c.pos + 3)) * 256u32 + hex_val(c.src.byte(c.pos + 4)) * 16u32 + hex_val(c.src.byte(c.pos + 5))
+                    if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                        let cp = 0x10000u32 + (v - 0xD800u32) * 1024u32 + (lo - 0xDC00u32)
+                        std.text.push_scalar(mut out, cp)
+                        c.pos += 6
+                        continue
+                    }
+                }
+                if v >= 0xD800u32 && v <= 0xDFFFu32 {
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                } else {
+                    std.text.push_scalar(mut out, v)
+                }
+            } else {
+                fail error_exc(mut e, "SyntaxError", "Invalid escape in JSON")
+            }
+        } else if b < 0x20 {
+            fail error_exc(mut e, "SyntaxError", "Control character in JSON string")
+        } else {
+            let d = decode_scalar(c.src, c.pos)
+            std.text.push(mut out, c.src[c.pos..c.pos + d.1].clone())
+            c.pos += d.1
+        }
+    }
+    fail error_exc(mut e, "SyntaxError", "Unterminated string in JSON")
+}
+
+fn json_escape(mut out: str, s: str) {
+    std.text.push(mut out, "\"")
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' { std.text.push(mut out, "\\\"") }
+        else if b == '\\' { std.text.push(mut out, "\\\\") }
+        else if b == '\n' { std.text.push(mut out, "\\n") }
+        else if b == '\r' { std.text.push(mut out, "\\r") }
+        else if b == '\t' { std.text.push(mut out, "\\t") }
+        else if b == 8 { std.text.push(mut out, "\\b") }
+        else if b == 12 { std.text.push(mut out, "\\f") }
+        else if b < 0x20 {
+            std.text.push(mut out, "\\u00")
+            std.text.push(mut out, hex_char(((b >> 4) & 15).to_u32()))
+            std.text.push(mut out, hex_char((b & 15).to_u32()))
+        } else {
+            let d = decode_scalar(s, i)
+            std.text.push(mut out, s[i..i + d.1].clone())
+            i += d.1
+            continue
+        }
+        i += 1
+    }
+    std.text.push(mut out, "\"")
+}
+
+fn json_indent(base: str, depth: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < depth {
+        std.text.push(mut out, base.clone())
+        i += 1
+    }
+    out
+}
+
+fn json_is_serializable(e: Engine, v: Value) -> bool {
+    match v {
+        .Undefined => false,
+        .Object(id) => {
+            let k = e.heap[id.raw].kind
+            !(k == ObjectKind.Function || k == ObjectKind.Native || k == ObjectKind.Builtin || k == ObjectKind.Bound)
+        },
+        _ => true,
+    }
+}
+
+fn json_stringify_builtin(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let value = arg_at(args, 0)
+    let replacer = arg_at(args, 1)
+    let space_v = arg_at(args, 2)
+    let mut_gap = ""
+    match space_v {
+        .Number(n) => {
+            let count = to_integer(mut e, Value.Number(n))?.to_i64()
+            let c = if count < 0 { 0 } else if count > 10 { 10 } else { count }
+            let i: u64 = 0
+            while i < c.to_u64() {
+                std.text.push(mut mut_gap, " ")
+                i += 1
+            }
+        },
+        .Str(s) => {
+            if s.len() > 10 { mut_gap = s[0..10].clone() } else { mut_gap = s.clone() }
+        },
+        _ => {},
+    }
+    let out = ""
+    let stack = Vec.new<ObjectId>()
+    let ok = json_serialize(mut e, mut out, value, replacer, mut_gap.clone(), 0, mut stack, "")?
+    if !ok { return Value.Undefined }
+    Value.Str(out)
+}
+
+fn json_serialize(mut e: Engine, mut out: str, value: Value, replacer: Value, gap: str, depth: u64, mut stack: Vec<ObjectId>, key: str) -> bool fails { Exception } {
+    let mut_v = value.clone()
+    if mut_v is .Object(id) {
+        let tj = get_prop(mut e, id, "toJSON")?
+        if is_callable(e, tj.clone()) {
+            let mut_cargs = Vec.new<Value>()
+            mut_cargs.push(Value.Str(key.clone()))
+            mut_v = call_value(mut e, tj, mut_v.clone(), mut_cargs)?
+        }
+    }
+    if is_callable(e, replacer.clone()) {
+        let mut_rargs = Vec.new<Value>()
+        mut_rargs.push(Value.Str(key.clone()))
+        mut_rargs.push(mut_v.clone())
+        mut_v = call_value(mut e, replacer.clone(), Value.Undefined, mut_rargs)?
+    }
+    match mut_v.clone() {
+        .Undefined => false,
+        .Null => { std.text.push(mut out, "null"); true },
+        .Bool(b) => { std.text.push(mut out, if b { "true" } else { "false" }); true },
+        .Number(n) => {
+            if n.is_nan() || n.is_infinite() { std.text.push(mut out, "null") }
+            else { std.text.push(mut out, format_number(n)) }
+            true
+        },
+        .Str(s) => { json_escape(mut out, s); true },
+        .Object(id) => {
+            let kind = e.heap[id.raw].kind
+            if kind == ObjectKind.Function || kind == ObjectKind.Native || kind == ObjectKind.Builtin || kind == ObjectKind.Bound {
+                return false
+            }
+            for sid in stack {
+                if sid.raw == id.raw { fail error_exc(mut e, "TypeError", "Converting circular structure to JSON") }
+            }
+            let pretty = !gap.is_empty()
+            if kind == ObjectKind.Array {
+                let elems = e.heap[id.raw].elements.clone()
+                let mut_n = elems.len()
+                let mut_arr = Vec.new<Value>()
+                for el in elems { mut_arr.push(el.clone()) }
+                stack.push(id)
+                if mut_n == 0 {
+                    std.text.push(mut out, "[]")
+                } else {
+                    std.text.push(mut out, "[")
+                    let i: u64 = 0
+                    while i < mut_n {
+                        if i > 0 { std.text.push(mut out, ",") }
+                        if pretty {
+                            std.text.push(mut out, "\n")
+                            let ind = json_indent(gap.clone(), depth + 1)
+                            std.text.push(mut out, ind)
+                        }
+                        let item = mut_arr[i].clone()
+                        let item_key = format_number(i.to_f64())
+                        let wrote = json_serialize(mut e, mut out, item, replacer.clone(), gap.clone(), depth + 1, mut stack, item_key)?
+                        if !wrote { std.text.push(mut out, "null") }
+                        i += 1
+                    }
+                    if pretty {
+                        std.text.push(mut out, "\n")
+                        let ind2 = json_indent(gap.clone(), depth)
+                        std.text.push(mut out, ind2)
+                    }
+                    std.text.push(mut out, "]")
+                }
+                let _p = stack.pop() ?? id
+                return true
+            }
+            stack.push(id)
+            let ks = own_keys(mut e, id, true)
+            let written = Vec.new<str>()
+            let rendered = Vec.new<str>()
+            for k in ks {
+                let pv = get_prop(mut e, id, k.clone())?
+                let sub_out = ""
+                let sub_stack = stack.clone()
+                let wrote = json_serialize(mut e, mut sub_out, pv, replacer.clone(), gap.clone(), depth + 1, mut sub_stack, k.clone())?
+                if wrote {
+                    written.push(k.clone())
+                    rendered.push(sub_out)
+                }
+            }
+            if written.len() == 0 {
+                std.text.push(mut out, "{}")
+            } else {
+                std.text.push(mut out, "{")
+                let i: u64 = 0
+                while i < written.len() {
+                    if i > 0 { std.text.push(mut out, ",") }
+                    if pretty {
+                        std.text.push(mut out, "\n")
+                        let ind = json_indent(gap.clone(), depth + 1)
+                        std.text.push(mut out, ind)
+                    }
+                    json_escape(mut out, written[i].clone())
+                    std.text.push(mut out, if pretty { ": " } else { ":" })
+                    std.text.push(mut out, rendered[i].clone())
+                    i += 1
+                }
+                if pretty {
+                    std.text.push(mut out, "\n")
+                    let ind2 = json_indent(gap.clone(), depth)
+                    std.text.push(mut out, ind2)
+                }
+                std.text.push(mut out, "}")
+            }
+            let _p2 = stack.pop() ?? id
+            true
+        },
+    }
+}
+
+// ---- Date ----
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    if a >= 0 { a / b } else { -((-a + b - 1) / b) }
+}
+
+fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let mut_y = y0
+    if m <= 2 { mut_y -= 1 }
+    let era = floor_div(mut_y, 400)
+    let yoe = mut_y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let mut_y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let mut_m = mp + if mp < 10 { 3 } else { -9 }
+    if mut_m <= 2 { mut_y += 1 }
+    (mut_y, mut_m, d)
+}
+
+fn time_clip(t: f64) -> f64 {
+    if t.is_nan() || t.is_infinite() { return std.f64.NAN }
+    let a = if t < 0.0 { -t } else { t }
+    if a > 8.64e15 { return std.f64.NAN }
+    std.f64.trunc(t)
+}
+
+fn make_date_ms(y: f64, mo: f64, d: f64, h: f64, mi: f64, s: f64, ms: f64) -> f64 {
+    let mut_y = y.to_i64()
+    let mut_mo = mo.to_i64()
+    let y_adj = floor_div(mut_mo, 12)
+    mut_y += y_adj
+    mut_mo = mut_mo - y_adj * 12
+    let days = days_from_civil(mut_y, mut_mo + 1, 1) + (d.to_i64() - 1)
+    let total = days.to_f64() * 86400000.0 + h * 3600000.0 + mi * 60000.0 + s * 1000.0 + ms
+    time_clip(total)
+}
+
+fn parse_date_string(s: str) -> f64 {
+    let t = s.trim()
+    if t.len() < 10 { return std.f64.NAN }
+    let y = std.num.parse_i64(t[0..4].clone()) ?? -99999
+    if y == -99999 { return std.f64.NAN }
+    if t.byte(4) != '-' || t.byte(7) != '-' { return std.f64.NAN }
+    let mo = std.num.parse_i64(t[5..7].clone()) ?? -1
+    let d = std.num.parse_i64(t[8..10].clone()) ?? -1
+    if mo < 1 || mo > 12 || d < 1 || d > 31 { return std.f64.NAN }
+    let mut_h: i64 = 0
+    let mut_mi: i64 = 0
+    let mut_sec: i64 = 0
+    let mut_ms: i64 = 0
+    if t.len() >= 19 && (t.byte(10) == 'T' || t.byte(10) == ' ') {
+        mut_h = std.num.parse_i64(t[11..13].clone()) ?? 0
+        mut_mi = std.num.parse_i64(t[14..16].clone()) ?? 0
+        mut_sec = std.num.parse_i64(t[17..19].clone()) ?? 0
+        if t.len() >= 23 && t.byte(19) == '.' {
+            mut_ms = std.num.parse_i64(t[20..23].clone()) ?? 0
+        }
+    }
+    let days = days_from_civil(y, mo, d)
+    let total = days.to_f64() * 86400000.0 + mut_h.to_f64() * 3600000.0 + mut_mi.to_f64() * 60000.0 + mut_sec.to_f64() * 1000.0 + mut_ms.to_f64()
+    time_clip(total)
+}
+
+const DATE_EPOCH_BASE_MS: f64 = 1700000000000.0
+
+fn current_epoch_ms() -> f64 {
+    let ns = std.perf.now_ns()
+    DATE_EPOCH_BASE_MS + (ns / 1000000).to_f64()
+}
+
+fn date_now_impl(mut e: Engine) -> Value fails { Exception } {
+    Value.Number(current_epoch_ms())
+}
+
+fn date_ctor_impl(mut e: Engine, args: Vec<Value>, is_new: bool) -> Value fails { Exception } {
+    let id = alloc_object(mut e, ObjectKind.Date, .Some(intrinsic(e, "Date.prototype")))
+    let t: f64 = if args.len() == 0 {
+        current_epoch_ms()
+    } else if args.len() == 1 {
+        match args[0].clone() {
+            .Number(n) => time_clip(n),
+            .Str(s) => parse_date_string(s),
+            .Object(oid) => {
+                if e.heap[oid.raw].kind == ObjectKind.Date { e.heap[oid.raw].date_time }
+                else { time_clip(to_number(mut e, Value.Object(oid))?) }
+            },
+            _ => time_clip(to_number(mut e, args[0].clone())?),
+        }
+    } else {
+        let y = arg_num(mut e, args.clone(), 0)?
+        let mo = arg_num(mut e, args.clone(), 1)?
+        let dv = arg_at(args, 2)
+        let d: f64 = if dv is .Undefined { 1.0 } else { arg_num(mut e, args.clone(), 2)? }
+        let hv = arg_at(args, 3)
+        let h: f64 = if hv is .Undefined { 0.0 } else { arg_num(mut e, args.clone(), 3)? }
+        let miv = arg_at(args, 4)
+        let mi: f64 = if miv is .Undefined { 0.0 } else { arg_num(mut e, args.clone(), 4)? }
+        let sv = arg_at(args, 5)
+        let s: f64 = if sv is .Undefined { 0.0 } else { arg_num(mut e, args.clone(), 5)? }
+        let msv = arg_at(args, 6)
+        let ms: f64 = if msv is .Undefined { 0.0 } else { arg_num(mut e, args.clone(), 6)? }
+        make_date_ms(y, mo, d, h, mi, s, ms)
+    }
+    e.heap[id.raw].date_time = t
+    Value.Object(id)
+}
+
+fn date_parse_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let s = arg_str(mut e, args, 0)?
+    Value.Number(parse_date_string(s))
+}
+
+fn date_utc_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    if args.len() == 0 { return Value.Number(std.f64.NAN) }
+    let y = arg_num(mut e, args.clone(), 0)?
+    let mo_v = arg_at(args, 1)
+    let mo: f64 = if mo_v is .Undefined { 0.0 } else { arg_num(mut e, args.clone(), 1)? }
+    let d_v = arg_at(args, 2)
+    let d: f64 = if d_v is .Undefined { 1.0 } else { arg_num(mut e, args.clone(), 2)? }
+    let h_v = arg_at(args, 3)
+    let h: f64 = if h_v is .Undefined { 0.0 } else { arg_num(mut e, args.clone(), 3)? }
+    let mi_v = arg_at(args, 4)
+    let mi: f64 = if mi_v is .Undefined { 0.0 } else { arg_num(mut e, args.clone(), 4)? }
+    let s_v = arg_at(args, 5)
+    let s: f64 = if s_v is .Undefined { 0.0 } else { arg_num(mut e, args.clone(), 5)? }
+    let ms_v = arg_at(args, 6)
+    let ms: f64 = if ms_v is .Undefined { 0.0 } else { arg_num(mut e, args.clone(), 6)? }
+    Value.Number(make_date_ms(y, mo, d, h, mi, s, ms))
+}
+
+fn this_date(mut e: Engine, this_val: Value) -> f64 fails { Exception } {
+    match this_val {
+        .Object(id) => {
+            if e.heap[id.raw].kind == ObjectKind.Date { return e.heap[id.raw].date_time }
+            fail error_exc(mut e, "TypeError", "this is not a Date object")
+        },
+        _ => fail error_exc(mut e, "TypeError", "this is not a Date object"),
+    }
+}
+
+fn date_parts(t: f64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
+    let days = floor_div(t.to_i64(), 86400000)
+    let ms_in = t.to_i64() - days * 86400000
+    let civil = civil_from_days(days)
+    let y = civil.0
+    let m = civil.1
+    let d = civil.2
+    let h = ms_in / 3600000
+    let mi = (ms_in % 3600000) / 60000
+    let s = (ms_in % 60000) / 1000
+    let ms = ms_in % 1000
+    let dow = ((days + 4) % 7 + 7) % 7
+    (y, m, d, h, mi, s, ms, dow)
+}
+
+fn date_field_impl(mut e: Engine, this_val: Value, field: u64) -> Value fails { Exception } {
+    let t = this_date(mut e, this_val)?
+    if t.is_nan() { return Value.Number(std.f64.NAN) }
+    let p = date_parts(t)
+    if field == 0 { return Value.Number(p.0.to_f64()) }
+    if field == 1 { return Value.Number((p.1 - 1).to_f64()) }
+    if field == 2 { return Value.Number(p.2.to_f64()) }
+    if field == 3 { return Value.Number(p.7.to_f64()) }
+    if field == 4 { return Value.Number(p.3.to_f64()) }
+    if field == 5 { return Value.Number(p.4.to_f64()) }
+    if field == 6 { return Value.Number(p.5.to_f64()) }
+    Value.Number(p.6.to_f64())
+}
+
+fn pad_int(n: i64, width: u64) -> str {
+    let neg = n < 0
+    let mut_s = std.text.show(if neg { -n } else { n })
+    while mut_s.len() < width {
+        let pref = "0"
+        std.text.push(mut pref, mut_s)
+        mut_s = pref
+    }
+    if neg {
+        let pref2 = "-"
+        std.text.push(mut pref2, mut_s)
+        return pref2
+    }
+    mut_s
+}
+
+fn date_iso_impl(mut e: Engine, this_val: Value) -> Value fails { Exception } {
+    let t = this_date(mut e, this_val)?
+    if t.is_nan() { fail error_exc(mut e, "RangeError", "Invalid time value") }
+    let p = date_parts(t)
+    let y = pad_int(p.0, 4)
+    let mo = pad_int(p.1, 2)
+    let d = pad_int(p.2, 2)
+    let h = pad_int(p.3, 2)
+    let mi = pad_int(p.4, 2)
+    let s = pad_int(p.5, 2)
+    let ms = pad_int(p.6, 3)
+    Value.Str("${y}-${mo}-${d}T${h}:${mi}:${s}.${ms}Z")
+}
+
+fn day_name(dow: i64) -> str {
+    if dow == 0 { return "Sun" }
+    if dow == 1 { return "Mon" }
+    if dow == 2 { return "Tue" }
+    if dow == 3 { return "Wed" }
+    if dow == 4 { return "Thu" }
+    if dow == 5 { return "Fri" }
+    "Sat"
+}
+
+fn month_name(m: i64) -> str {
+    if m == 1 { return "Jan" }
+    if m == 2 { return "Feb" }
+    if m == 3 { return "Mar" }
+    if m == 4 { return "Apr" }
+    if m == 5 { return "May" }
+    if m == 6 { return "Jun" }
+    if m == 7 { return "Jul" }
+    if m == 8 { return "Aug" }
+    if m == 9 { return "Sep" }
+    if m == 10 { return "Oct" }
+    if m == 11 { return "Nov" }
+    "Dec"
+}
+
+fn date_to_string_impl(mut e: Engine, this_val: Value) -> Value fails { Exception } {
+    let t = this_date(mut e, this_val)?
+    if t.is_nan() { return Value.Str("Invalid Date") }
+    let p = date_parts(t)
+    let dn = day_name(p.7)
+    let mn = month_name(p.1)
+    let d = pad_int(p.2, 2)
+    let h = pad_int(p.3, 2)
+    let mi = pad_int(p.4, 2)
+    let s = pad_int(p.5, 2)
+    Value.Str("${dn} ${mn} ${d} ${p.0} ${h}:${mi}:${s} GMT+0000 (UTC)")
+}
+
+fn date_to_utc_string_impl(mut e: Engine, this_val: Value) -> Value fails { Exception } {
+    let t = this_date(mut e, this_val)?
+    if t.is_nan() { return Value.Str("Invalid Date") }
+    let p = date_parts(t)
+    let dn = day_name(p.7)
+    let mn = month_name(p.1)
+    let d = pad_int(p.2, 2)
+    let h = pad_int(p.3, 2)
+    let mi = pad_int(p.4, 2)
+    let s = pad_int(p.5, 2)
+    Value.Str("${dn}, ${d} ${mn} ${p.0} ${h}:${mi}:${s} GMT")
+}
+
+fn date_to_json_impl(mut e: Engine, this_val: Value) -> Value fails { Exception } {
+    let t = this_date(mut e, this_val)?
+    if t.is_nan() { return Value.Null }
+    date_iso_impl(mut e, this_val)?
+}
+
+fn date_set_time_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    if e.heap[id.raw].kind != ObjectKind.Date { fail error_exc(mut e, "TypeError", "this is not a Date object") }
+    let t = time_clip(arg_num(mut e, args, 0)?)
+    e.heap[id.raw].date_time = t
+    Value.Number(t)
+}
+
+// ---- Map ----
+
+fn map_find_index(e: Engine, id: ObjectId, key: Value) -> i64 {
+    let entries = e.heap[id.raw].map_entries.clone()
+    let i: u64 = 0
+    while i < entries.len() {
+        if same_value_zero(entries[i].0.clone(), key.clone()) { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+fn map_set_entry(mut e: Engine, id: ObjectId, k: Value, v: Value) {
+    let idx = map_find_index(e, id, k.clone())
+    if idx >= 0 {
+        e.heap[id.raw].map_entries[idx.to_u64()].1 = v.clone()
+        return
+    }
+    e.heap[id.raw].map_entries.push((k.clone(), v.clone()))
+}
+
+fn map_ctor_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let id = alloc_object(mut e, ObjectKind.Map, .Some(intrinsic(e, "Map.prototype")))
+    let a = arg_at(args, 0)
+    if !(a is .Undefined) && !(a is .Null) {
+        let items = iter_values(mut e, a)?
+        for item in items {
+            match item {
+                .Object(pid) => {
+                    let k = get_prop(mut e, pid, "0")?
+                    let v = get_prop(mut e, pid, "1")?
+                    map_set_entry(mut e, id, k, v)
+                },
+                _ => fail error_exc(mut e, "TypeError", "Iterator value is not an entry object"),
+            }
+        }
+    }
+    Value.Object(id)
+}
+
+fn require_map(mut e: Engine, this_val: Value) -> ObjectId fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    if e.heap[id.raw].kind != ObjectKind.Map { fail error_exc(mut e, "TypeError", "this is not a Map") }
+    id
+}
+
+fn map_get_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = require_map(mut e, this_val)?
+    let idx = map_find_index(e, id, arg_at(args, 0))
+    if idx >= 0 {
+        return e.heap[id.raw].map_entries[idx.to_u64()].1.clone()
+    }
+    Value.Undefined
+}
+
+fn map_set_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = require_map(mut e, this_val)?
+    map_set_entry(mut e, id, arg_at(args, 0), arg_at(args, 1))
+    Value.Object(id)
+}
+
+fn map_has_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = require_map(mut e, this_val)?
+    Value.Bool(map_find_index(e, id, arg_at(args, 0)) >= 0)
+}
+
+fn map_delete_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = require_map(mut e, this_val)?
+    let idx = map_find_index(e, id, arg_at(args, 0))
+    if idx < 0 { return Value.Bool(false) }
+    let _removed = e.heap[id.raw].map_entries.remove(idx.to_u64()) ?? (Value.Undefined, Value.Undefined)
+    Value.Bool(true)
+}
+
+fn map_clear_impl(mut e: Engine, this_val: Value) -> Value fails { Exception } {
+    let id = require_map(mut e, this_val)?
+    e.heap[id.raw].map_entries = []
+    Value.Undefined
+}
+
+fn map_for_each_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = require_map(mut e, this_val)?
+    let cb = arg_at(args, 0)
+    if !is_callable(e, cb.clone()) { fail error_exc(mut e, "TypeError", "callback is not a function") }
+    let this_arg = arg_at(args, 1)
+    let entries = e.heap[id.raw].map_entries.clone()
+    for entry in entries {
+        let mut_cargs = Vec.new<Value>()
+        mut_cargs.push(entry.1.clone())
+        mut_cargs.push(entry.0.clone())
+        mut_cargs.push(Value.Object(id))
+        let _r = call_value(mut e, cb.clone(), this_arg.clone(), mut_cargs)?
+    }
+    Value.Undefined
+}
+
+fn map_iter_impl(mut e: Engine, this_val: Value, mode: u64) -> Value fails { Exception } {
+    let id = require_map(mut e, this_val)?
+    let vals = Vec.new<Value>()
+    let entries = e.heap[id.raw].map_entries.clone()
+    for entry in entries {
+        if mode == 0 {
+            vals.push(entry.0.clone())
+        } else if mode == 1 {
+            vals.push(entry.1.clone())
+        } else {
+            let pair = new_array(mut e)
+            e.heap[pair.raw].elements.push(entry.0.clone())
+            e.heap[pair.raw].elements.push(entry.1.clone())
+            vals.push(Value.Object(pair))
+        }
+    }
+    make_iterator(mut e, vals)
+}
+
+// ---- Set ----
+
+fn set_find_index(e: Engine, id: ObjectId, v: Value) -> i64 {
+    let elems = e.heap[id.raw].elements.clone()
+    let i: u64 = 0
+    while i < elems.len() {
+        if same_value_zero(elems[i].clone(), v.clone()) { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+fn set_ctor_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let id = alloc_object(mut e, ObjectKind.Set, .Some(intrinsic(e, "Set.prototype")))
+    let a = arg_at(args, 0)
+    if !(a is .Undefined) && !(a is .Null) {
+        let items = iter_values(mut e, a)?
+        for item in items {
+            if set_find_index(e, id, item.clone()) < 0 {
+                e.heap[id.raw].elements.push(item.clone())
+            }
+        }
+    }
+    Value.Object(id)
+}
+
+fn require_set(mut e: Engine, this_val: Value) -> ObjectId fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    if e.heap[id.raw].kind != ObjectKind.Set { fail error_exc(mut e, "TypeError", "this is not a Set") }
+    id
+}
+
+fn set_add_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = require_set(mut e, this_val)?
+    let v = arg_at(args, 0)
+    if set_find_index(e, id, v.clone()) < 0 {
+        e.heap[id.raw].elements.push(v)
+    }
+    Value.Object(id)
+}
+
+fn set_has_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = require_set(mut e, this_val)?
+    Value.Bool(set_find_index(e, id, arg_at(args, 0)) >= 0)
+}
+
+fn set_delete_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = require_set(mut e, this_val)?
+    let idx = set_find_index(e, id, arg_at(args, 0))
+    if idx < 0 { return Value.Bool(false) }
+    let _removed = e.heap[id.raw].elements.remove(idx.to_u64()) ?? Value.Undefined
+    Value.Bool(true)
+}
+
+fn set_clear_impl(mut e: Engine, this_val: Value) -> Value fails { Exception } {
+    let id = require_set(mut e, this_val)?
+    e.heap[id.raw].elements = []
+    Value.Undefined
+}
+
+fn set_for_each_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = require_set(mut e, this_val)?
+    let cb = arg_at(args, 0)
+    if !is_callable(e, cb.clone()) { fail error_exc(mut e, "TypeError", "callback is not a function") }
+    let this_arg = arg_at(args, 1)
+    let elems = e.heap[id.raw].elements.clone()
+    for el in elems {
+        let mut_cargs = Vec.new<Value>()
+        mut_cargs.push(el.clone())
+        mut_cargs.push(el.clone())
+        mut_cargs.push(Value.Object(id))
+        let _r = call_value(mut e, cb.clone(), this_arg.clone(), mut_cargs)?
+    }
+    Value.Undefined
+}
+
+fn set_iter_impl(mut e: Engine, this_val: Value, mode: u64) -> Value fails { Exception } {
+    let id = require_set(mut e, this_val)?
+    let vals = Vec.new<Value>()
+    let elems = e.heap[id.raw].elements.clone()
+    for el in elems {
+        if mode == 0 {
+            vals.push(el.clone())
+        } else {
+            let pair = new_array(mut e)
+            e.heap[pair.raw].elements.push(el.clone())
+            e.heap[pair.raw].elements.push(el.clone())
+            vals.push(Value.Object(pair))
+        }
+    }
+    make_iterator(mut e, vals)
+}
+
+// ---- Promise ----
+
+fn new_promise(mut e: Engine) -> ObjectId {
+    alloc_object(mut e, ObjectKind.Promise, .Some(intrinsic(e, "Promise.prototype")))
+}
+
+fn promise_ctor_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let executor = arg_at(args, 0)
+    if !is_callable(e, executor.clone()) { fail error_exc(mut e, "TypeError", "Promise resolver is not a function") }
+    let id = new_promise(mut e)
+    let resolve_fn = make_bound(mut e, Value.Object(make_builtin_object(mut e, BuiltinId.PromiseResolveFn, "resolve", 1)), Value.Object(id), Vec.new<Value>())
+    let reject_fn = make_bound(mut e, Value.Object(make_builtin_object(mut e, BuiltinId.PromiseRejectFn, "reject", 1)), Value.Object(id), Vec.new<Value>())
+    let mut_cargs = Vec.new<Value>()
+    mut_cargs.push(resolve_fn)
+    mut_cargs.push(reject_fn)
+    let res: Result<Value, Exception> = try { call_value(mut e, executor, Value.Undefined, mut_cargs)? }
+    match res {
+        .Ok(_) => {},
+        .Err(ex) => {
+            let exv = exception_value(ex)
+            promise_reject(mut e, id, exv)
+        },
+    }
+    Value.Object(id)
+}
+
+fn promise_resolve_static(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let v = arg_at(args, 0)
+    if v is .Object(id) {
+        if e.heap[id.raw].kind == ObjectKind.Promise { return v }
+    }
+    let p = new_promise(mut e)
+    promise_resolve(mut e, p, v)
+    Value.Object(p)
+}
+
+fn promise_reject_static(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let p = new_promise(mut e)
+    promise_reject(mut e, p, arg_at(args, 0))
+    Value.Object(p)
+}
+
+fn require_promise(mut e: Engine, this_val: Value) -> ObjectId fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    if e.heap[id.raw].kind != ObjectKind.Promise { fail error_exc(mut e, "TypeError", "this is not a Promise") }
+    id
+}
+
+fn promise_then_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = require_promise(mut e, this_val)?
+    let on_f = arg_at(args, 0)
+    let on_r = arg_at(args, 1)
+    let res = promise_then(mut e, id, on_f, on_r)
+    Value.Object(res)
+}
+
+fn promise_shift_args(args: Vec<Value>) -> Vec<Value> {
+    let out = Vec.new<Value>()
+    out.push(Value.Undefined)
+    if args.len() > 0 { out.push(args[0].clone()) }
+    out
+}
+
+fn promise_finally_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = require_promise(mut e, this_val)?
+    let cb = arg_at(args, 0)
+    let mut_bargs = Vec.new<Value>()
+    mut_bargs.push(cb.clone())
+    let ok_fn = make_bound(mut e, Value.Object(make_builtin_object(mut e, BuiltinId.PromiseFinallyOk, "", 1)), Value.Undefined, mut_bargs)
+    let mut_bargs2 = Vec.new<Value>()
+    mut_bargs2.push(cb)
+    let err_fn = make_bound(mut e, Value.Object(make_builtin_object(mut e, BuiltinId.PromiseFinallyErr, "", 1)), Value.Undefined, mut_bargs2)
+    let res = promise_then(mut e, id, ok_fn, err_fn)
+    Value.Object(res)
+}
+
+fn promise_all_impl(mut e: Engine, args: Vec<Value>, mode: u64) -> Value fails { Exception } {
+    let items = iter_values(mut e, arg_at(args, 0))?
+    let result_p = new_promise(mut e)
+    if mode == 1 {
+        if items.len() == 0 { return Value.Object(result_p) }
+        let i: u64 = 0
+        while i < items.len() {
+            let item = items[i].clone()
+            let mut_rargs = Vec.new<Value>()
+            mut_rargs.push(Value.Object(result_p))
+            let mut_rargs2 = Vec.new<Value>()
+            mut_rargs2.push(Value.Object(result_p))
+            let ok_fn = make_bound(mut e, Value.Object(make_builtin_object(mut e, BuiltinId.PromiseRaceFulfill, "", 1)), Value.Undefined, mut_rargs)
+            let err_fn = make_bound(mut e, Value.Object(make_builtin_object(mut e, BuiltinId.PromiseRaceReject, "", 1)), Value.Undefined, mut_rargs2)
+            if item is .Object(iid) {
+                if e.heap[iid.raw].kind == ObjectKind.Promise {
+                    let _r = promise_then(mut e, iid, ok_fn, err_fn)
+                } else {
+                    promise_resolve(mut e, result_p, item.clone())
+                    return Value.Object(result_p)
+                }
+            } else {
+                promise_resolve(mut e, result_p, item.clone())
+                return Value.Object(result_p)
+            }
+            i += 1
+        }
+        return Value.Object(result_p)
+    }
+    let state = alloc_object(mut e, ObjectKind.Ordinary, .Some(intrinsic(e, "Object.prototype")))
+    let results = new_array(mut e)
+    let i2: u64 = 0
+    while i2 < items.len() {
+        e.heap[results.raw].elements.push(Value.Undefined)
+        i2 += 1
+    }
+    set_own_prop(mut e, state, "results", Value.Object(results), true, true, true)
+    set_own_prop(mut e, state, "count", Value.Number(0.0), true, true, true)
+    set_own_prop(mut e, state, "remaining", Value.Number(items.len().to_f64()), true, true, true)
+    set_own_prop(mut e, state, "promise", Value.Object(result_p), true, true, true)
+    if items.len() == 0 {
+        promise_resolve(mut e, result_p, Value.Object(results))
+        return Value.Object(result_p)
+    }
+    let fill_bid = if mode == 0 { BuiltinId.PromiseAllFulfill } else { BuiltinId.PromiseAllSettledFulfill }
+    let rej_bid = if mode == 0 { BuiltinId.PromiseAllReject } else { BuiltinId.PromiseAllSettledReject }
+    let i3: u64 = 0
+    while i3 < items.len() {
+        let item = items[i3].clone()
+        let mut_bargs = Vec.new<Value>()
+        mut_bargs.push(Value.Object(state))
+        mut_bargs.push(Value.Number(i3.to_f64()))
+        let mut_bargs2 = Vec.new<Value>()
+        mut_bargs2.push(Value.Object(state))
+        mut_bargs2.push(Value.Number(i3.to_f64()))
+        let ok_fn = make_bound(mut e, Value.Object(make_builtin_object(mut e, fill_bid, "", 1)), Value.Undefined, mut_bargs)
+        let err_fn = make_bound(mut e, Value.Object(make_builtin_object(mut e, rej_bid, "", 1)), Value.Undefined, mut_bargs2)
+        if item is .Object(iid) {
+            if e.heap[iid.raw].kind == ObjectKind.Promise {
+                let _r = promise_then(mut e, iid, ok_fn, err_fn)
+            } else {
+                let mut_cargs = Vec.new<Value>()
+                mut_cargs.push(Value.Object(state))
+                mut_cargs.push(Value.Number(i3.to_f64()))
+                mut_cargs.push(item.clone())
+                let _v = call_builtin(mut e, fill_bid, Value.Undefined, mut_cargs, false)?
+            }
+        } else {
+            let mut_cargs = Vec.new<Value>()
+            mut_cargs.push(Value.Object(state))
+            mut_cargs.push(Value.Number(i3.to_f64()))
+            mut_cargs.push(item.clone())
+            let _v = call_builtin(mut e, fill_bid, Value.Undefined, mut_cargs, false)?
+        }
+        i3 += 1
+    }
+    Value.Object(result_p)
+}
+
+fn promise_all_fulfill_impl(mut e: Engine, args: Vec<Value>, mode: u64) -> Value fails { Exception } {
+    let state_id = match arg_at(args, 0) { .Object(id) => id, _ => fail error_exc(mut e, "TypeError", "bad promise state") }
+    if mode == 2 {
+        promise_resolve(mut e, state_id, arg_at(args, 1))
+        return Value.Undefined
+    }
+    let idx = arg_int(mut e, args.clone(), 1)?.to_u64()
+    let v = arg_at(args, 2)
+    let promise_v = get_prop(mut e, state_id, "promise")?
+    let promise_id = match promise_v { .Object(id) => id, _ => fail error_exc(mut e, "TypeError", "bad promise state") }
+    let results_v = get_prop(mut e, state_id, "results")?
+    let results_id = match results_v { .Object(id) => id, _ => fail error_exc(mut e, "TypeError", "bad promise state") }
+    let stored: Value = if mode == 1 {
+        let obj = alloc_object(mut e, ObjectKind.Ordinary, .Some(intrinsic(e, "Object.prototype")))
+        set_own_prop(mut e, obj, "status", Value.Str("fulfilled"), true, true, true)
+        set_own_prop(mut e, obj, "value", v, true, true, true)
+        Value.Object(obj)
+    } else {
+        v
+    }
+    if idx < e.heap[results_id.raw].elements.len() {
+        e.heap[results_id.raw].elements[idx] = stored
+    }
+    let count_v = get_prop(mut e, state_id, "count")?
+    let count = to_number(mut e, count_v)? + 1.0
+    set_prop(mut e, state_id, "count", Value.Number(count))?
+    let remaining_v = get_prop(mut e, state_id, "remaining")?
+    let remaining = to_number(mut e, remaining_v)?
+    if count >= remaining {
+        promise_resolve(mut e, promise_id, Value.Object(results_id))
+    }
+    Value.Undefined
+}
+
+fn promise_all_reject_impl(mut e: Engine, args: Vec<Value>, mode: u64) -> Value fails { Exception } {
+    let state_id = match arg_at(args, 0) { .Object(id) => id, _ => fail error_exc(mut e, "TypeError", "bad promise state") }
+    if mode == 2 {
+        promise_reject(mut e, state_id, arg_at(args, 1))
+        return Value.Undefined
+    }
+    let idx = arg_int(mut e, args.clone(), 1)?.to_u64()
+    let reason = arg_at(args, 2)
+    let promise_v = get_prop(mut e, state_id, "promise")?
+    let promise_id = match promise_v { .Object(id) => id, _ => fail error_exc(mut e, "TypeError", "bad promise state") }
+    if mode == 0 {
+        promise_reject(mut e, promise_id, reason)
+        return Value.Undefined
+    }
+    let results_v = get_prop(mut e, state_id, "results")?
+    let results_id = match results_v { .Object(id) => id, _ => fail error_exc(mut e, "TypeError", "bad promise state") }
+    let obj = alloc_object(mut e, ObjectKind.Ordinary, .Some(intrinsic(e, "Object.prototype")))
+    set_own_prop(mut e, obj, "status", Value.Str("rejected"), true, true, true)
+    set_own_prop(mut e, obj, "reason", reason, true, true, true)
+    if idx < e.heap[results_id.raw].elements.len() {
+        e.heap[results_id.raw].elements[idx] = Value.Object(obj)
+    }
+    let count_v = get_prop(mut e, state_id, "count")?
+    let count = to_number(mut e, count_v)? + 1.0
+    set_prop(mut e, state_id, "count", Value.Number(count))?
+    let remaining_v = get_prop(mut e, state_id, "remaining")?
+    let remaining = to_number(mut e, remaining_v)?
+    if count >= remaining {
+        promise_resolve(mut e, promise_id, Value.Object(results_id))
+    }
+    Value.Undefined
+}
+
+fn iterator_next_impl(mut e: Engine, this_val: Value) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    let idx_v = get_prop(mut e, id, "__idx__")?
+    let mut_i = to_number(mut e, idx_v)?.to_i64()
+    if mut_i < 0 { mut_i = 0 }
+    let len = e.heap[id.raw].elements.len()
+    let res = alloc_object(mut e, ObjectKind.Ordinary, .Some(intrinsic(e, "Object.prototype")))
+    if mut_i.to_u64() < len {
+        let v = e.heap[id.raw].elements[mut_i.to_u64()].clone()
+        set_prop(mut e, id, "__idx__", Value.Number((mut_i + 1).to_f64()))?
+        set_own_prop(mut e, res, "value", v, true, true, true)
+        set_own_prop(mut e, res, "done", Value.Bool(false), true, true, true)
+    } else {
+        set_own_prop(mut e, res, "value", Value.Undefined, true, true, true)
+        set_own_prop(mut e, res, "done", Value.Bool(true), true, true, true)
+    }
+    Value.Object(res)
+}
+
+// ---- RegExp ----
+
+fn regexp_ctor_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let pv = arg_at(args, 0)
+    let fv = arg_at(args, 1)
+    let mut_pat = ""
+    let mut_flags = ""
+    let mut_from_rx = false
+    match pv.clone() {
+        .Undefined => { mut_pat = "" },
+        .Object(rid) => {
+            if e.heap[rid.raw].kind == ObjectKind.RegExp {
+                mut_pat = e.heap[rid.raw].regexp_pattern.clone()
+                mut_flags = e.heap[rid.raw].regexp_flags.clone()
+                mut_from_rx = true
+                if fv is .Undefined {
+                    if args.len() <= 0 { return pv }
+                }
+            } else {
+                mut_pat = to_string(mut e, pv.clone())?
+            }
+        },
+        _ => { mut_pat = to_string(mut e, pv.clone())? },
+    }
+    if !(fv is .Undefined) {
+        mut_flags = to_string(mut e, fv)?
+    } else if !mut_from_rx {
+        mut_flags = ""
+    }
+    let i: u64 = 0
+    while i < mut_flags.len() {
+        let c = mut_flags.byte(i)
+        if !(c == 'g' || c == 'i' || c == 'm' || c == 's' || c == 'u' || c == 'y') {
+            fail error_exc(mut e, "SyntaxError", "Invalid regular expression flags")
+        }
+        i += 1
+    }
+    make_regexp(mut e, mut_pat, mut_flags)?
+}
+
+fn utf16_index_to_byte(s: str, unit_idx: u64) -> u64 {
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if units >= unit_idx { return i }
+        let d = decode_scalar(s, i)
+        let cp = d.0
+        let add: u64 = if cp >= 0x10000u32 { 2 } else { 1 }
+        units += add
+        i += d.1
+    }
+    s.len()
+}
+
+fn regexp_exec_on(mut e: Engine, rx_id: ObjectId, s: str) -> Value fails { Exception } {
+    let pattern = e.heap[rx_id.raw].regexp_pattern.clone()
+    let flags = e.heap[rx_id.raw].regexp_flags.clone()
+    let global = flags.contains("g")
+    let mut_from_byte: u64 = 0
+    if global {
+        let li = get_prop(mut e, rx_id, "lastIndex")?
+        let n = to_number(mut e, li)?
+        if n > 0.0 { mut_from_byte = utf16_index_to_byte(s.clone(), n.to_i64().to_u64()) }
+    }
+    let m = regex_find(mut e, pattern.clone(), flags.clone(), s.clone(), mut_from_byte)?
+    match m {
+        .None => {
+            if global { set_prop(mut e, rx_id, "lastIndex", Value.Number(0.0))? }
+            Value.Null
+        },
+        .Some(mm) => {
+            let arr = new_array(mut e)
+            e.heap[arr.raw].elements.push(Value.Str(s[mm.start_byte..mm.end_byte].clone()))
+            for g in mm.groups {
+                match g {
+                    .Some(pair) => e.heap[arr.raw].elements.push(Value.Str(s[pair.0..pair.1].clone())),
+                    .None => e.heap[arr.raw].elements.push(Value.Undefined),
+                }
+            }
+            let idx_units = unicode.utf16_len(s[0..mm.start_byte].clone())
+            set_own_prop(mut e, arr, "index", Value.Number(idx_units.to_f64()), true, true, true)
+            set_own_prop(mut e, arr, "input", Value.Str(s.clone()), true, true, true)
+            if global {
+                let end_units = unicode.utf16_len(s[0..mm.end_byte].clone())
+                set_prop(mut e, rx_id, "lastIndex", Value.Number(end_units.to_f64()))?
+            }
+            Value.Object(arr)
+        },
+    }
+}
+
+fn regexp_test_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    if e.heap[id.raw].kind != ObjectKind.RegExp { fail error_exc(mut e, "TypeError", "this is not a RegExp") }
+    let s = arg_str(mut e, args, 0)?
+    let r = regexp_exec_on(mut e, id, s)?
+    match r {
+        .Null => Value.Bool(false),
+        _ => Value.Bool(true),
+    }
+}
+
+fn regexp_exec_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let id = this_obj(mut e, this_val)?
+    if e.heap[id.raw].kind != ObjectKind.RegExp { fail error_exc(mut e, "TypeError", "this is not a RegExp") }
+    let s = arg_str(mut e, args, 0)?
+    regexp_exec_on(mut e, id, s)?
+}
+
+fn regex_replace_string(mut e: Engine, s: str, rx_id: ObjectId, repl: Value, force_all: bool) -> Value fails { Exception } {
+    let pattern = e.heap[rx_id.raw].regexp_pattern.clone()
+    let flags = e.heap[rx_id.raw].regexp_flags.clone()
+    let global = flags.contains("g") || force_all
+    let out = ""
+    let mut_from: u64 = 0
+    let mut_done = false
+    let mut_guard: u64 = 0
+    while !mut_done && mut_guard < 10000 {
+        mut_guard += 1
+        let m = regex_find(mut e, pattern.clone(), flags.clone(), s.clone(), mut_from)?
+        match m {
+            .None => {
+                std.text.push(mut out, s[mut_from..s.len()].clone())
+                mut_done = true
+            },
+            .Some(mm) => {
+                std.text.push(mut out, s[mut_from..mm.start_byte].clone())
+                let matched = s[mm.start_byte..mm.end_byte].clone()
+                let replacement: str = if is_callable(e, repl.clone()) {
+                    let mut_cargs = Vec.new<Value>()
+                    mut_cargs.push(Value.Str(matched.clone()))
+                    mut_cargs.push(Value.Number(unicode.utf16_len(s[0..mm.start_byte].clone()).to_f64()))
+                    mut_cargs.push(Value.Str(s.clone()))
+                    for g in mm.groups.clone() {
+                        match g {
+                            .Some(pair) => mut_cargs.push(Value.Str(s[pair.0..pair.1].clone())),
+                            .None => mut_cargs.push(Value.Undefined),
+                        }
+                    }
+                    let rv = call_value(mut e, repl.clone(), Value.Undefined, mut_cargs)?
+                    to_string(mut e, rv)?
+                } else {
+                    let rs = to_string(mut e, repl.clone())?
+                    expand_replacement(rs, matched.clone())
+                }
+                std.text.push(mut out, replacement)
+                mut_from = mm.end_byte
+                if !global { mut_done = true }
+                if mm.end_byte == mm.start_byte {
+                    if mut_from < s.len() {
+                        let d = decode_scalar(s, mut_from)
+                        std.text.push(mut out, s[mut_from..mut_from + d.1].clone())
+                        mut_from += d.1
+                    } else {
+                        mut_done = true
+                    }
+                }
+            },
+        }
+    }
+    if !mut_done {
+        std.text.push(mut out, s[mut_from..s.len()].clone())
+    }
+    Value.Str(out)
+}

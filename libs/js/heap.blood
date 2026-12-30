@@ -1,0 +1,1007 @@
+namespace js
+
+fn empty_object(kind: ObjectKind, proto: Option<ObjectId>) -> JsObject {
+    JsObject {
+        kind,
+        proto,
+        props: [],
+        elements: [],
+        extensible: true,
+        func: .None,
+        native: .None,
+        host: .None,
+        builtin: BuiltinId.None,
+        date_time: 0.0,
+        regexp_pattern: "",
+        regexp_flags: "",
+        regexp_last_index: 0,
+        map_entries: [],
+        promise_state: 0,
+        promise_result: Value.Undefined,
+        reactions: [],
+        bound_target: Value.Undefined,
+        bound_this: Value.Undefined,
+        bound_args: [],
+        marked: false,
+        alive: true,
+    }
+}
+
+fn dead_object() -> JsObject {
+    let o = empty_object(ObjectKind.Ordinary, .None)
+    o.alive = false
+    o.extensible = false
+    o
+}
+
+fn alloc_object(mut e: Engine, kind: ObjectKind, proto: Option<ObjectId>) -> ObjectId {
+    let obj = empty_object(kind, proto)
+    e.allocations += 1
+    if e.free_ids.len() > 0 {
+        let id = e.free_ids.pop() ?? 0
+        e.heap[id] = obj
+        return ObjectId { raw: id }
+    }
+    let id = e.heap.len()
+    e.heap.push(obj)
+    ObjectId { raw: id }
+}
+
+fn alloc_env(mut e: Engine, parent: Option<u64>, has_this: bool, this_val: Value, is_function: bool) -> u64 {
+    let env = Env {
+        parent,
+        vars: [],
+        has_this,
+        this_val: this_val.clone(),
+        is_function,
+        marked: false,
+        alive: true,
+    }
+    e.allocations += 1
+    if e.free_envs.len() > 0 {
+        let id = e.free_envs.pop() ?? 0
+        e.envs[id] = env
+        return id
+    }
+    let id = e.envs.len()
+    e.envs.push(env)
+    id
+}
+
+fn intrinsic(e: Engine, name: str) -> ObjectId {
+    e.intrinsics.lookup(name) ?? ObjectId { raw: 0 }
+}
+
+fn parse_index(key: str) -> Option<u64> {
+    if key.len() == 0 || key.len() > 10 { return .None }
+    if key.len() > 1 && key.byte(0) == '0' { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < key.len() {
+        let b = key.byte(i)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if v > 4294967294 { return .None }
+    .Some(v)
+}
+
+fn is_callable(e: Engine, v: Value) -> bool {
+    match v {
+        .Object(id) => {
+            if id.raw >= e.heap.len() { return false }
+            let o = e.heap[id.raw]
+            if !o.alive { return false }
+            if o.kind == ObjectKind.Function || o.kind == ObjectKind.Native || o.kind == ObjectKind.Builtin || o.kind == ObjectKind.Bound { return true }
+            if o.kind == ObjectKind.Host {
+                if o.host is .Some(h) {
+                    if h.call is .Some(_) { return true }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn find_prop_index(o: JsObject, key: str) -> i64 {
+    let i: u64 = 0
+    while i < o.props.len() {
+        if o.props[i].key == key { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+fn make_data_prop(key: str, value: Value, writable: bool, enumerable: bool, configurable: bool) -> Prop {
+    Prop {
+        key: key.clone(),
+        value: value.clone(),
+        writable,
+        enumerable,
+        configurable,
+        getter: .None,
+        setter: .None,
+    }
+}
+
+fn set_own_prop(mut e: Engine, id: ObjectId, key: str, value: Value, writable: bool, enumerable: bool, configurable: bool) {
+    let idx = find_prop_index(e.heap[id.raw], key)
+    if idx >= 0 {
+        e.heap[id.raw].props[idx.to_u64()].value = value.clone()
+        return
+    }
+    let p = make_data_prop(key.clone(), value.clone(), writable, enumerable, configurable)
+    e.heap[id.raw].props.push(p)
+}
+
+fn set_prop_simple(mut e: Engine, id: ObjectId, key: str, value: Value) {
+    set_own_prop(mut e, id, key, value, true, true, true)
+}
+
+fn define_prop(mut e: Engine, id: ObjectId, p: Prop) {
+    let idx = find_prop_index(e.heap[id.raw], p.key)
+    if idx >= 0 {
+        e.heap[id.raw].props[idx.to_u64()] = p.clone()
+    } else {
+        e.heap[id.raw].props.push(p.clone())
+    }
+}
+
+fn get_own_prop(e: Engine, id: ObjectId, key: str) -> Option<Prop> {
+    if id.raw >= e.heap.len() || !e.heap[id.raw].alive { return .None }
+    let idx = find_prop_index(e.heap[id.raw], key)
+    if idx < 0 { return .None }
+    .Some(e.heap[id.raw].props[idx.to_u64()].clone())
+}
+
+fn error_exc(mut e: Engine, kind: str, msg: str) -> Exception {
+    let v = make_error_object(mut e, kind, msg)
+    Exception.Thrown { value: v }
+}
+
+fn make_error_object(mut e: Engine, kind: str, msg: str) -> Value {
+    let proto_name = if kind == "TypeError" { "TypeError.prototype" } else if kind == "RangeError" { "RangeError.prototype" } else if kind == "ReferenceError" { "ReferenceError.prototype" } else if kind == "SyntaxError" { "SyntaxError.prototype" } else if kind == "URIError" { "URIError.prototype" } else if kind == "EvalError" { "EvalError.prototype" } else { "Error.prototype" }
+    let proto = intrinsic(e, proto_name)
+    let id = alloc_object(mut e, ObjectKind.Error, .Some(proto))
+    set_own_prop(mut e, id, "name", Value.Str(kind.clone()), true, false, true)
+    set_own_prop(mut e, id, "message", Value.Str(msg.clone()), true, false, true)
+    let stack = if msg.is_empty() { kind.clone() } else { "${kind}: ${msg}" }
+    set_own_prop(mut e, id, "stack", Value.Str(stack), true, false, true)
+    Value.Object(id)
+}
+
+fn exception_value(ex: Exception) -> Value {
+    match ex {
+        Exception.Thrown { value } => value.clone(),
+    }
+}
+
+fn exception_message(mut e: Engine, v: Value) -> str {
+    match v {
+        .Object(id) => {
+            if id.raw < e.heap.len() && e.heap[id.raw].alive && e.heap[id.raw].kind == ObjectKind.Error {
+                let n = match get_own_prop(e, id, "name") { .Some(p) => p.value, .None => Value.Str("Error") }
+                let m = match get_own_prop(e, id, "message") { .Some(p) => p.value, .None => Value.Str("") }
+                let ns = match n { .Str(s) => s.clone(), _ => "Error" }
+                let ms = match m { .Str(s) => s.clone(), _ => "" }
+                if ms.is_empty() { return ns }
+                return "${ns}: ${ms}"
+            }
+            "[object Object]"
+        },
+        .Str(s) => s.clone(),
+        _ => v.display(),
+    }
+}
+
+fn throw_from_error(mut e: Engine, err: Error) -> Exception {
+    let pend = e.pending_exception.clone()
+    match pend {
+        .Some(v) => {
+            e.pending_exception = .None
+            Exception.Thrown { value: v }
+        },
+        .None => {
+            let msg = match err {
+                .Syntax { message, .. } => message,
+                .Runtime { message } => message,
+                .Unsupported { what } => "Unsupported: ${what}",
+            }
+            Exception.Thrown { value: make_error_object(mut e, "Error", msg) }
+        },
+    }
+}
+
+/// Property read on an object id (walks the prototype chain, invokes getters).
+fn get_prop(mut e: Engine, id: ObjectId, key: str) -> Value fails { Exception } {
+    if id.raw >= e.heap.len() || !e.heap[id.raw].alive { return Value.Undefined }
+    let cur = id
+    let guard: u64 = 0
+    while guard < 512 {
+        if cur.raw >= e.heap.len() || !e.heap[cur.raw].alive { return Value.Undefined }
+        let kind = e.heap[cur.raw].kind
+        if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+            if key == "length" { return Value.Number(e.heap[cur.raw].elements.len().to_f64()) }
+            if parse_index(key) is .Some(idx) {
+                if idx < e.heap[cur.raw].elements.len() { return e.heap[cur.raw].elements[idx].clone() }
+            }
+        }
+        if kind == ObjectKind.Map && key == "size" {
+            return Value.Number(e.heap[cur.raw].map_entries.len().to_f64())
+        }
+        if kind == ObjectKind.Set && key == "size" {
+            return Value.Number(e.heap[cur.raw].elements.len().to_f64())
+        }
+        if kind == ObjectKind.Host {
+            let host_opt = e.heap[cur.raw].host.clone()
+            if host_opt is .Some(h) {
+                let data = h.data
+                if h.get is .Some(cb) {
+                    let r = cb(mut e, data, key)
+                    let r2: Result<Option<Value>, Error> = r.clone()
+                    match r2 {
+                        .Ok(opt) => {
+                            match opt {
+                                .Some(v) => { return v.clone() },
+                                .None => {},
+                            }
+                        },
+                        .Err(err) => { fail throw_from_error(mut e, err.clone()) },
+                    }
+                }
+            }
+        }
+        let idx = find_prop_index(e.heap[cur.raw], key)
+        if idx >= 0 {
+            let p = e.heap[cur.raw].props[idx.to_u64()].clone()
+            if p.getter is .Some(g) {
+                let args = Vec.new<Value>()
+                return call_value(mut e, g, Value.Object(id), args)?
+            }
+            return p.value
+        }
+        let proto = e.heap[cur.raw].proto
+        if proto is .Some(p2) {
+            cur = p2
+            guard += 1
+        } else {
+            return Value.Undefined
+        }
+    }
+    Value.Undefined
+}
+
+/// Property write on an object id.
+fn set_prop(mut e: Engine, id: ObjectId, key: str, value: Value) fails { Exception } {
+    if id.raw >= e.heap.len() || !e.heap[id.raw].alive { return }
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Host {
+        let host_opt = e.heap[id.raw].host.clone()
+        if host_opt is .Some(h) {
+            let data = h.data
+            if h.set is .Some(cb) {
+                let r = cb(mut e, data, key, value.clone())
+                let r2: Result<(), Error> = r.clone()
+                match r2 {
+                    .Ok(_) => { return },
+                    .Err(err) => { fail throw_from_error(mut e, err.clone()) },
+                }
+            }
+        }
+    }
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        if key == "length" {
+            let n = to_number(mut e, value)?
+            if n.is_nan() || n < 0.0 { fail error_exc(mut e, "RangeError", "Invalid array length") }
+            let new_len = n.to_i64().to_u64()
+            let cur_len = e.heap[id.raw].elements.len()
+            if new_len < cur_len {
+                while e.heap[id.raw].elements.len() > new_len {
+                    let _p = e.heap[id.raw].elements.pop() ?? Value.Undefined
+                }
+            } else {
+                if new_len > 10000000 { fail error_exc(mut e, "RangeError", "Array length too large") }
+                while e.heap[id.raw].elements.len() < new_len {
+                    e.heap[id.raw].elements.push(Value.Undefined)
+                }
+            }
+            return
+        }
+        if parse_index(key) is .Some(idx) {
+            if idx > 10000000 { fail error_exc(mut e, "RangeError", "Array index too large") }
+            while e.heap[id.raw].elements.len() <= idx {
+                e.heap[id.raw].elements.push(Value.Undefined)
+            }
+            e.heap[id.raw].elements[idx] = value.clone()
+            return
+        }
+    }
+    let idx = find_prop_index(e.heap[id.raw], key)
+    if idx >= 0 {
+        let p = e.heap[id.raw].props[idx.to_u64()].clone()
+        if p.setter is .Some(s) {
+            let args = Vec.new<Value>()
+            args.push(value.clone())
+            let _r = call_value(mut e, s, Value.Object(id), args)?
+            return
+        }
+        if !p.writable { return }
+        e.heap[id.raw].props[idx.to_u64()].value = value.clone()
+        return
+    }
+    let cur = id
+    let proto_opt = e.heap[id.raw].proto
+    let guard: u64 = 0
+    while guard < 512 {
+        if proto_opt is .Some(pid) {
+            if pid.raw >= e.heap.len() || !e.heap[pid.raw].alive { break }
+            let pidx = find_prop_index(e.heap[pid.raw], key)
+            if pidx >= 0 {
+                let p = e.heap[pid.raw].props[pidx.to_u64()].clone()
+                if p.setter is .Some(s) {
+                    let args = Vec.new<Value>()
+                    args.push(value.clone())
+                    let _r = call_value(mut e, s, Value.Object(id), args)?
+                    return
+                }
+                if !p.writable { return }
+                break
+            }
+            proto_opt = e.heap[pid.raw].proto
+            cur = pid
+        } else {
+            break
+        }
+    }
+    if e.heap[id.raw].extensible {
+        let p = make_data_prop(key.clone(), value.clone(), true, true, true)
+        e.heap[id.raw].props.push(p)
+    }
+}
+
+fn set_value_prop(mut e: Engine, target: Value, key: str, value: Value) fails { Exception } {
+    match target {
+        .Object(id) => set_prop(mut e, id, key, value)?,
+        .Undefined | .Null => {
+            fail error_exc(mut e, "TypeError", "Cannot set properties of ${target.display()} (setting '${key}')")
+        },
+        _ => {},
+    }
+}
+
+fn get_value_prop(mut e: Engine, target: Value, key: str) -> Value fails { Exception } {
+    match target {
+        .Object(id) => get_prop(mut e, id, key)?,
+        .Str(s) => {
+            if key == "length" { return Value.Number(unicode.utf16_len(s).to_f64()) }
+            if parse_index(key) is .Some(idx) {
+                let units = std.utf16.utf8_to_utf16(s)
+                if idx < units.len() { return Value.Str(std.utf16.utf16_to_utf8_lossy(units[idx..idx + 1])) }
+                return Value.Undefined
+            }
+            let proto = intrinsic(e, "String.prototype")
+            get_prop(mut e, proto, key)?
+        },
+        .Number(_) => {
+            let proto = intrinsic(e, "Number.prototype")
+            get_prop(mut e, proto, key)?
+        },
+        .Bool(_) => {
+            let proto = intrinsic(e, "Boolean.prototype")
+            get_prop(mut e, proto, key)?
+        },
+        .Undefined | .Null => {
+            fail error_exc(mut e, "TypeError", "Cannot read properties of ${target.display()} (reading '${key}')")
+        },
+    }
+}
+
+fn delete_prop(mut e: Engine, id: ObjectId, key: str) -> bool fails { Exception } {
+    if id.raw >= e.heap.len() || !e.heap[id.raw].alive { return true }
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Host {
+        let host_opt = e.heap[id.raw].host.clone()
+        if host_opt is .Some(h) {
+            let data = h.data
+            if h.delete is .Some(cb) {
+                return cb(mut e, data, key)
+            }
+        }
+    }
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        if parse_index(key) is .Some(idx) {
+            if idx < e.heap[id.raw].elements.len() {
+                e.heap[id.raw].elements[idx] = Value.Undefined
+            }
+            return true
+        }
+    }
+    let idx = find_prop_index(e.heap[id.raw], key)
+    if idx >= 0 {
+        if !e.heap[id.raw].props[idx.to_u64()].configurable { return false }
+        let _removed = e.heap[id.raw].props.remove(idx.to_u64()) ?? make_data_prop("", Value.Undefined, false, false, false)
+        return true
+    }
+    true
+}
+
+fn has_own_prop(mut e: Engine, id: ObjectId, key: str) -> bool {
+    if id.raw >= e.heap.len() || !e.heap[id.raw].alive { return false }
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        if key == "length" { return true }
+        if parse_index(key) is .Some(idx) {
+            if idx < e.heap[id.raw].elements.len() { return true }
+        }
+    }
+    if (kind == ObjectKind.Map || kind == ObjectKind.Set) && key == "size" { return true }
+    if find_prop_index(e.heap[id.raw], key) >= 0 { return true }
+    if kind == ObjectKind.Host {
+        let host_opt = e.heap[id.raw].host.clone()
+        if host_opt is .Some(h) {
+            let data = h.data
+            if h.has is .Some(cb) { return cb(mut e, data, key) }
+        }
+    }
+    false
+}
+
+fn has_prop(mut e: Engine, id: ObjectId, key: str) -> bool {
+    let cur = id
+    let guard: u64 = 0
+    while guard < 512 {
+        if cur.raw >= e.heap.len() || !e.heap[cur.raw].alive { return false }
+        if has_own_prop(mut e, cur, key) { return true }
+        let proto = e.heap[cur.raw].proto
+        if proto is .Some(p) {
+            cur = p
+            guard += 1
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+fn own_keys(mut e: Engine, id: ObjectId, enumerable_only: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    if id.raw >= e.heap.len() || !e.heap[id.raw].alive { return out }
+    let kind = e.heap[id.raw].kind
+    if kind == ObjectKind.Array || kind == ObjectKind.Arguments {
+        let n = e.heap[id.raw].elements.len()
+        let i: u64 = 0
+        while i < n {
+            out.push(std.text.show(i))
+            i += 1
+        }
+    }
+    let nprops = e.heap[id.raw].props.len()
+    let i: u64 = 0
+    while i < nprops {
+        let p = e.heap[id.raw].props[i].clone()
+        if !enumerable_only || p.enumerable {
+            let dup = false
+            for k in out {
+                if k == p.key { dup = true }
+            }
+            if !dup { out.push(p.key.clone()) }
+        }
+        i += 1
+    }
+    if kind == ObjectKind.Host {
+        let host_opt = e.heap[id.raw].host.clone()
+        if host_opt is .Some(h) {
+            let data = h.data
+            if h.own_keys is .Some(cb) {
+                let ks = cb(mut e, data)
+                for k in ks { out.push(k.clone()) }
+            }
+        }
+    }
+    out
+}
+
+// ---- type conversions ----
+
+fn string_to_number(s: str) -> f64 {
+    let t = s.trim()
+    if t.is_empty() { return 0.0 }
+    if t == "Infinity" || t == "+Infinity" { return std.f64.INFINITY }
+    if t == "-Infinity" { return std.f64.NEG_INFINITY }
+    if t == "NaN" { return std.f64.NAN }
+    if t.starts_with("0x") || t.starts_with("0X") {
+        let v: f64 = 0.0
+        let i: u64 = 2
+        if t.len() == 2 { return std.f64.NAN }
+        while i < t.len() {
+            let b = t.byte(i)
+            if !is_hex_digit(b) { return std.f64.NAN }
+            v = v * 16.0 + hex_val(b).to_f64()
+            i += 1
+        }
+        return v
+    }
+    if t.starts_with("0b") || t.starts_with("0B") {
+        let v: f64 = 0.0
+        let i: u64 = 2
+        if t.len() == 2 { return std.f64.NAN }
+        while i < t.len() {
+            let b = t.byte(i)
+            if b != '0' && b != '1' { return std.f64.NAN }
+            v = v * 2.0 + (b - '0').to_f64()
+            i += 1
+        }
+        return v
+    }
+    if t.starts_with("0o") || t.starts_with("0O") {
+        let v: f64 = 0.0
+        let i: u64 = 2
+        if t.len() == 2 { return std.f64.NAN }
+        while i < t.len() {
+            let b = t.byte(i)
+            if b < '0' || b > '7' { return std.f64.NAN }
+            v = v * 8.0 + (b - '0').to_f64()
+            i += 1
+        }
+        return v
+    }
+    let cleaned = clean_number(t)
+    std.num.parse_f64(cleaned) ?? std.f64.NAN
+}
+
+fn to_primitive(mut e: Engine, v: Value, hint: str) -> Value fails { Exception } {
+    match v {
+        .Object(id) => {
+            let first = if hint == "number" { "valueOf" } else { "toString" }
+            let second = if hint == "number" { "toString" } else { "valueOf" }
+            let m1 = get_prop(mut e, id, first)?
+            if is_callable(e, m1) {
+                let args = Vec.new<Value>()
+                let r = call_value(mut e, m1, v.clone(), args)?
+                let is_obj = match r { .Object(_) => true, _ => false }
+                if !is_obj { return r }
+            }
+            let m2 = get_prop(mut e, id, second)?
+            if is_callable(e, m2) {
+                let args = Vec.new<Value>()
+                let r = call_value(mut e, m2, v.clone(), args)?
+                let is_obj = match r { .Object(_) => true, _ => false }
+                if !is_obj { return r }
+            }
+            fail error_exc(mut e, "TypeError", "Cannot convert object to primitive value")
+        },
+        _ => v.clone(),
+    }
+}
+
+fn to_number(mut e: Engine, v: Value) -> f64 fails { Exception } {
+    match v {
+        .Number(n) => n,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Null => 0.0,
+        .Undefined => std.f64.NAN,
+        .Str(s) => string_to_number(s),
+        .Object(_) => {
+            let p = to_primitive(mut e, v, "number")?
+            to_number(mut e, p)?
+        },
+    }
+}
+
+fn to_integer(mut e: Engine, v: Value) -> f64 fails { Exception } {
+    let n = to_number(mut e, v)?
+    if n.is_nan() { return 0.0 }
+    if n == 0.0 || n.is_infinite() { return n }
+    let t = if n < 0.0 { -n.to_i64().to_f64() } else { n.to_i64().to_f64() }
+    if n < 0.0 { -t } else { t }
+}
+
+fn to_string(mut e: Engine, v: Value) -> str fails { Exception } {
+    match v {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Number(n) => format_number(n),
+        .Str(s) => s.clone(),
+        .Object(id) => {
+            let kind = e.heap[id.raw].kind
+            if kind == ObjectKind.Array {
+                let elems = e.heap[id.raw].elements.clone()
+                let out = ""
+                let i: u64 = 0
+                while i < elems.len() {
+                    if i > 0 { std.text.push(mut out, ",") }
+                    let el = elems[i].clone()
+                    if el is .Undefined || el is .Null {
+                        // empty slot in join
+                    } else {
+                        let s = to_string(mut e, el)?
+                        std.text.push(mut out, s)
+                    }
+                    i += 1
+                }
+                return out
+            }
+            if kind == ObjectKind.Error {
+                return exception_message(mut e, v)
+            }
+            if kind == ObjectKind.Function || kind == ObjectKind.Native || kind == ObjectKind.Builtin {
+                let nm = match get_own_prop(e, id, "name") { .Some(p) => p.value, .None => Value.Str("") }
+                let ns = match nm { .Str(s) => s.clone(), _ => "" }
+                return "function ${ns}() { [native code] }"
+            }
+            let p = to_primitive(mut e, v, "string")?
+            match p {
+                .Object(_) => "[object Object]",
+                _ => to_string(mut e, p)?,
+            }
+        },
+    }
+}
+
+fn to_boolean(v: Value) -> bool {
+    v.is_truthy()
+}
+
+fn to_int32(n: f64) -> i64 {
+    if n.is_nan() || n.is_infinite() { return 0 }
+    let t = if n < 0.0 { -n } else { n }
+    if t >= 9.0e18 { return 0 }
+    let i = n.to_i64()
+    let m = i % 4294967296
+    if m < 0 { m + 4294967296 } else { m }
+}
+
+fn to_uint32(n: f64) -> i64 {
+    to_int32(n)
+}
+
+fn signed32(u: i64) -> i64 {
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+fn strict_equal(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Undefined, .Undefined) => true,
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Number(x), .Number(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Object(x), .Object(y)) => x.raw == y.raw,
+        _ => false,
+    }
+}
+
+fn same_value_zero(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Number(x), .Number(y)) => {
+            if x.is_nan() && y.is_nan() { return true }
+            x == y
+        },
+        _ => strict_equal(a, b),
+    }
+}
+
+fn loose_equal(mut e: Engine, a: Value, b: Value) -> bool fails { Exception } {
+    match (a.clone(), b.clone()) {
+        (.Undefined, .Null) | (.Null, .Undefined) => true,
+        (.Number(x), .Number(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Object(x), .Object(y)) => x.raw == y.raw,
+        (.Number(x), .Str(y)) => x == string_to_number(y),
+        (.Str(x), .Number(y)) => string_to_number(x) == y,
+        (.Bool(x), _) => loose_equal(mut e, Value.Number(if x { 1.0 } else { 0.0 }), b)?,
+        (_, .Bool(y)) => loose_equal(mut e, a, Value.Number(if y { 1.0 } else { 0.0 }))?,
+        (.Object(_), .Str(_)) | (.Object(_), .Number(_)) => {
+            let p = to_primitive(mut e, a, "default")?
+            loose_equal(mut e, p, b)?
+        },
+        (.Str(_), .Object(_)) | (.Number(_), .Object(_)) => {
+            let p = to_primitive(mut e, b, "default")?
+            loose_equal(mut e, a, p)?
+        },
+        _ => false,
+    }
+}
+
+// ---- promises ----
+
+fn enqueue_job(mut e: Engine, job: Job) {
+    e.jobs.push(job.clone())
+}
+
+fn promise_fulfill(mut e: Engine, id: ObjectId, value: Value) {
+    if e.heap[id.raw].promise_state != 0 { return }
+    e.heap[id.raw].promise_state = 1
+    e.heap[id.raw].promise_result = value.clone()
+    let reactions = e.heap[id.raw].reactions.clone()
+    e.heap[id.raw].reactions = []
+    for r in reactions {
+        let job = Job {
+            is_reaction: true,
+            callback: Value.Undefined,
+            this_val: Value.Undefined,
+            args: [],
+            on_fulfilled: r.on_fulfilled.clone(),
+            on_rejected: r.on_rejected.clone(),
+            result_promise: r.result_promise,
+            value: value.clone(),
+            rejected: false,
+        }
+        e.jobs.push(job)
+    }
+}
+
+fn promise_reject(mut e: Engine, id: ObjectId, value: Value) {
+    if e.heap[id.raw].promise_state != 0 { return }
+    e.heap[id.raw].promise_state = 2
+    e.heap[id.raw].promise_result = value.clone()
+    let reactions = e.heap[id.raw].reactions.clone()
+    e.heap[id.raw].reactions = []
+    for r in reactions {
+        let job = Job {
+            is_reaction: true,
+            callback: Value.Undefined,
+            this_val: Value.Undefined,
+            args: [],
+            on_fulfilled: r.on_fulfilled.clone(),
+            on_rejected: r.on_rejected.clone(),
+            result_promise: r.result_promise,
+            value: value.clone(),
+            rejected: true,
+        }
+        e.jobs.push(job)
+    }
+}
+
+fn promise_resolve(mut e: Engine, id: ObjectId, value: Value) {
+    if e.heap[id.raw].promise_state != 0 { return }
+    if value is .Object(vid) {
+        if vid.raw == id.raw { return }
+        if vid.raw < e.heap.len() && e.heap[vid.raw].alive && e.heap[vid.raw].kind == ObjectKind.Promise {
+            let state = e.heap[vid.raw].promise_state
+            if state == 1 {
+                let v = e.heap[vid.raw].promise_result.clone()
+                promise_fulfill(mut e, id, v)
+                return
+            }
+            if state == 2 {
+                let v = e.heap[vid.raw].promise_result.clone()
+                promise_reject(mut e, id, v)
+                return
+            }
+            let r = Reaction {
+                on_fulfilled: Value.Undefined,
+                on_rejected: Value.Undefined,
+                result_promise: id,
+            }
+            e.heap[vid.raw].reactions.push(r)
+            return
+        }
+    }
+    promise_fulfill(mut e, id, value)
+}
+
+fn promise_then(mut e: Engine, promise: ObjectId, on_fulfilled: Value, on_rejected: Value) -> ObjectId {
+    let proto = intrinsic(e, "Promise.prototype")
+    let result = alloc_object(mut e, ObjectKind.Promise, .Some(proto))
+    let state = e.heap[promise.raw].promise_state
+    if state == 0 {
+        let r = Reaction { on_fulfilled: on_fulfilled.clone(), on_rejected: on_rejected.clone(), result_promise: result }
+        e.heap[promise.raw].reactions.push(r)
+        return result
+    }
+    let val = e.heap[promise.raw].promise_result.clone()
+    let job = Job {
+        is_reaction: true,
+        callback: Value.Undefined,
+        this_val: Value.Undefined,
+        args: [],
+        on_fulfilled: on_fulfilled.clone(),
+        on_rejected: on_rejected.clone(),
+        result_promise: result,
+        value: val,
+        rejected: state == 2,
+    }
+    e.jobs.push(job)
+    result
+}
+
+fn run_reaction_job(mut e: Engine, job: Job) -> Value fails { Exception } {
+    let handler = if job.rejected { job.on_rejected } else { job.on_fulfilled }
+    if !is_callable(e, handler) {
+        if job.rejected {
+            promise_reject(mut e, job.result_promise, job.value)
+        } else {
+            promise_fulfill(mut e, job.result_promise, job.value)
+        }
+        return Value.Undefined
+    }
+    let args = Vec.new<Value>()
+    args.push(job.value.clone())
+    let res: Result<Value, Exception> = try { call_value(mut e, handler, Value.Undefined, args)? }
+    match res {
+        .Ok(v) => {
+            promise_resolve(mut e, job.result_promise, v)
+            Value.Undefined
+        },
+        .Err(ex) => {
+            let exv = match ex { Exception.Thrown { value } => value }
+            promise_reject(mut e, job.result_promise, exv)
+            Value.Undefined
+        },
+    }
+}
+
+fn execute_job(mut e: Engine, job: Job) -> Value fails { Exception } {
+    if job.is_reaction {
+        return run_reaction_job(mut e, job)?
+    }
+    call_value(mut e, job.callback, job.this_val, job.args)?
+}
+
+// ---- garbage collector (mark-sweep, handles cycles) ----
+
+fn gc_mark_value(mut e: Engine, mut obj_work: Vec<u64>, mut env_work: Vec<u64>, v: Value) {
+    match v {
+        .Object(id) => {
+            if id.raw < e.heap.len() && e.heap[id.raw].alive && !e.heap[id.raw].marked {
+                e.heap[id.raw].marked = true
+                obj_work.push(id.raw)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn gc_mark_env(mut e: Engine, mut env_work: Vec<u64>, id: u64) {
+    if id < e.envs.len() && e.envs[id].alive && !e.envs[id].marked {
+        e.envs[id].marked = true
+        env_work.push(id)
+    }
+}
+
+fn gc_collect(mut e: Engine) -> u64 {
+    let obj_work = Vec.new<u64>()
+    let env_work = Vec.new<u64>()
+    gc_mark_value(mut e, mut obj_work, mut env_work, Value.Object(e.global_obj))
+    gc_mark_env(mut e, mut env_work, e.global_env)
+    let ikeys = e.intrinsics.keys()
+    for k in ikeys {
+        let id = e.intrinsics.lookup_str(k) ?? ObjectId { raw: 0 }
+        gc_mark_value(mut e, mut obj_work, mut env_work, Value.Object(id))
+    }
+    let lv = e.last_value.clone()
+    gc_mark_value(mut e, mut obj_work, mut env_work, lv)
+    let roots = e.roots.clone()
+    for r in roots {
+        gc_mark_value(mut e, mut obj_work, mut env_work, r)
+    }
+    if e.pending_exception is .Some(pe) {
+        let pv = pe.clone()
+        gc_mark_value(mut e, mut obj_work, mut env_work, pv)
+    }
+    let jobs = e.jobs.clone()
+    for j in jobs {
+        gc_mark_value(mut e, mut obj_work, mut env_work, j.callback)
+        gc_mark_value(mut e, mut obj_work, mut env_work, j.this_val)
+        gc_mark_value(mut e, mut obj_work, mut env_work, j.on_fulfilled)
+        gc_mark_value(mut e, mut obj_work, mut env_work, j.on_rejected)
+        gc_mark_value(mut e, mut obj_work, mut env_work, j.value)
+        for a in j.args {
+            gc_mark_value(mut e, mut obj_work, mut env_work, a)
+        }
+    }
+    let gs = e.generator_stack.clone()
+    for frame in gs {
+        for v in frame {
+            gc_mark_value(mut e, mut obj_work, mut env_work, v)
+        }
+    }
+    let oi: u64 = 0
+    let ei: u64 = 0
+    while oi < obj_work.len() || ei < env_work.len() {
+      while oi < obj_work.len() {
+        let raw = obj_work[oi]
+        oi += 1
+        let proto = e.heap[raw].proto
+        if proto is .Some(p) {
+            gc_mark_value(mut e, mut obj_work, mut env_work, Value.Object(p))
+        }
+        let props = e.heap[raw].props.clone()
+        for p in props {
+            gc_mark_value(mut e, mut obj_work, mut env_work, p.value)
+            if p.getter is .Some(g) { gc_mark_value(mut e, mut obj_work, mut env_work, g) }
+            if p.setter is .Some(s) { gc_mark_value(mut e, mut obj_work, mut env_work, s) }
+        }
+        let elems = e.heap[raw].elements.clone()
+        for v in elems {
+            gc_mark_value(mut e, mut obj_work, mut env_work, v)
+        }
+        let entries = e.heap[raw].map_entries.clone()
+        for entry in entries {
+            gc_mark_value(mut e, mut obj_work, mut env_work, entry.0)
+            gc_mark_value(mut e, mut obj_work, mut env_work, entry.1)
+        }
+        let reactions = e.heap[raw].reactions.clone()
+        for r in reactions {
+            gc_mark_value(mut e, mut obj_work, mut env_work, r.on_fulfilled)
+            gc_mark_value(mut e, mut obj_work, mut env_work, r.on_rejected)
+            gc_mark_value(mut e, mut obj_work, mut env_work, Value.Object(r.result_promise))
+        }
+        let pres = e.heap[raw].promise_result.clone()
+        gc_mark_value(mut e, mut obj_work, mut env_work, pres)
+        let bt = e.heap[raw].bound_target.clone()
+        gc_mark_value(mut e, mut obj_work, mut env_work, bt)
+        let bth = e.heap[raw].bound_this.clone()
+        gc_mark_value(mut e, mut obj_work, mut env_work, bth)
+        let bargs = e.heap[raw].bound_args.clone()
+        for bv in bargs {
+            gc_mark_value(mut e, mut obj_work, mut env_work, bv)
+        }
+        let func_opt = e.heap[raw].func.clone()
+        if func_opt is .Some(f) {
+            gc_mark_env(mut e, mut env_work, f.env)
+            if f.home is .Some(h) {
+                gc_mark_value(mut e, mut obj_work, mut env_work, Value.Object(h))
+            }
+        }
+    }
+      while ei < env_work.len() {
+        let id = env_work[ei]
+        ei += 1
+        let parent = e.envs[id].parent
+        if parent is .Some(pid) {
+            gc_mark_env(mut e, mut env_work, pid)
+        }
+        let vars = e.envs[id].vars.clone()
+        for b in vars {
+            gc_mark_value(mut e, mut obj_work, mut env_work, b.value)
+        }
+        let tv = e.envs[id].this_val.clone()
+        gc_mark_value(mut e, mut obj_work, mut env_work, tv)
+      }
+    }
+    let freed: u64 = 0
+    let i: u64 = 0
+    while i < e.heap.len() {
+        if e.heap[i].alive {
+            if e.heap[i].marked {
+                e.heap[i].marked = false
+            } else {
+                e.heap[i] = dead_object()
+                e.free_ids.push(i)
+                freed += 1
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < e.envs.len() {
+        if e.envs[j].alive {
+            if e.envs[j].marked {
+                e.envs[j].marked = false
+            } else {
+                e.envs[j].alive = false
+                e.envs[j].vars = []
+                e.envs[j].parent = .None
+                e.envs[j].this_val = Value.Undefined
+                e.free_envs.push(j)
+            }
+        }
+        j += 1
+    }
+    e.gc_runs += 1
+    e.gc_collected += freed
+    e.allocations = 0
+    freed
+}
+
+fn maybe_gc(mut e: Engine) {
+    if e.allocations > 20000 && e.heap.len() > 1000 {
+        let _freed = gc_collect(mut e)
+    }
+}

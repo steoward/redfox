@@ -1,0 +1,501 @@
+namespace js
+
+/// Identity of a JavaScript object in the engine heap (arena index).
+@derive(Copy, Eq, Show)
+pub struct ObjectId {
+    pub raw: u64,
+}
+
+/// A JavaScript runtime value. Primitives are stored inline; objects are heap ids.
+@derive(Eq, Show)
+pub enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    Str(str),
+    Object(ObjectId),
+}
+
+/// Property key/value entry on an object (with data/accessor descriptor flags).
+pub struct Prop {
+    pub key: str,
+    pub value: Value,
+    pub writable: bool,
+    pub enumerable: bool,
+    pub configurable: bool,
+    pub getter: Option<Value>,
+    pub setter: Option<Value>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ObjectKind {
+    Ordinary,
+    Array,
+    Function,
+    Native,
+    Bound,
+    Builtin,
+    Host,
+    Error,
+    Date,
+    RegExp,
+    Map,
+    Set,
+    Promise,
+    Arguments,
+}
+
+/// One lexical/function scope binding.
+pub struct Binding {
+    pub name: str,
+    pub value: Value,
+    pub is_const: bool,
+}
+
+/// Scope record in the environment arena.
+pub struct Env {
+    pub parent: Option<u64>,
+    pub vars: Vec<Binding>,
+    pub has_this: bool,
+    pub this_val: Value,
+    pub is_function: bool,
+    pub marked: bool,
+    pub alive: bool,
+}
+
+/// Closure metadata: points at a function AST inside a parsed program.
+pub struct FuncData {
+    pub name: str,
+    pub program: u64,
+    pub func_id: u64,
+    pub env: u64,
+    pub is_arrow: bool,
+    pub is_async: bool,
+    pub is_generator: bool,
+    pub is_strict: bool,
+    pub home: Option<ObjectId>,
+}
+
+/// Host-provided native function callback (stored function pointer, no captures).
+pub struct NativeFunction {
+    pub name: str,
+    pub length: u64,
+    pub callback: fn(mut Engine, Value, Vec<Value>) -> Result<Value, Error>,
+}
+
+/// Host object contract used by DOM / web bindings.
+/// Callbacks receive the host payload `data` and never capture state.
+pub struct HostObject {
+    pub name: str,
+    pub data: u64,
+    pub get: Option<fn(mut Engine, u64, str) -> Result<Option<Value>, Error>>,
+    pub set: Option<fn(mut Engine, u64, str, Value) -> Result<(), Error>>,
+    pub has: Option<fn(mut Engine, u64, str) -> bool>,
+    pub delete: Option<fn(mut Engine, u64, str) -> bool>,
+    pub own_keys: Option<fn(mut Engine, u64) -> Vec<str>>,
+    pub call: Option<fn(mut Engine, u64, Value, Vec<Value>) -> Result<Value, Error>>,
+    pub construct: Option<fn(mut Engine, u64, Vec<Value>) -> Result<Value, Error>>,
+}
+
+/// Promise reaction record.
+pub struct Reaction {
+    pub on_fulfilled: Value,
+    pub on_rejected: Value,
+    pub result_promise: ObjectId,
+}
+
+/// A heap object. All variants share one flat record to keep allocation simple.
+pub struct JsObject {
+    pub kind: ObjectKind,
+    pub proto: Option<ObjectId>,
+    pub props: Vec<Prop>,
+    pub elements: Vec<Value>,
+    pub extensible: bool,
+    pub func: Option<FuncData>,
+    pub native: Option<NativeFunction>,
+    pub host: Option<HostObject>,
+    pub builtin: BuiltinId,
+    pub date_time: f64,
+    pub regexp_pattern: str,
+    pub regexp_flags: str,
+    pub regexp_last_index: u64,
+    pub map_entries: Vec<(Value, Value)>,
+    pub promise_state: u8,
+    pub promise_result: Value,
+    pub reactions: Vec<Reaction>,
+    pub bound_target: Value,
+    pub bound_this: Value,
+    pub bound_args: Vec<Value>,
+    pub marked: bool,
+    pub alive: bool,
+}
+
+/// A queued microtask (function call or promise reaction).
+pub struct Job {
+    pub is_reaction: bool,
+    pub callback: Value,
+    pub this_val: Value,
+    pub args: Vec<Value>,
+    pub on_fulfilled: Value,
+    pub on_rejected: Value,
+    pub result_promise: ObjectId,
+    pub value: Value,
+    pub rejected: bool,
+}
+
+/// Builtin function identity (dispatched in call_builtin).
+@derive(Copy, Eq, Show)
+pub enum BuiltinId {
+    None,
+    ObjectCtor,
+    ObjectKeys,
+    ObjectValues,
+    ObjectEntries,
+    ObjectAssign,
+    ObjectCreate,
+    ObjectDefineProperty,
+    ObjectGetOwnPropertyDescriptor,
+    ObjectGetOwnPropertyNames,
+    ObjectGetPrototypeOf,
+    ObjectSetPrototypeOf,
+    ObjectFreeze,
+    ObjectIsFrozen,
+    ObjectHasOwn,
+    ObjectFromEntries,
+    ObjectIs,
+    ObjectProtoHasOwnProperty,
+    ObjectProtoToString,
+    ObjectProtoValueOf,
+    ObjectProtoIsPrototypeOf,
+    ObjectProtoPropertyIsEnumerable,
+    FunctionCtor,
+    FunctionProtoCall,
+    FunctionProtoApply,
+    FunctionProtoBind,
+    FunctionProtoToString,
+    ArrayCtor,
+    ArrayIsArray,
+    ArrayFrom,
+    ArrayOf,
+    ArrayProtoPush,
+    ArrayProtoPop,
+    ArrayProtoShift,
+    ArrayProtoUnshift,
+    ArrayProtoSlice,
+    ArrayProtoSplice,
+    ArrayProtoJoin,
+    ArrayProtoIndexOf,
+    ArrayProtoLastIndexOf,
+    ArrayProtoIncludes,
+    ArrayProtoMap,
+    ArrayProtoFilter,
+    ArrayProtoForEach,
+    ArrayProtoReduce,
+    ArrayProtoReduceRight,
+    ArrayProtoSort,
+    ArrayProtoReverse,
+    ArrayProtoConcat,
+    ArrayProtoEvery,
+    ArrayProtoSome,
+    ArrayProtoFind,
+    ArrayProtoFindIndex,
+    ArrayProtoFlat,
+    ArrayProtoFill,
+    ArrayProtoAt,
+    ArrayProtoToString,
+    StringCtor,
+    StringFromCharCode,
+    StringFromCodePoint,
+    StringProtoCharAt,
+    StringProtoCharCodeAt,
+    StringProtoCodePointAt,
+    StringProtoSlice,
+    StringProtoSubstring,
+    StringProtoSubstr,
+    StringProtoIndexOf,
+    StringProtoLastIndexOf,
+    StringProtoIncludes,
+    StringProtoStartsWith,
+    StringProtoEndsWith,
+    StringProtoSplit,
+    StringProtoReplace,
+    StringProtoReplaceAll,
+    StringProtoToUpperCase,
+    StringProtoToLowerCase,
+    StringProtoTrim,
+    StringProtoTrimStart,
+    StringProtoTrimEnd,
+    StringProtoConcat,
+    StringProtoRepeat,
+    StringProtoPadStart,
+    StringProtoPadEnd,
+    StringProtoToString,
+    StringProtoValueOf,
+    StringProtoMatch,
+    StringProtoSearch,
+    StringProtoAt,
+    NumberCtor,
+    NumberIsNaN,
+    NumberIsFinite,
+    NumberIsInteger,
+    NumberIsSafeInteger,
+    NumberParseFloat,
+    NumberParseInt,
+    NumberProtoToString,
+    NumberProtoToFixed,
+    NumberProtoToPrecision,
+    NumberProtoValueOf,
+    BooleanCtor,
+    BooleanProtoToString,
+    BooleanProtoValueOf,
+    MathAbs,
+    MathFloor,
+    MathCeil,
+    MathRound,
+    MathTrunc,
+    MathSign,
+    MathMax,
+    MathMin,
+    MathPow,
+    MathSqrt,
+    MathCbrt,
+    MathExp,
+    MathLog,
+    MathLog2,
+    MathLog10,
+    MathSin,
+    MathCos,
+    MathTan,
+    MathAsin,
+    MathAcos,
+    MathAtan,
+    MathAtan2,
+    MathHypot,
+    MathRandom,
+    MathImul,
+    MathClz32,
+    JsonParse,
+    JsonStringify,
+    DateCtor,
+    DateNow,
+    DateParse,
+    DateUTC,
+    DateProtoGetTime,
+    DateProtoValueOf,
+    DateProtoGetFullYear,
+    DateProtoGetMonth,
+    DateProtoGetDate,
+    DateProtoGetDay,
+    DateProtoGetHours,
+    DateProtoGetMinutes,
+    DateProtoGetSeconds,
+    DateProtoGetMilliseconds,
+    DateProtoGetUTCFullYear,
+    DateProtoGetUTCMonth,
+    DateProtoGetUTCDate,
+    DateProtoGetUTCDay,
+    DateProtoGetUTCHours,
+    DateProtoGetUTCMinutes,
+    DateProtoGetUTCSeconds,
+    DateProtoGetUTCMilliseconds,
+    DateProtoToISOString,
+    DateProtoToString,
+    DateProtoToJSON,
+    DateProtoToUTCString,
+    DateProtoSetTime,
+    RegExpCtor,
+    RegExpProtoTest,
+    RegExpProtoExec,
+    RegExpProtoToString,
+    ErrorCtor,
+    TypeErrorCtor,
+    RangeErrorCtor,
+    ReferenceErrorCtor,
+    SyntaxErrorCtor,
+    EvalErrorCtor,
+    URIErrorCtor,
+    ErrorProtoToString,
+    MapCtor,
+    MapProtoGet,
+    MapProtoSet,
+    MapProtoHas,
+    MapProtoDelete,
+    MapProtoClear,
+    MapProtoForEach,
+    MapProtoKeys,
+    MapProtoValues,
+    MapProtoEntries,
+    SetCtor,
+    SetProtoAdd,
+    SetProtoHas,
+    SetProtoDelete,
+    SetProtoClear,
+    SetProtoForEach,
+    SetProtoValues,
+    SetProtoEntries,
+    PromiseCtor,
+    PromiseResolve,
+    PromiseReject,
+    PromiseAll,
+    PromiseRace,
+    PromiseAllSettled,
+    PromiseProtoThen,
+    PromiseProtoCatch,
+    PromiseProtoFinally,
+    PromiseResolveFn,
+    PromiseRejectFn,
+    PromiseFinallyOk,
+    PromiseFinallyErr,
+    PromiseAllFulfill,
+    PromiseAllReject,
+    PromiseAllSettledFulfill,
+    PromiseAllSettledReject,
+    PromiseRaceFulfill,
+    PromiseRaceReject,
+    GlobalParseInt,
+    GlobalParseFloat,
+    GlobalIsNaN,
+    GlobalIsFinite,
+    GlobalEncodeURIComponent,
+    GlobalDecodeURIComponent,
+    GlobalQueueMicrotask,
+    GlobalConsoleLog,
+    GlobalEval,
+    IteratorNext,
+}
+
+/// Expression node kinds (stored in a flat arena; children are indices).
+@derive(Eq, Show)
+pub enum ExprKind {
+    Number { value: f64 },
+    Str { value: str },
+    Bool { value: bool },
+    Null,
+    Undefined,
+    Regex { pattern: str, flags: str },
+    Template { quasis: Vec<str>, exprs: Vec<u64> },
+    Ident { name: str },
+    This,
+    Array { elements: Vec<u64> },
+    Object { props: Vec<ObjProp> },
+    Function { func: u64 },
+    Class { class: u64 },
+    Unary { op: str, operand: u64 },
+    Update { op: str, operand: u64, prefix: bool },
+    Binary { op: str, left: u64, right: u64 },
+    Conditional { cond: u64, then_expr: u64, else_expr: u64 },
+    Assign { target: u64, op: str, value: u64 },
+    Sequence { exprs: Vec<u64> },
+    Member { object: u64, property: str },
+    Index { object: u64, index: u64 },
+    Call { callee: u64, args: Vec<u64> },
+    New { callee: u64, args: Vec<u64> },
+    Spread { expr: u64 },
+    Await { expr: u64 },
+    Yield { expr: u64, delegate: bool },
+}
+
+/// Object literal property descriptor in the AST.
+@derive(Eq, Show)
+pub struct ObjProp {
+    pub key: str,
+    pub value: u64,
+    pub kind: u8,
+    pub key_expr: u64,
+}
+
+/// Switch case with optional test expression (u64.MAX for default).
+@derive(Eq, Show)
+pub struct SwitchCase {
+    pub match_test: u64,
+    pub body: Vec<u64>,
+}
+
+/// Class method descriptor.
+@derive(Eq, Show)
+pub struct ClassMethod {
+    pub name: str,
+    pub func: u64,
+    pub is_static: bool,
+    pub kind: u8,
+}
+
+/// Class declaration descriptor.
+@derive(Eq, Show)
+pub struct ClassAst {
+    pub name: str,
+    pub parent: u64,
+    pub ctor: u64,
+    pub methods: Vec<ClassMethod>,
+    pub fields: Vec<ClassField>,
+}
+
+@derive(Eq, Show)
+pub struct ClassField {
+    pub name: str,
+    pub init: u64,
+    pub is_static: bool,
+}
+
+/// Function AST descriptor.
+@derive(Eq, Show)
+pub struct FuncAst {
+    pub name: str,
+    pub params: Vec<str>,
+    pub defaults: Vec<u64>,
+    pub rest: str,
+    pub body: Vec<u64>,
+    pub is_arrow: bool,
+    pub is_async: bool,
+    pub is_generator: bool,
+    pub is_strict: bool,
+}
+
+/// Statement node kinds.
+@derive(Eq, Show)
+pub enum StmtKind {
+    Let { decl: u8, names: Vec<str>, inits: Vec<u64> },
+    Expr { expr: u64 },
+    If { cond: u64, then_body: Vec<u64>, else_body: Vec<u64> },
+    While { cond: u64, body: Vec<u64> },
+    DoWhile { body: Vec<u64>, cond: u64 },
+    For { init: u64, cond: u64, update: u64, body: Vec<u64> },
+    ForIn { decl: u8, name: str, object: u64, body: Vec<u64> },
+    ForOf { decl: u8, name: str, iterable: u64, body: Vec<u64> },
+    Switch { discriminant: u64, cases: Vec<SwitchCase> },
+    Break { label: str },
+    Continue { label: str },
+    Labeled { label: str, body: u64 },
+    Try { block: Vec<u64>, has_catch: bool, catch_name: str, catch_body: Vec<u64>, finally_body: Vec<u64> },
+    Throw { value: u64 },
+    Function { name: str, func: u64 },
+    Class { name: str, class: u64 },
+    Return { value: u64 },
+    Block { body: Vec<u64> },
+    Empty,
+}
+
+/// A parsed program: expression/statement arenas, function/class tables, body ids.
+@derive(Eq, Show)
+pub struct Program {
+    pub exprs: Vec<ExprKind>,
+    pub stmts: Vec<StmtKind>,
+    pub body: Vec<u64>,
+    pub funcs: Vec<FuncAst>,
+    pub classes: Vec<ClassAst>,
+}
+
+/// Evaluation completion record.
+@derive(Eq, Show)
+pub enum Flow {
+    Normal,
+    Returned { value: Value },
+    Broken { label: str },
+    Continued { label: str },
+}
+
+/// Internal failure carrying a thrown JavaScript value.
+pub enum Exception {
+    Thrown { value: Value },
+}

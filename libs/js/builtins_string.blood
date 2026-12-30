@@ -1,0 +1,606 @@
+namespace js
+
+fn utf16_units(s: str) -> Vec<u16> {
+    std.utf16.utf8_to_utf16(s)
+}
+
+fn utf16_slice_str(units: Vec<u16>, start: u64, end: u64) -> str {
+    let sub = Vec.new<u16>()
+    let i = start
+    while i < end && i < units.len() {
+        sub.push(units[i])
+        i += 1
+    }
+    std.utf16.utf16_to_utf8_lossy(sub.view_of())
+}
+
+fn utf16_find(units: Vec<u16>, needle: Vec<u16>, from: u64) -> i64 {
+    let nlen = needle.len()
+    let ulen = units.len()
+    if nlen == 0 {
+        if from <= ulen { return from.to_i64() }
+        return ulen.to_i64()
+    }
+    if nlen > ulen { return -1 }
+    let start = if from > ulen { return -1 } else { from }
+    let max_i = ulen - nlen
+    let i = start
+    while i <= max_i {
+        let mut_ok = true
+        let j: u64 = 0
+        while j < nlen {
+            if units[i + j] != needle[j] {
+                mut_ok = false
+                break
+            }
+            j += 1
+        }
+        if mut_ok { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+fn utf16_find_last(units: Vec<u16>, needle: Vec<u16>, from: u64) -> i64 {
+    let nlen = needle.len()
+    let ulen = units.len()
+    if nlen > ulen { return -1 }
+    let mut_max = ulen - nlen
+    let mut_i = if from > mut_max { mut_max } else { from }
+    let mut_go = true
+    while mut_go {
+        let mut_ok = true
+        let j: u64 = 0
+        while j < nlen {
+            if units[mut_i + j] != needle[j] {
+                mut_ok = false
+                break
+            }
+            j += 1
+        }
+        if mut_ok { return mut_i.to_i64() }
+        if mut_i == 0 { mut_go = false } else { mut_i -= 1 }
+    }
+    -1
+}
+
+fn string_ctor_impl(mut e: Engine, args: Vec<Value>, is_new: bool) -> Value fails { Exception } {
+    if args.len() == 0 { return Value.Str("") }
+    Value.Str(to_string(mut e, args[0].clone())?)
+}
+
+fn string_from_char_code_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let units = Vec.new<u16>()
+    let i: u64 = 0
+    while i < args.len() {
+        let n = to_number(mut e, args[i].clone())?
+        let u = if n.is_nan() || n.is_infinite() { 0 } else { (n.to_i64() & 0xFFFF).to_u16() }
+        units.push(u)
+        i += 1
+    }
+    Value.Str(std.utf16.utf16_to_utf8_lossy(units.view_of()))
+}
+
+fn string_from_code_point_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let out = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let n = to_number(mut e, args[i].clone())?
+        if n.is_nan() || n < 0.0 || n > 1114111.0 || std.f64.trunc(n) != n {
+            fail error_exc(mut e, "RangeError", "Invalid code point")
+        }
+        std.text.push_scalar(mut out, n.to_i64().to_u32())
+        i += 1
+    }
+    Value.Str(out)
+}
+
+fn string_char_at_impl(mut e: Engine, this_val: Value, args: Vec<Value>, mode: u64) -> Value fails { Exception } {
+    let s = to_string(mut e, this_val)?
+    let units = utf16_units(s)
+    let idx = arg_int(mut e, args, 0)?
+    if idx < 0 || idx.to_u64() >= units.len() {
+        if mode == 0 { return Value.Str("") }
+        if mode == 1 { return Value.Number(std.f64.NAN) }
+        return Value.Undefined
+    }
+    let i = idx.to_u64()
+    if mode == 0 {
+        return Value.Str(utf16_slice_str(units, i, i + 1))
+    }
+    if mode == 1 {
+        return Value.Number(units[i].to_f64())
+    }
+    let u = units[i]
+    let cp: u32 = if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1 < units.len() && units[i + 1] >= 0xDC00u16 && units[i + 1] <= 0xDFFFu16 {
+        0x10000u32 + (u.to_u32() - 0xD800u32) * 1024u32 + (units[i + 1].to_u32() - 0xDC00u32)
+    } else {
+        u.to_u32()
+    }
+    Value.Number(cp.to_f64())
+}
+
+fn string_slice_impl(mut e: Engine, this_val: Value, args: Vec<Value>, mode: u64) -> Value fails { Exception } {
+    let s = to_string(mut e, this_val)?
+    let units = utf16_units(s)
+    let len = units.len()
+    let mut_start: u64 = 0
+    let mut_end: u64 = len
+    if mode == 0 {
+        let sv = arg_at(args, 0)
+        let si: i64 = if sv is .Undefined { 0 } else { arg_int(mut e, args.clone(), 0)? }
+        let ev = arg_at(args, 1)
+        let ei: i64 = if ev is .Undefined { len.to_i64() } else { arg_int(mut e, args.clone(), 1)? }
+        mut_start = clamp_index(si, len)
+        mut_end = clamp_index(ei, len)
+        if mut_start > mut_end { return Value.Str("") }
+    } else if mode == 1 {
+        let sv = arg_at(args, 0)
+        let mut_si: i64 = if sv is .Undefined { 0 } else { arg_int(mut e, args.clone(), 0)? }
+        let ev = arg_at(args, 1)
+        let mut_ei: i64 = if ev is .Undefined { len.to_i64() } else { arg_int(mut e, args.clone(), 1)? }
+        if mut_si < 0 { mut_si = 0 }
+        if mut_ei < 0 { mut_ei = 0 }
+        if mut_si > len.to_i64() { mut_si = len.to_i64() }
+        if mut_ei > len.to_i64() { mut_ei = len.to_i64() }
+        if mut_si > mut_ei {
+            let tmp = mut_si
+            mut_si = mut_ei
+            mut_ei = tmp
+        }
+        mut_start = mut_si.to_u64()
+        mut_end = mut_ei.to_u64()
+    } else {
+        let si = arg_int(mut e, args.clone(), 0)?
+        let lv = arg_at(args, 1)
+        let l: i64 = if lv is .Undefined { len.to_i64() } else { arg_int(mut e, args.clone(), 1)? }
+        mut_start = clamp_index(si, len)
+        if l <= 0 { return Value.Str("") }
+        let end = mut_start + l.to_u64()
+        mut_end = if end > len { len } else { end }
+    }
+    Value.Str(utf16_slice_str(units, mut_start, mut_end))
+}
+
+fn string_index_of_impl(mut e: Engine, this_val: Value, args: Vec<Value>, mode: u64) -> Value fails { Exception } {
+    let s = to_string(mut e, this_val)?
+    let units = utf16_units(s)
+    let needle = utf16_units(to_string(mut e, arg_at(args, 0))?)
+    let fv = arg_at(args, 1)
+    if mode == 0 {
+        let mut_from: i64 = if fv is .Undefined { 0 } else { arg_int(mut e, args.clone(), 1)? }
+        if mut_from < 0 { mut_from = 0 }
+        if mut_from > units.len().to_i64() { return Value.Number(-1.0) }
+        let r = utf16_find(units, needle, mut_from.to_u64())
+        return Value.Number(r.to_f64())
+    }
+    let mut_from2: i64 = if fv is .Undefined { units.len().to_i64() } else { arg_int(mut e, args.clone(), 1)? }
+    if mut_from2 < 0 { mut_from2 = 0 }
+    if mut_from2 > units.len().to_i64() { mut_from2 = units.len().to_i64() }
+    let r2 = utf16_find_last(units, needle, mut_from2.to_u64())
+    Value.Number(r2.to_f64())
+}
+
+fn string_search_impl(mut e: Engine, this_val: Value, args: Vec<Value>, mode: u64) -> Value fails { Exception } {
+    let s = to_string(mut e, this_val)?
+    let units = utf16_units(s)
+    let needle = utf16_units(to_string(mut e, arg_at(args, 0))?)
+    if mode == 0 {
+        let pos_v = arg_at(args, 1)
+        let mut_pos: i64 = if pos_v is .Undefined { 0 } else { arg_int(mut e, args.clone(), 1)? }
+        if mut_pos < 0 { mut_pos = 0 }
+        if mut_pos > units.len().to_i64() { return Value.Bool(false) }
+        return Value.Bool(utf16_find(units, needle, mut_pos.to_u64()) >= 0)
+    }
+    if mode == 1 {
+        let pos_v = arg_at(args, 1)
+        let mut_pos: i64 = if pos_v is .Undefined { 0 } else { arg_int(mut e, args.clone(), 1)? }
+        if mut_pos < 0 { mut_pos = 0 }
+        if mut_pos + needle.len().to_i64() > units.len().to_i64() { return Value.Bool(false) }
+        let mut_i = mut_pos.to_u64()
+        let mut_j: u64 = 0
+        while mut_j < needle.len() {
+            if units[mut_i + mut_j] != needle[mut_j] { return Value.Bool(false) }
+            mut_j += 1
+        }
+        return Value.Bool(true)
+    }
+    let ev = arg_at(args, 1)
+    let mut_end: i64 = if ev is .Undefined { units.len().to_i64() } else { arg_int(mut e, args.clone(), 1)? }
+    if mut_end > units.len().to_i64() { mut_end = units.len().to_i64() }
+    if mut_end < 0 { mut_end = 0 }
+    let start_i = mut_end - needle.len().to_i64()
+    if start_i < 0 { return Value.Bool(false) }
+    let mut_i2 = start_i.to_u64()
+    let mut_j2: u64 = 0
+    while mut_j2 < needle.len() {
+        if units[mut_i2 + mut_j2] != needle[mut_j2] { return Value.Bool(false) }
+        mut_j2 += 1
+    }
+    Value.Bool(true)
+}
+
+fn string_split_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let s = to_string(mut e, this_val)?
+    let sep_v = arg_at(args, 0)
+    let limit_v = arg_at(args, 1)
+    let limit: u64 = if limit_v is .Undefined { 4294967295 } else {
+        let l = to_integer(mut e, limit_v)?
+        if l <= 0.0 { return array_values(mut e, Vec.new<Value>()) }
+        if l > 4294967295.0 { 4294967295 } else { l.to_i64().to_u64() }
+    }
+    if sep_v is .Undefined {
+        let vals = Vec.new<Value>()
+        vals.push(Value.Str(s))
+        return array_values(mut e, vals)
+    }
+    let sep = to_string(mut e, sep_v)?
+    let vals = Vec.new<Value>()
+    if sep.is_empty() {
+        let units = utf16_units(s)
+        let i: u64 = 0
+        while i < units.len() && vals.len() < limit {
+            vals.push(Value.Str(utf16_slice_str(units.clone(), i, i + 1)))
+            i += 1
+        }
+        return array_values(mut e, vals)
+    }
+    let units = utf16_units(s)
+    let sep_units = utf16_units(sep)
+    let mut_pos: u64 = 0
+    let mut_search: u64 = 0
+    let mut_done = false
+    while !mut_done && vals.len() < limit {
+        let found = utf16_find(units.clone(), sep_units.clone(), mut_search)
+        if found < 0 {
+            vals.push(Value.Str(utf16_slice_str(units.clone(), mut_pos, units.len())))
+            mut_done = true
+        } else {
+            let fi = found.to_u64()
+            vals.push(Value.Str(utf16_slice_str(units.clone(), mut_pos, fi)))
+            mut_pos = fi + sep_units.len()
+            mut_search = mut_pos
+            if mut_search > units.len() { mut_search = units.len() }
+        }
+    }
+    array_values(mut e, vals)
+}
+
+fn string_concat_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let out = to_string(mut e, this_val)?
+    for a in args {
+        let s = to_string(mut e, a.clone())?
+        std.text.push(mut out, s)
+    }
+    Value.Str(out)
+}
+
+fn string_repeat_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let s = to_string(mut e, this_val)?
+    let n = arg_int(mut e, args, 0)?
+    if n < 0 || n > 1000000 { fail error_exc(mut e, "RangeError", "Invalid repeat count") }
+    let out = ""
+    let i: u64 = 0
+    while i < n.to_u64() {
+        std.text.push(mut out, s.clone())
+        i += 1
+    }
+    Value.Str(out)
+}
+
+fn string_pad_impl(mut e: Engine, this_val: Value, args: Vec<Value>, at_start: bool) -> Value fails { Exception } {
+    let s = to_string(mut e, this_val)?
+    let target = arg_int(mut e, args.clone(), 0)?
+    if target <= 0 { return Value.Str(s) }
+    let units_len = unicode.utf16_len(s)
+    let target_u = target.to_u64()
+    if target_u <= units_len { return Value.Str(s) }
+    let pad_v = arg_at(args, 1)
+    let pad = if pad_v is .Undefined { " " } else { to_string(mut e, pad_v)? }
+    if pad.is_empty() { return Value.Str(s) }
+    let need = target_u - units_len
+    let pad_units = utf16_units(pad)
+    let pad_str = ""
+    let made: u64 = 0
+    while made < need {
+        let take = if need - made < pad_units.len() { need - made } else { pad_units.len() }
+        let piece = utf16_slice_str(pad_units.clone(), 0, take)
+        std.text.push(mut pad_str, piece)
+        made += take
+    }
+    if at_start {
+        let out = pad_str.clone()
+        std.text.push(mut out, s)
+        return Value.Str(out)
+    }
+    let out2 = s.clone()
+    std.text.push(mut out2, pad_str)
+    Value.Str(out2)
+}
+
+fn string_replace_impl(mut e: Engine, this_val: Value, args: Vec<Value>, replace_all: bool) -> Value fails { Exception } {
+    let s = to_string(mut e, this_val)?
+    let search_v = arg_at(args, 0)
+    let repl = arg_at(args, 1)
+    if search_v is .Object(rid) {
+        if e.heap[rid.raw].kind == ObjectKind.RegExp {
+            return regex_replace_string(mut e, s, rid, repl, replace_all)?;
+        }
+    }
+    let search = to_string(mut e, search_v)?
+    let out = ""
+    let mut_pos: u64 = 0
+    let mut_done = false
+    while !mut_done {
+        let found = s.find_from(search.clone(), mut_pos) ?? u64.MAX
+        if found == u64.MAX {
+            std.text.push(mut out, s[mut_pos..s.len()].clone())
+            mut_pos = s.len()
+            mut_done = true
+        } else {
+            std.text.push(mut out, s[mut_pos..found].clone())
+            let replacement: str = if is_callable(e, repl.clone()) {
+                let mut_cargs = Vec.new<Value>()
+                mut_cargs.push(Value.Str(search.clone()))
+                mut_cargs.push(Value.Number(unicode.utf16_len(s[0..found].clone()).to_f64()))
+                mut_cargs.push(Value.Str(s.clone()))
+                let rv = call_value(mut e, repl.clone(), Value.Undefined, mut_cargs)?
+                to_string(mut e, rv)?
+            } else {
+                let rs = to_string(mut e, repl.clone())?
+                expand_replacement(rs, search.clone())
+            }
+            std.text.push(mut out, replacement)
+            mut_pos = found + search.len()
+            if !replace_all { mut_done = true }
+            if search.is_empty() { mut_done = true }
+        }
+    }
+    if mut_pos < s.len() {
+        std.text.push(mut out, s[mut_pos..s.len()].clone())
+    }
+    Value.Str(out)
+}
+
+fn expand_replacement(repl: str, matched: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < repl.len() {
+        if repl.byte(i) == '$' && i + 1 < repl.len() && repl.byte(i + 1) == '&' {
+            std.text.push(mut out, matched.clone())
+            i += 2
+        } else {
+            std.text.push(mut out, repl[i..i + 1].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+fn string_match_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let s = to_string(mut e, this_val)?
+    let rx_v = arg_at(args, 0)
+    let rx_id: ObjectId = match rx_v.clone() {
+        .Object(rid) => {
+            if e.heap[rid.raw].kind == ObjectKind.RegExp { rid }
+            else {
+                let p = to_string(mut e, rx_v)?
+                match make_regexp(mut e, p, "")? { .Object(x) => x, _ => ObjectId { raw: 0 } }
+            }
+        },
+        _ => {
+            let p = if rx_v is .Undefined { "" } else { to_string(mut e, rx_v)? }
+            match make_regexp(mut e, p, "")? { .Object(x) => x, _ => ObjectId { raw: 0 } }
+        },
+    }
+    let flags = e.heap[rx_id.raw].regexp_flags.clone()
+    let pattern = e.heap[rx_id.raw].regexp_pattern.clone()
+    if flags.contains("g") {
+        let vals = Vec.new<Value>()
+        let mut_from: u64 = 0
+        let mut_guard: u64 = 0
+        while mut_guard < 10000 {
+            let m = regex_find(mut e, pattern.clone(), flags.clone(), s.clone(), mut_from)?
+            match m {
+                .Some(mm) => {
+                    vals.push(Value.Str(s[mm.start_byte..mm.end_byte].clone()))
+                    if mm.end_byte == mut_from { mut_from += 1 } else { mut_from = mm.end_byte }
+                    if mut_from > s.len() { break }
+                },
+                .None => { break },
+            }
+            mut_guard += 1
+        }
+        if vals.len() == 0 { return Value.Null }
+        return array_values(mut e, vals)
+    }
+    regexp_exec_on(mut e, rx_id, s)?
+}
+
+fn string_search_regex_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let s = to_string(mut e, this_val)?
+    let rx_v = arg_at(args, 0)
+    let rx_id: ObjectId = match rx_v.clone() {
+        .Object(rid) => {
+            if e.heap[rid.raw].kind == ObjectKind.RegExp { rid }
+            else {
+                let p = to_string(mut e, rx_v)?
+                match make_regexp(mut e, p, "")? { .Object(x) => x, _ => ObjectId { raw: 0 } }
+            }
+        },
+        _ => {
+            let p = if rx_v is .Undefined { "" } else { to_string(mut e, rx_v)? }
+            match make_regexp(mut e, p, "")? { .Object(x) => x, _ => ObjectId { raw: 0 } }
+        },
+    }
+    let flags = e.heap[rx_id.raw].regexp_flags.clone()
+    let pattern = e.heap[rx_id.raw].regexp_pattern.clone()
+    let m = regex_find(mut e, pattern, flags, s.clone(), 0)?
+    match m {
+        .Some(mm) => Value.Number(unicode.utf16_len(s[0..mm.start_byte].clone()).to_f64()),
+        .None => Value.Number(-1.0),
+    }
+}
+
+fn string_at_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let s = to_string(mut e, this_val)?
+    let units = utf16_units(s)
+    let mut_i = arg_int(mut e, args, 0)?
+    if mut_i < 0 { mut_i = units.len().to_i64() + mut_i }
+    if mut_i < 0 || mut_i >= units.len().to_i64() { return Value.Undefined }
+    Value.Str(utf16_slice_str(units, mut_i.to_u64(), mut_i.to_u64() + 1))
+}
+
+// ---- Number ----
+
+fn number_ctor_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    if args.len() == 0 { return Value.Number(0.0) }
+    Value.Number(to_number(mut e, args[0].clone())?)
+}
+
+fn this_number(mut e: Engine, this_val: Value) -> f64 fails { Exception } {
+    match this_val {
+        .Number(n) => n,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Str(s) => string_to_number(s),
+        _ => fail error_exc(mut e, "TypeError", "Number.prototype method called on incompatible receiver"),
+    }
+}
+
+fn number_to_string_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let n = this_number(mut e, this_val)?
+    let rv = arg_at(args, 0)
+    let radix: i64 = if rv is .Undefined { 10 } else { arg_int(mut e, args, 0)? }
+    if radix == 10 { return Value.Str(format_number(n)) }
+    if radix < 2 || radix > 36 { fail error_exc(mut e, "RangeError", "toString() radix argument must be between 2 and 36") }
+    if n.is_nan() { return Value.Str("NaN") }
+    if n.is_infinite() { return Value.Str(if n < 0.0 { "-Infinity" } else { "Infinity" }) }
+    let neg = n < 0.0
+    let absn = if neg { -n } else { n }
+    let int_part = std.f64.floor(absn)
+    let frac_part = absn - int_part
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    if int_part == 0.0 {
+        std.text.push(mut out, "0")
+    } else {
+        let int_val = int_part.to_i64()
+        let mut_v = int_val
+        let r = radix.to_u64()
+        while mut_v > 0 {
+            let d = (mut_v % radix).to_u64()
+            let ch = digits[d..d + 1].clone()
+            let pref = ch
+            std.text.push(mut pref, out.clone())
+            out = pref
+            mut_v = mut_v / radix
+        }
+    }
+    if frac_part > 0.0 {
+        std.text.push(mut out, ".")
+        let mut_f = frac_part
+        let count: u64 = 0
+        while count < 20 && mut_f > 0.0 {
+            mut_f = mut_f * radix.to_f64()
+            let d = std.f64.floor(mut_f)
+            let di = d.to_i64().to_u64()
+            std.text.push(mut out, digits[di..di + 1].clone())
+            mut_f = mut_f - d
+            count += 1
+        }
+    }
+    if neg {
+        let pref = "-"
+        std.text.push(mut pref, out)
+        out = pref
+    }
+    Value.Str(out)
+}
+
+fn number_to_fixed_impl(mut e: Engine, this_val: Value, args: Vec<Value>) -> Value fails { Exception } {
+    let n = this_number(mut e, this_val)?
+    let dv = arg_at(args, 0)
+    let mut_digits: i64 = if dv is .Undefined { 0 } else { arg_int(mut e, args, 0)? }
+    if mut_digits < 0 { mut_digits = 0 }
+    if mut_digits > 100 { mut_digits = 100 }
+    if n.is_nan() { return Value.Str("NaN") }
+    if n.is_infinite() { return Value.Str(if n < 0.0 { "-Infinity" } else { "Infinity" }) }
+    let neg = n < 0.0
+    let absn = if neg { -n } else { n }
+    if absn >= 1.0e21 { return Value.Str(format_number(n)) }
+    let d = mut_digits.to_u64()
+    let factor: f64 = std.f64.pow(10.0, d.to_f64())
+    let scaled = std.f64.round(absn * factor)
+    let int_part = std.f64.floor(scaled / factor)
+    let frac_scaled = scaled - int_part * factor
+    let out = ""
+    let int_val = int_part.to_i64()
+    if int_part < 9.0e15 {
+        std.text.push(mut out, std.text.show(int_val))
+    } else {
+        std.text.push(mut out, format_number(int_part))
+    }
+    if d > 0 {
+        std.text.push(mut out, ".")
+        let frac_str = std.text.show(frac_scaled.to_i64())
+        let pad: u64 = if frac_str.len() < d { d - frac_str.len() } else { 0 }
+        let p: u64 = 0
+        while p < pad {
+            std.text.push(mut out, "0")
+            p += 1
+        }
+        std.text.push(mut out, frac_str)
+    }
+    if neg && scaled != 0.0 {
+        let pref = "-"
+        std.text.push(mut pref, out)
+        out = pref
+    }
+    Value.Str(out)
+}
+
+// ---- Math ----
+
+fn math_max_min_impl(mut e: Engine, args: Vec<Value>, is_max: bool) -> Value fails { Exception } {
+    if args.len() == 0 {
+        return Value.Number(if is_max { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
+    }
+    let mut_best = if is_max { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    for a in args {
+        let n = to_number(mut e, a.clone())?
+        if n.is_nan() { return Value.Number(std.f64.NAN) }
+        if is_max {
+            if n > mut_best || (n == 0.0 && mut_best == 0.0) { mut_best = n }
+        } else {
+            if n < mut_best || (n == 0.0 && mut_best == 0.0) { mut_best = n }
+        }
+    }
+    Value.Number(mut_best)
+}
+
+fn math_hypot_impl(mut e: Engine, args: Vec<Value>) -> Value fails { Exception } {
+    let sum: f64 = 0.0
+    for a in args {
+        let n = to_number(mut e, a.clone())?
+        if n.is_infinite() { return Value.Number(std.f64.INFINITY) }
+        if n.is_nan() { return Value.Number(std.f64.NAN) }
+        sum = sum + n * n
+    }
+    Value.Number(std.f64.sqrt(sum))
+}
+
+@overflow(wrap)
+fn next_rng(state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+fn math_random_impl(mut e: Engine) -> Value fails { Exception } {
+    let s = next_rng(e.rng_state)
+    if s == 0 { e.rng_state = 0x9E3779B97F4A7C15 } else { e.rng_state = s }
+    let v = (s >> 11).to_f64() / 9007199254740992.0
+    Value.Number(v)
+}
